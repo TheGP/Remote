@@ -136,11 +136,19 @@ test('project pages include workspace-only providers and keep unmatched chats in
   assert.deepEqual(other.data.map(thread => thread.id), [agentId('sample', 'thread', 'outside')]);
 });
 
-test('workspace providers share catalog loads and filter project membership before paging', async t => {
-  const pool = new AgentPool(), zcode = new ZCodeConnection(), claude = new ClaudeCodeConnection();
-  pool.session = {}; zcode.ready = true; zcode.session = {}; zcode.options = { localCwd: '/tmp' };
+function claudeCatalog(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-pool-claude-'));
+  const claude = new ClaudeCodeConnection(undefined, { directory });
+  t.after(() => { claude.disconnect(); fs.rmSync(directory, { recursive: true, force: true }); });
+  fs.mkdirSync(claude.store);
   claude.ready = true; claude.session = {};
-  t.after(() => { zcode.disconnect(); claude.disconnect(); });
+  return claude;
+}
+
+test('workspace providers share catalog loads and filter project membership before paging', async t => {
+  const pool = new AgentPool(), zcode = new ZCodeConnection(), claude = claudeCatalog(t);
+  pool.session = {}; zcode.ready = true; zcode.session = {}; zcode.options = { localCwd: '/tmp' };
+  t.after(() => zcode.disconnect());
   const folders = ['/work/a', '/work/b', '/work/ambiguous', '/unmatched'];
   const rows = Array.from({ length: 300 }, (_, index) => ({ id: randomUUID(), cwd: folders[index % 4], name: 'Chat ' + index, preview: '', model: 'sonnet', createdAt: 400 - index, updatedAt: 400 - index }));
   const sessions = rows.map(row => ({ sessionId: row.id, workspace: { workspacePath: row.cwd }, updatedAt: row.updatedAt * 1000 }));
@@ -177,9 +185,8 @@ test('workspace providers share catalog loads and filter project membership befo
 });
 
 test('a workspace remap during listing refreshes the first page and expires a stale continuation', async t => {
-  const pool = new AgentPool(), claude = new ClaudeCodeConnection();
-  pool.session = {}; claude.ready = true; claude.session = {};
-  t.after(() => claude.disconnect());
+  const pool = new AgentPool(), claude = claudeCatalog(t);
+  pool.session = {};
   const rows = ['/old', '/new', '/new'].map((cwd, index) => ({ id: randomUUID(), cwd, name: cwd, preview: '', model: 'sonnet', createdAt: 100 - index, updatedAt: 100 - index }));
   for (const row of rows) claude.sessions.set(row.id, row);
   let firstStarted, releaseFirst, scans = 0;
