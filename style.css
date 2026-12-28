@@ -162,3 +162,5 @@ header{height:auto;min-height:64px}header>div:first-child{min-width:0}#conversat
 #search-progress{display:block;width:calc(100% - 20px);height:5px;margin:8px 10px;accent-color:var(--accent)}
 
 #conversation-info{align-self:center;width:15px;height:15px;padding:0;border:1px solid currentColor;border-radius:50%;background:none;color:var(--muted);font-size:10px;line-height:13px;font-weight:600;flex-shrink:0}#conversation-info:hover,#conversation-info:focus-visible{color:var(--fg)}
+.project-server{display:flex;align-items:center;gap:6px;margin-left:auto;max-width:45%;flex-shrink:0;font-size:10px}.project-server span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.project-server::after{content:'';width:6px;height:6px;border-radius:50%;flex-shrink:0;background:var(--muted)}.project-server.connected::after{background:#4b9b70}.project-server.connecting::after{opacity:.4}
+.thread-server{display:inline-flex;flex-shrink:0;color:var(--muted)}.remote-badge{max-width:22ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

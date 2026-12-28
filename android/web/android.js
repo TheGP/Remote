@@ -190,9 +190,9 @@
       configured = settings.configured;
       return profile;
     },
-    providers: async () => [agent],
+    providers: async () => profile.agents ?? [agent],
     connect,
-    rpc: (method, params, context) => request('rpc', { method, params, searchPreview: context?.searchPreview }, context?.signal),
+    rpc: (method, params, context) => request('rpc', { method, params, provider: context?.provider, searchPreview: context?.searchPreview }, context?.signal),
     respond: (id, result) => request('respond', { id, result }),
     onNotification: callback => { listeners.add(callback); return () => listeners.delete(callback); },
     copyText: text => request('app/copy', { text }),
@@ -403,7 +403,6 @@
 
   addEventListener('DOMContentLoaded', () => {
     document.body.dataset.mobile = '';
-    document.querySelector('#prompt').placeholder = 'Message Codex…';
     const header = document.querySelector('main > header');
     const sidebar = document.querySelector('.sidebar');
     const button = document.createElement('button');
@@ -416,9 +415,10 @@
     const drawer = open => {
       document.body.classList.toggle('drawer-open', open);
       button.setAttribute('aria-expanded', String(open));
-      sidebar.inert = !open;
+      sidebar.inert = !open && !window.remoteCodexWide?.matches;
     };
     drawer(false);
+    window.remoteCodexWide?.addEventListener('change', () => drawer(false));
     button.onclick = () => drawer(!document.body.classList.contains('drawer-open'));
     sidebar.addEventListener('click', event => {
       if (event.target.closest('.thread,#new-chat,.project-new')) drawer(false);
@@ -426,6 +426,12 @@
     document.querySelector('#open-settings').onclick = () => request('app/pair');
     document.querySelector('#connect').onclick = () => window.connectAndroid();
     addEventListener('keydown', event => { if (event.key === 'Escape') drawer(false); });
+    document.querySelector('main').addEventListener('click', event => {
+      if (!document.body.classList.contains('drawer-open') || button.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      drawer(false);
+    }, true);
 
     let press, consumed = false;
     const cancelPress = () => { clearTimeout(press); press = null; };
