@@ -34,10 +34,10 @@ function writePrivate(file, value) {
   }
 }
 
-function spawnSsh(options, command, spawnProcess = spawn) {
+function spawnSsh(options, command, spawnProcess = spawn, extra = []) {
   const args = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2', '-p', String(options.port)];
   if (options.key) args.push('-i', options.key.replace(/^~(?=[/\\])/, os.homedir()));
-  args.push(options.host, command);
+  args.push(...extra, options.host, command);
   return spawnProcess(process.platform === 'win32' ? 'ssh.exe' : '/usr/bin/ssh', args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 }
 

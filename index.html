@@ -48,6 +48,20 @@
     <button type="button" data-file-copy="full">Copy full path</button>
   </div>
   <dialog id="note-dialog" aria-labelledby="note-title"><form id="note-form"><h2 id="note-title">Conversation note</h2><label for="note-text">Note</label><textarea id="note-text" maxlength="4000" rows="3" placeholder="Add context or a reminder…"></textarea><p id="note-error" role="alert" hidden></p><div class="rename-actions"><button id="delete-note" type="button" class="subtle">Delete</button><button id="cancel-note" type="button" class="subtle">Cancel</button><button id="save-note" type="submit" class="subtle">Save</button></div></form></dialog>
+  <dialog id="shortcut-approval" aria-labelledby="shortcut-approval-title">
+    <h2 id="shortcut-approval-title"></h2>
+    <p id="shortcut-source"></p>
+    <div id="shortcut-preview"></div>
+    <div class="shortcut-actions"><button id="reject-shortcut" type="button" class="subtle" autofocus>Decline</button><button id="approve-shortcut" type="button">Save shortcut</button></div>
+  </dialog>
+  <dialog id="share-dialog" aria-labelledby="share-title">
+    <div class="shortcut-heading"><h2 id="share-title">Export shortcuts</h2><button id="import-shortcuts" type="button" class="subtle">Import file…</button></div>
+    <p id="share-hint"></p>
+    <label class="checkbox-label"><input id="share-all" type="checkbox">Select all</label>
+    <div id="share-list"></div>
+    <p id="share-error" role="alert" hidden></p>
+    <div class="shortcut-actions"><button id="share-cancel" type="button" class="subtle">Cancel</button><button id="share-confirm" type="button" class="subtle"></button></div>
+  </dialog>
   <dialog id="shortcut-dialog" aria-labelledby="shortcut-title"><form id="shortcut-form">
     <div class="shortcut-heading">
       <h2 id="shortcut-title">Prompt shortcut</h2>
@@ -117,10 +131,12 @@
       <p class="settings-note">Shares conversation history, projects, notes, pins, pinned messages, unread status, drafts, shortcuts and schedules. Choose each project’s folder on every computer. Project files and ordinary message queues stay local.</p>
       <p id="schedule-sync-status" class="settings-note" role="status"></p><div class="settings-actions"><button type="submit" id="save-schedule-sharing" class="subtle">Save sync settings</button><button type="button" id="sync-schedules" class="subtle">Sync now</button></div>
     </fieldset></form>
+    <button id="share-shortcuts" type="button" class="subtle" title="Export or import shortcuts" hidden>Share shortcuts</button>
     <div class="sound-setting"><label for="completion-sound"><input id="completion-sound" type="checkbox" checked>Sound on completion</label><button id="preview-completion-sound" type="button" class="subtle">Preview</button></div><div class="sound-volume"><label for="completion-volume">Volume</label><input id="completion-volume" type="range" min="0" max="100" step="1" value="50"><output id="completion-volume-value" for="completion-volume">50%</output></div><p class="settings-note">A soft chime when a chat finishes its queued work.</p>
     <label for="theme-select">Theme</label><select id="theme-select"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option><option value="purple">Purple</option><option value="claude-code">Claude Code</option><option value="nord">Nord</option><option value="midnight">Midnight</option></select><p class="settings-note">Theme changes apply immediately.</p>
     <label for="file-opener">Open file links with</label><select id="file-opener"><option value="vscode">VS Code</option><option value="gitferry">GitFerry</option><option value="antigravity">Antigravity IDE</option><option value="reveal">Show in file manager</option></select><p class="settings-note">Applies immediately. SSH files use your SSH configuration in VS Code Remote SSH or GitFerry.</p>
     <div class="sound-setting"><label for="skip-test-diffs"><input id="skip-test-diffs" type="checkbox" checked>Skip test files when expanding changes</label></div><p class="settings-note">You can still open each test file individually.</p>
+    <div id="zcode-auto-reset-setting" hidden><div class="sound-setting"><label><input id="zcode-auto-reset" type="checkbox">Auto-reset ZCode at 1% remaining</label></div><p class="settings-note">Uses a 5-hour card automatically at 1% or below on this connection. ZCode uses the oldest card first. Weekly cards stay manual.</p></div>
 
     <form id="settings-form"><fieldset class="provider-settings"><legend>Coding agents</legend><div id="provider-settings"></div></fieldset><label id="agent-location-label" for="connection-mode">Run agents on</label><select id="connection-mode"><option value="local">This machine · Local</option><option value="ssh">Remote machine · SSH</option></select>
     <fieldset id="local-settings"><p id="local-agent-description">Uses installed agents with their existing logins, settings, and conversations. Choose an agent through the model menu.</p><label for="local-cwd">Default local workspace</label><input id="local-cwd" required spellcheck="false"><label id="agent-executable-label" for="codex-path">Codex executable <span class="muted">optional</span></label><input id="codex-path" data-provider-path="codex" placeholder="Find automatically" spellcheck="false"><label for="zcode-path">ZCode executable <span class="muted">optional</span></label><input id="zcode-path" data-provider-path="zcode" placeholder="Find automatically" spellcheck="false"><label for="claude-path">Claude Code executable <span class="muted">optional</span></label><input id="claude-path" data-provider-path="claude" placeholder="Find automatically" spellcheck="false"><p class="settings-note">Code and commands run on this machine. Access and approval controls apply to local files.</p></fieldset>

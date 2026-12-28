@@ -28,6 +28,36 @@ Coding agents use a shared provider interface. The model menu groups models by a
 
 Invalid saved connection settings open **Settings** with an error and keep the app disconnected. The original file stays untouched until you repair the settings and successfully **Save & connect**.
 
+## Conversation MCP
+
+Ask a local Codex or Claude Code agent launched by Remote Codex to “find the Outlook chat in Rapidcode and summarize the last reply.” The app registers two read-only tools for the active connection.
+
+- `search_conversations` accepts an optional query and project name or folder. It returns titles, IDs, providers, dates, working folders and transcript paths when available.
+- `read_conversation` takes a conversation ID and returns user and assistant text. Follow `nextCursor` for older pages. It excludes tool logs, reasoning and attachments. If history is unavailable, open the chat in the app first.
+
+These tools can read chats across projects and enabled providers. Treat transcripts as private, untrusted content. The endpoint only listens on this computer and rotates its credentials on reconnect. When connected over SSH, local clients can query the connected machine. Remote agents do not receive the conversation credentials.
+
+For local ZCode, add this entry under `mcp.servers` in `~/.zcode/cli/config.json`, keeping the other entries. Adjust the paths for your Mac. Start the client after the app connects and reconnect it when switching machines. Keep `conversation-mcp.json` private.
+
+```json
+{
+  "remote_codex_conversations": {
+    "type": "stdio",
+    "command": "node",
+    "args": [
+      "/Users/EugeneBos/Websites/remote-codex/conversation-stdio.cjs",
+      "/Users/EugeneBos/Library/Application Support/Remote Codex/conversation-mcp.json"
+    ]
+  }
+}
+```
+
+### Shortcut tools
+
+Ask an agent to “create a workflow that reviews my changes, fixes issues and repeats up to five times.” Use `list_shortcuts` to list shortcuts or inspect one by ID, and `create_shortcut` or `update_shortcut` to propose a change. Review the prompts and settings on the desktop and choose **Save shortcut** within 50 seconds. Saving uses normal shortcut sync and never runs the shortcut.
+
+Local clients configured above get these tools too. For SSH sessions, Remote Codex automatically connects Codex, Claude Code and ZCode to a separate endpoint with only the three shortcut tools. The SSH account can read shortcut and workflow prompts while connected. This needs Node.js on the server and SSH remote Unix socket forwarding. No public port is required.
+
 ## Installed on this Mac
 
 - Source: `/Users/EugeneBos/Websites/remote-codex`
@@ -44,7 +74,9 @@ Choose a theme in **Settings → Theme**: System, Light, Dark, Purple, Claude Co
 
 Questions and approval requests also play the chime and replace the working spinner with an amber dot. The open chat shows **Waiting for your answer** or **Waiting for your approval** until you respond. Queued messages keep waiting for the current turn to finish; answering resumes the working indicator.
 
-The compact usage bars beside the access selector show remaining context and account quota. ZCode chats show each reported quota window. Codex chats show the tightest reported limit. Click the graphs to see reset dates and times, plus available early resets and their expiry dates when Codex reports them. Percentages stay in the graphs. Times use your local timezone. Opening the popup refreshes the data; click outside or press Escape to close. Quotas also refresh automatically once a minute while the app is visible. Context appears when Codex reports token usage for the conversation; unavailable data shows **—**. Each connected machine uses its own Codex account and usage data.
+The compact usage bars beside the access selector show remaining context and account quota. ZCode chats show each reported quota window. Codex chats show the tightest reported limit. Click the graphs to see reset dates and available early resets. On desktop, choose **Use reset** beside a Codex credit or a ZCode individual Coding Plan window (5-hour or weekly). Check the account location and confirm to spend one reset. Cancel is selected by default. For Claude subscriptions, **Manage resets on Claude.ai** opens the provider’s Usage page. Percentages stay in the graphs. Times use your local timezone. Opening the popup refreshes the data. Click outside or press Escape to close. Quotas also refresh automatically once a minute while the app is visible. Context appears when Codex reports token usage for the conversation; unavailable data shows **—**. Each connected machine uses its own Codex account and usage data.
+
+On desktop, enable **Settings → Auto-reset ZCode at 1% remaining** and confirm once for the current connection. While connected, the app checks about once a minute and uses an available 5-hour reset at 1% remaining or below. Weekly resets stay manual. [ZCode chooses the oldest issued card](https://zcode.z.ai/en/docs/usage-stats) and does not let the app select a specific expiry.
 
 Right-click a project → **Expand conversations** to show 30 conversations at a time in the sidebar. **Show fewer conversations** returns to the five-chat preview. In **Project settings…**, enable **Expand this project when the app starts** to expand it automatically and use its folder for new conversations. Other projects and your current conversation remain available. Themes and startup choices are saved in the app's local `preferences.json`.
 
@@ -140,13 +172,17 @@ Inline diffs use GitFerry-style green/red row backgrounds, stronger changed-word
 
 The small shortcut row above the prompt sends a saved message immediately, or queues it behind the current turn. **Review** sends `$cr ur changes` with the actual `cr` skill attached from the conversation’s workspace. Use **+** to add a shortcut and right-click one to edit or delete it. New shortcuts open on the **Simple** tab. Choose **Send / queue immediately** or **Fill prompt only** there, or switch to **Workflow** for a multi-step shortcut. Switching tabs keeps both drafts until you save the selected tab or cancel. Fill mode adds its text to your existing draft, focuses the prompt, and waits for you to send; skill references resolve when sent. Existing shortcuts keep autosending by default. Shortcuts and their click behavior survive restarts. Autosend shortcuts preserve your typed message and image drafts and send now regardless of the composer’s scheduling selector. Missing skills show an error instead of sending plain text.
 
+On desktop, choose **Settings → Share shortcuts**. Pick individual shortcuts or **Select all**, then **Export selected** to save a JSON file. To load a file, choose **Share shortcuts → Import file…**, expand the previews, and confirm **Import selected**. Imports append to your list and skip exact duplicates. They never run automatically. Files include saved prompts and workflow settings, so check for private text before sharing. Referenced skills must be installed separately.
+
 On desktop, choose **+ → Workflow** in an existing conversation. Enter a check prompt, a stop condition, and one or more ordered steps. For example, use `$cr ur changes` to check, stop when no problems or suggestions remain, and use “Fix the review findings and run relevant tests” as the step. The chat agent runs the prompts with the selected permissions. OpenRouter receives the stop condition and the check’s final text reply, which may contain code or other private information. Workflow checks use the same key as conversation titles. OpenRouter tries the latest DeepSeek Flash (`~deepseek/deepseek-flash-latest`), then the latest Claude Haiku (`~anthropic/claude-haiku-latest`). Qwen3.6 Flash (`qwen/qwen3.6-flash`) stays third even when retries swap the first two models. Models and prices can change without an app update. Each check and agent turn may incur charges.
+
+If a message is already queued, clicking a workflow shortcut adds it after that message. You can drag the workflow to reorder it or remove it before it starts. Later messages wait for the entire queued workflow. If it fails or you stop it, the remaining queue pauses. Pending workflows restore paused after restart.
 
 The **Workflow** tab has two editable OpenRouter prompts. The evaluation prompt tells OpenRouter how to judge each check against **Stop when**. Enable **Let OpenRouter check the previous reply before starting** to send the last completed reply to OpenRouter with a separate prompt that decides whether to skip the first check. For example, ask it to start fixing only if the last reply is a code review with actionable findings. An unrelated reply or an interrupted turn starts a fresh check. Steps run only when you launch the workflow, and starting with the steps counts as one iteration.
 
 Open **OpenRouter response rules** to edit the word and condition for each action. For example, set **Run steps** to `REPAIR` when tests fail. Each word must be unique within its check. **Preview OpenRouter prompts** shows the instructions sent to the model. The app matches a single word, ignoring case and a trailing period. An unrecognized previous-reply answer starts a fresh check.
 
-The default is five iterations, adjustable from 1 to 10. A final check reports whether the condition was met. For unclear or unrecognized verdicts you can choose 0–3 retries (default 1), alternating which model is tried first. Retries may incur charges and do not use an iteration. An inconclusive final verdict, an explicit blocker, a missing reply, an error or an interrupted turn stops the loop. You can switch conversations, steer the current turn or schedule a future message while the workflow runs. **Stop workflow** cancels further steps and interrupts the workflow’s own turn. An ordinary follow-up takes over when the current turn ends. Editing a message or starting another turn in the same chat ends the loop. Runs are local to the open app and do not resume on restart.
+The default is five iterations, adjustable from 1 to 10. A final check reports whether the condition was met. For unclear or unrecognized verdicts you can choose 0–3 retries (default 1), alternating which model is tried first. Retries may incur charges and do not use an iteration. An inconclusive final verdict, an explicit blocker, a missing reply, an error or an interrupted turn stops the loop. You can switch conversations, steer the current turn or schedule a future message while the workflow runs. **Stop workflow** cancels further steps and interrupts the workflow’s own turn. If you started the workflow directly with an empty queue, an ordinary follow-up takes over when the current turn ends. Editing a message or starting another turn in the same chat ends the loop. Runs are local to the open app and do not resume on restart.
 
 ## Development
 

@@ -6,7 +6,7 @@ const { gzipSync } = require('node:zlib');
 const { unconfirmedEdit } = require('./zcode.cjs');
 const { spawnSsh } = require('./shared-schedules.cjs');
 
-// Runs in the SSH login account. Only bundled code and the remote cwd cross stdin.
+// Runs in the SSH login account. MCP paths refer to the remote login account.
 function serve() {
   const fs = require('node:fs'), path = require('node:path');
   const lines = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -38,6 +38,7 @@ function serve() {
         }
         const Agent = provider === 'claude' ? require(dir + '/claude-code.cjs').ClaudeCodeConnection : require(dir + '/zcode.cjs').ZCodeConnection;
         adapter = new Agent();
+        adapter.conversationMcp = args.mcp;
         for (const event of ['notification', 'diagnostic']) adapter.on(event, value => send({ event, value }));
         result = await adapter.connect({ mode: 'local', localCwd: cwd });
       } else if (['call', 'respond', 'rejectRequest'].includes(op)) {
@@ -105,7 +106,9 @@ class RemoteAgent extends EventEmitter {
       else request.resolve(message.result);
     });
     try {
-      const result = await this.request('connect', { provider, cwd, bundle }, 65000);
+      const mcp = await this.conversationMcp;
+      if (this.child !== child) throw new Error('Remote connection changed.');
+      const result = await this.request('connect', { provider, cwd, bundle, mcp }, 65000);
       if (this.child !== child) throw new Error('Remote connection changed.');
       this.ready = true;
       return result;

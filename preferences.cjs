@@ -59,6 +59,28 @@ function normalizeShortcuts(values) {
   if (Buffer.byteLength(JSON.stringify(shortcuts)) > 1024 * 1024) throw new Error('Keep saved shortcuts within 1 MiB for sync.');
   return shortcuts;
 }
+function shortcutFile(values) {
+  const shortcuts = normalizeShortcuts(values).map(({ id, ...shortcut }) => shortcut);
+  if (!shortcuts.length) throw new Error('Select at least one shortcut.');
+  return JSON.stringify({ version: 1, shortcuts }, null, 2) + '\n';
+}
+function parseShortcutFile(text, existing) {
+  let file;
+  try { file = JSON.parse(text); } catch { throw new Error('Choose a valid JSON shortcut file.'); }
+  if (file?.version !== 1 || !Array.isArray(file.shortcuts) || !file.shortcuts.length || file.shortcuts.length > 50) {
+    throw new Error('Choose a Remote Codex shortcut file with 1–50 shortcuts.');
+  }
+  const incoming = normalizeShortcuts(file.shortcuts.map(item => ({
+    id: randomUUID(), label: item?.label, prompt: item?.prompt, mode: item?.mode, workflow: item?.workflow
+  })));
+  const known = normalizeShortcuts(existing).map(({ id, mode = 'send', ...rest }) => ({ mode, ...rest }));
+  return incoming.filter(({ id, mode = 'send', ...rest }) => {
+    const value = { mode, ...rest };
+    if (known.some(item => isDeepStrictEqual(item, value))) return false;
+    known.push(value);
+    return true;
+  });
+}
 function reorderShortcuts(shortcuts, move) {
   if (!move || !validId(move.id) || !validId(move.targetId) || move.id === move.targetId || typeof move.after !== 'boolean') throw new Error('Invalid shortcut move.');
   const from = shortcuts.findIndex(shortcut => shortcut.id === move.id);
@@ -257,6 +279,13 @@ class PreferencesStore {
     return this.write(this.applyPatch(saved, patch, options));
   }
 
+  setZCodeAutoReset(machine, value) {
+    if (typeof machine !== 'string' || !machine.startsWith('access:')) throw new Error('Invalid reset connection.');
+    const next = this.read();
+    next.zcodeAutoReset = { ...next.zcodeAutoReset, [machine]: value };
+    this.write(next);
+  }
+
   saveMessagePinSource(key, source, saved = this.read()) {
     if (isDeepStrictEqual(saved.messagePinSources?.[key], source)) return;
     (saved.messagePinSources ||= {})[key] = source;
@@ -372,4 +401,4 @@ class PreferencesStore {
   }
 }
 
-module.exports = { PreferencesStore, normalizeShortcuts, reorderShortcuts, validateMessagePin, messagePinSource, syncedMessagePin };
+module.exports = { PreferencesStore, normalizeShortcuts, shortcutFile, parseShortcutFile, reorderShortcuts, validateMessagePin, messagePinSource, syncedMessagePin };

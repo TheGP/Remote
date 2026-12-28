@@ -8,7 +8,7 @@ const { connectionKey, rendererMethods } = require('./providers.cjs');
 const { AgentPool, agentId, agentTarget, poolOptions: connectionOptions } = require('./agent-pool.cjs');
 const { PinStore } = require('./pins.cjs');
 const { QueueStore } = require('./queues.cjs');
-const { PreferencesStore } = require('./preferences.cjs');
+const { PreferencesStore, shortcutFile, parseShortcutFile } = require('./preferences.cjs');
 const { readImage } = require('./images.cjs');
 const { openWebLink, openFileLink, parseFileLink } = require('./links.cjs');
 const { mapProjectPath } = require('./path-mapping.js');
@@ -20,6 +20,9 @@ const { ConversationState, completionValue } = require('./conversation-state.cjs
 const { DiagnosticLog, TurnDiagnostics } = require('./diagnostics.cjs');
 const { DraftStore, registerDraftIpc } = require('./drafts.cjs');
 const { AgentWakeLock } = require('./wake-lock.cjs');
+const { createUsageResets } = require('./usage-resets.cjs');
+const { saveShortcuts } = require('./shortcut-mcp.cjs');
+const { createConversationMcp } = require('./conversation-mcp.cjs');
 const { ensureAndroidCompanion } = require('./android-companion.cjs');
 
 const connection = new AgentPool();
@@ -232,7 +235,17 @@ app.whenReady().then(async () => {
       if (reconnected.includes('codex')) setupAndroidCompanion(settings);
     }).catch(error => diagnostic.write('provider.recovery.failed', { error: error.message }));
   };
-  const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); }, 15000); scheduleTimer.unref();
+  const resets = createUsageResets(connection, checkSender, options => dialog.showMessageBox(window, options), preferences);
+  const checkZCodeReset = (account, model) => {
+    if (pausing || quitting) return;
+    const session = connection.session;
+    resets.check(account, model).then(outcome => {
+      if (outcome !== 'reset' || connection.session !== session) return;
+      diagnostic.write('zcode.auto-reset', { window: '5h' });
+      if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'account/updated', provider: 'zcode', params: {} });
+    }).catch(error => diagnostic.write('zcode.auto-reset.failed', { error: error.message }));
+  };
+  const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); checkZCodeReset(); }, 15000); scheduleTimer.unref();
   powerMonitor.on('resume', () => { shared.receiptChecks.clear(); tickSchedules(); });
   // Only a deliberate exit can authorize a continuation. Crash recovery remains manual.
   function pauseForExit(event) {
@@ -455,26 +468,58 @@ app.whenReady().then(async () => {
     schedulesChanged(); return task;
   });
   ipcMain.handle('preferences', event => { checkSender(event); return conversations.visiblePreferences(); });
+  let shortcutProposal;
+  ipcMain.on('answer-shortcut', (event, id, approved) => {
+    checkSender(event);
+    if (shortcutProposal && shortcutProposal.id === id) shortcutProposal.finish(approved === true);
+  });
+  function confirmShortcut(proposal, signal) {
+    if (shortcutProposal) throw new Error('Another shortcut change is awaiting approval.');
+    if (signal.aborted || !window || window.isDestroyed()) return false;
+    const id = randomUUID(), view = window.webContents;
+    return new Promise(resolve => {
+      const cancel = () => finish(false);
+      const timer = setTimeout(cancel, 50000);
+      function finish(approved) {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        view.removeListener('did-start-loading', cancel);
+        shortcutProposal = null;
+        resolve(approved);
+        if (!view.isDestroyed()) view.send('shortcut-proposal', { id });
+      }
+      shortcutProposal = { id, finish };
+      signal.addEventListener('abort', cancel, { once: true });
+      view.once('did-start-loading', cancel);
+      view.send('shortcut-proposal', { id, ...proposal });
+    });
+  }
+  const shortcutFilters = [{ name: 'Remote Codex shortcuts', extensions: ['json'] }];
+  ipcMain.handle('export-shortcuts', async (event, shortcuts) => {
+    checkSender(event);
+    const data = shortcutFile(shortcuts);
+    const result = await dialog.showSaveDialog(window, { title: 'Export shortcuts', defaultPath: 'remote-codex-shortcuts.json', filters: shortcutFilters });
+    if (result.canceled) return false;
+    checkSender(event);
+    await fs.promises.writeFile(result.filePath, data, { mode: 0o600 });
+    return true;
+  });
+  ipcMain.handle('import-shortcuts', async (event, existing) => {
+    checkSender(event);
+    const result = await dialog.showOpenDialog(window, { title: 'Import shortcuts', properties: ['openFile'], filters: shortcutFilters });
+    if (result.canceled) return null;
+    checkSender(event);
+    const file = await fs.promises.open(result.filePaths[0], 'r');
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error('Choose a JSON file up to 2 MiB.');
+      return parseShortcutFile(await file.readFile('utf8'), existing);
+    } finally { await file.close(); }
+  });
   ipcMain.handle('save-preferences', (event, patch, expectedShortcuts) => {
     checkSender(event);
     if (patch && (Object.hasOwn(patch, 'shortcutMove') || Object.hasOwn(patch, 'shortcuts'))) {
-      const saved = preferences.read();
-      const { shortcuts } = conversations.visiblePreferences(saved);
-      const { removeWorkflowId } = patch;
-      const capture = next => conversations.sync.capture('shortcuts', 'access:local', 'shortcuts', next.shortcuts, false, undefined, false, {
-        localShortcutMove: true, removedWorkflowIds: removeWorkflowId ? [removeWorkflowId] : []
-      });
-      if (Object.hasOwn(patch, 'shortcutMove')) {
-        if (Object.keys(patch).length !== 1) throw new Error('A shortcut move must be saved on its own.');
-        preferences.moveShortcut(patch.shortcutMove, capture, { ...saved, shortcuts });
-      } else {
-        if (Object.keys(patch).some(key => !['shortcuts', 'removeWorkflowId'].includes(key))) throw new Error('Save shortcuts separately.');
-        if (!isDeepStrictEqual(expectedShortcuts, shortcuts ?? null)) throw new Error('Shortcuts changed. Reopen the editor before saving.');
-        if (removeWorkflowId !== undefined && !shortcuts?.some(item => item.id === removeWorkflowId && item.workflow)) throw new Error('This workflow changed. Reopen the shortcut editor.');
-        const next = preferences.applyPatch(saved, { shortcuts: patch.shortcuts });
-        preferences.writeShortcuts(next, capture);
-      }
-      return conversations.visiblePreferences();
+      return saveShortcuts(conversations, patch, expectedShortcuts);
     }
     const note = patch?.conversationNote, messagePin = patch?.messagePin;
     const previous = note || messagePin?.pinned === false ? preferences.read() : null;
@@ -599,7 +644,8 @@ app.whenReady().then(async () => {
     checkSender(event);
     const next = connectionOptions(value, connection.registry);
     const changes = connection.changes(next);
-    if (connection.session && !changes.machineChanged) {
+    const running = [...agents.values()].some(agent => agent.wakeLock.id !== null);
+    if (connection.session && !changes.machineChanged && (running || !connection.conversationMcp?.remoteFailed)) {
       if (changes.providers.some(provider => agents.has(provider) && agents.get(provider).wakeLock.id !== null)) throw new Error('Finish or stop this agent’s running tasks before changing its settings.');
       if (JSON.stringify(next) !== JSON.stringify(settings)) saveSettings(next);
       const result = changes.providers.length ? await connection.reconfigure(next) : await connection.recover();
@@ -608,10 +654,14 @@ app.whenReady().then(async () => {
       setImmediate(tickSchedules);
       return { ...result, connected: connection.ready, options: publicSettings() };
     }
-    if ([...agents.values()].some(agent => agent.wakeLock.id !== null)) throw new Error('Finish or stop running tasks before changing the connection.');
+    if (running) throw new Error('Finish or stop running tasks before changing the connection.');
     releaseEditors();
     try {
-      const result = await connection.connect(next);
+      const result = await connection.connect(next, () => createConversationMcp(connection, conversations, app.getPath('userData'), {
+        confirmShortcut, options: next, onTunnelError: () => diagnostic.write('shortcut.tunnel.unavailable', {})
+      }).catch(error => {
+        diagnostic.write('conversation.mcp.failed', { error: error.message });
+      }));
       saveSettings(next);
       setupAndroidCompanion(next);
       conversations.history.restore();
@@ -623,6 +673,12 @@ app.whenReady().then(async () => {
       connection.emit('notification', { method: 'connection/closed', params: { message: error.message } });
       throw error;
     }
+  });
+  ipcMain.handle('use-usage-reset', resets.use);
+  ipcMain.handle('set-zcode-auto-reset', async (event, machine, enabled) => {
+    const saved = await resets.configure(event, machine, enabled);
+    if (saved) checkZCodeReset();
+    return saved;
   });
   ipcMain.handle('rpc', async (event, method, params, context) => {
     checkSender(event);
@@ -754,6 +810,9 @@ app.whenReady().then(async () => {
       result = shared.enabled && method === 'thread/list'
         ? await conversations.threadPage(params, searchContext, () => shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession)
         : await connection.call(method, params, undefined, searchContext);
+      if (method === 'account/rateLimits/read' && connection.session === rpcSession && connection.providerFor(params, context) === 'zcode') {
+        checkZCodeReset(result, params?.model);
+      }
     }
     catch (error) {
       const uncertain = error.uncertain || /timeout|timed out|did not publish its conversation state in time/i.test(error.message);

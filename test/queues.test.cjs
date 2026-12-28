@@ -29,6 +29,18 @@ test('queued messages persist through restart with their inputs and settings and
   assert.equal(fs.statSync(saved.file(draft.key)).mode & 0o777, 0o600);
 });
 
+test('a queued workflow keeps its original steps on restart and rejects invalid iteration limits', t => {
+  const saved = store(t), draft = queue();
+  const workflowShortcut = { id: 'review', label: 'Review & fix', mode: 'fill', prompt: '$cr', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  draft.messages.push({ ...draft.messages[0], text: workflowShortcut.label, input: [], workflowShortcut });
+  saved.save(draft);
+  workflowShortcut.workflow.maxIterations = 100;
+  assert.throws(() => saved.save(draft), /Invalid prompt shortcuts/);
+  const [restored] = saved.list();
+  assert.equal(restored.paused, true);
+  assert.deepEqual(restored.messages[1].workflowShortcut.workflow, { condition: 'Clean', steps: ['Fix'], maxIterations: 5 });
+});
+
 test('text edits, images larger than localStorage, removal, and machine isolation persist', t => {
   const saved = store(t); const local = queue(); const ssh = queue('access:root@warmer:22');
   const image = { name: 'large.png', size: 5 * 1024 * 1024, url: 'data:image/png;base64,' + 'A'.repeat(7 * 1024 * 1024) };

@@ -42,6 +42,60 @@ function fixture(t) {
   return { pool, registry, adapters };
 }
 
+test('conversation MCP cache is invalidated for native history mutations', async t => {
+  const { pool } = fixture(t);
+  const invalidated = [];
+  await pool.connect({ mode: 'local' }, async () => ({ invalidate: (id, archived) => invalidated.push([id, archived]), close() {} }));
+  for (const method of ['thread/read', 'thread/revert', 'thread/edit', 'thread/archive']) await pool.call(method, { threadId: 'same-chat' });
+  pool.notification('sample', { method: 'thread/archived', params: { threadId: 'same-chat' } });
+  assert.deepEqual(invalidated, [['same-chat', false], ['same-chat', false], ['same-chat', true], [agentId('sample', 'thread', 'same-chat'), true]]);
+});
+
+test('conversation MCP credentials stay local and each endpoint closes when its connection ends', async t => {
+  const { pool, adapters } = fixture(t);
+  let closed = 0;
+  const open = async () => ({ token: 'private', close() { closed++; } });
+  await pool.connect({ mode: 'local' }, open);
+  assert.equal(adapters.get('codex').conversationMcp.token, 'private');
+  await pool.connect({ mode: 'ssh' }, open);
+  assert.equal(closed, 1);
+  assert.equal(adapters.get('codex').conversationMcp, undefined);
+  assert.equal(adapters.get('sample').conversationMcp, undefined);
+  pool.disconnect();
+  assert.equal(closed, 2);
+  const remote = Promise.resolve({ configPath: '/server/shortcuts.json' });
+  await pool.connect({ mode: 'ssh' }, async () => ({ ...await open(), remote }));
+  for (const adapter of adapters.values()) assert.equal(adapter.conversationMcp, remote);
+});
+
+test('SSH recovery shares a fresh shortcut tunnel after a disconnect', async t => {
+  const { createConversationMcp } = require('../conversation-mcp.cjs');
+  const { pool, adapters } = fixture(t);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shortcut-recovery-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { mode: 'ssh' };
+  const tunnels = [];
+  await pool.connect(options, () => createConversationMcp(pool, {}, home, {
+    options, confirmShortcut: () => false,
+    async openTunnel(options, tools, fail) {
+      const tunnel = { fail, close() { this.closed = true; } };
+      tunnels.push(tunnel);
+      return tunnel;
+    }
+  }));
+  assert.equal(tunnels.length, 1);
+  tunnels[0].fail();
+  assert.equal(pool.conversationMcp.remoteFailed, true);
+  for (const adapter of adapters.values()) adapter.disconnect();
+  await pool.recover();
+  assert.equal(tunnels.length, 2);
+  assert.equal(pool.conversationMcp.remoteFailed, false);
+  for (const adapter of adapters.values()) assert.equal(await adapter.conversationMcp, tunnels[1]);
+  pool.disconnect();
+  await Promise.resolve();
+  assert.ok(tunnels[1].closed);
+});
+
 test('parallel agents share a machine while models, chats, history and turns retain their owner', async t => {
   const { pool, adapters } = fixture(t);
   await pool.connect({ mode: 'local' });

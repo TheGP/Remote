@@ -62,6 +62,33 @@ test('local discovery prefers the current managed Codex over an older CLI on PAT
   f.connection.disconnect();
   await assert.rejects(fixture().connection.connect({ mode: 'local', codexPath: path.join(dir, 'missing-override') }), /executable not found/);
 });
+test('local Codex receives the conversation MCP token outside the command line', async () => {
+  const f = fixture();
+  f.connection.conversationMcp = { url: 'http://127.0.0.1:12345/mcp', token: 'conversation-token' };
+  await f.connection.connect({ mode: 'local', codexPath: process.execPath });
+  const [, args, options] = f.invocation();
+  assert.ok(args.includes('mcp_servers.remote_codex_conversations.url="http://127.0.0.1:12345/mcp"'));
+  assert.ok(!args.join(' ').includes('conversation-token'));
+  assert.equal(options.env.REMOTE_CODEX_CONVERSATIONS_TOKEN, 'conversation-token');
+  f.connection.disconnect();
+});
+test('SSH Codex installs only the remote shortcut command and preserves thread options', async () => {
+  const f = fixture();
+  const command = '/remote/node', args = ['/remote/shortcuts.cjs'];
+  f.connection.conversationMcp = Promise.resolve({ command, args, configPath: '/remote/config' });
+  await f.connection.connect({ mode: 'ssh' });
+  for (const method of ['thread/start', 'thread/resume', 'thread/fork', 'turn/start']) {
+    const params = { config: { 'features.goals': true } };
+    const result = f.connection.call(method, params);
+    const request = f.writes.at(-1);
+    f.child.stdout.write(JSON.stringify({ id: request.id, result: {} }) + '\n');
+    await result;
+    assert.deepEqual(request.params.config, method === 'turn/start' ? params.config :
+      { 'features.goals': true, 'mcp_servers.remote_codex_shortcuts': { command, args } });
+  }
+  f.connection.disconnect();
+});
+
 test('the app scheduler is injected only into local Codex without changing user config or exposing its token in arguments', async () => {
   const f = fixture(); const scheduler = { url: 'http://127.0.0.1:12345/mcp', token: 'private-scheduler-token' };
   await f.connection.connect({ mode: 'local', codexPath: process.execPath }, scheduler);

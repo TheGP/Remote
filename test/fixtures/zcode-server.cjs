@@ -175,6 +175,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'skills/referenceCatalog') return respond(request, { skills: [{ name: 'scout', description: 'Verify an activity', path: request.params.workspace.workspacePath + '/scout skill/SKILL.md', enabled: true }] });
   if (request.method === 'mcp/list') return respond(request, { statuses: { scout: request.params.mode === 'connect' ? { status: 'connected', toolCount: 5 } : { status: 'disconnected', toolCount: 0 } } });
   if (request.method === 'remote-codex/account') return respond(request, { account: { provider: 'Fixture', name: 'Test user' } });
+  if (request.method === 'remote-codex/use-reset') return respond(request, { outcome: 'reset' });
   if (request.method === 'remote-codex/usage') return respond(request, {
     rateLimits: { limitId: 'zcode', primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 1800000000 } },
     plan: { name: 'GLM Coding Plan', expiresAt: 1800010000 }

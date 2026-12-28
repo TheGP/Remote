@@ -104,6 +104,7 @@ class ConversationState {
   listedThreadMetadata(thread, value) {
     if (value.project) value = { ...value, project: this.sync.mergedProject(this.machine(), value.project) };
     const metadata = { ...thread, name: value.name, preview: value.preview, updatedAt: value.updatedAt };
+    if (value.project === undefined) return metadata;
     const { binding, projectId, needsFolder } = this.catalogProject(value);
     if ((thread.projectId || null) === projectId) return metadata;
     return { ...metadata, projectId, sharedProject: value.project, cwd: binding?.root || thread.cwd, needsFolder, remoteOnly: needsFolder ? true : thread.needsFolder ? undefined : thread.remoteOnly };
@@ -145,8 +146,13 @@ class ConversationState {
     const record = { name: project.name, provider };
     if (update || !this.catalog('project', id)) this.sync.capture('project', machine, id, record, !update);
     this.nativeProjects.set(project.id, project);
-    const pending = this.sync.state.pending.findLast(op => op.key === stateKey('project', machine, id));
-    return { ...project, sharedId: id, name: pending?.value?.name || this.catalog('project', id)?.name || project.name };
+    return { ...project, sharedId: id, name: this.projectName(id) || project.name };
+  }
+  projectName(id) {
+    this.sync.load();
+    const key = stateKey('project', this.machine(), id);
+    const pending = this.sync.state.pending.findLast(op => op.key === key);
+    return pending?.value?.name || this.sync.receivedEntry(key)?.value?.name;
   }
   projects(data) {
     if (!this.shared.enabled) return data;
@@ -266,29 +272,39 @@ class ConversationState {
   threadObservation() {
     return { baseline: this.sync.threadMetadataClock, writes: new Map() };
   }
-  captureThread(thread, archived, observed) {
-    if (!this.shared.enabled || !thread?.id || thread.remoteOnly || thread.catalogOnly) return thread;
-    archived ||= new Set(this.preferences.read().archivedThreads?.[this.machine()] || []);
+  captureThread(thread, archived, observed, { readOnly = false } = {}) {
+    if (!this.shared.enabled || !thread?.id) return thread;
+    const catalogOnly = thread.remoteOnly || thread.catalogOnly;
+    if (catalogOnly && !readOnly) return thread;
+    archived ||= new Set(this.preferences.readForList().archivedThreads?.[this.machine()] || []);
     if (archived.has(thread.id)) return thread;
     this.sync.load();
     const key = stateKey('thread', this.machine(), thread.id), pending = this.sync.state.pending.findLast(op => op.key === key);
     const entry = this.sync.receivedEntry(key), previous = entry?.value;
     if (previous === null || pending?.value === null) return thread;
-    thread = this.history.decorate(thread);
     const latest = this.sync.threadValue(key, pending);
+    if (catalogOnly) return latest ? this.listedThreadMetadata(thread, latest) : thread;
+    thread = this.history.decorate(thread);
     const awaitingCatalog = pending?.kind === 'threadName' && !latest;
     const savedName = pending?.kind === 'threadName' ? pending.value.name :
       (entry?.manualName || (pending?.staleThreadName ?? entry?.staleName) === (thread.name ?? '')) && latest?.name;
     if (savedName && thread.name !== savedName) thread = { ...thread, name: savedName };
+    if (readOnly) {
+      const row = newerCatalogMetadata(thread, latest);
+      return latest?.project !== undefined ? this.listedThreadMetadata(row, { ...row, project: latest.project }) : row;
+    }
     if (latest && observed && (threadMetadataChanged(this.sync, key, observed) || pending?.value?.updatedAt > (thread.updatedAt || 0))) {
       this.history.observe(thread);
       return this.listedThreadMetadata(thread, latest);
     }
-    let project = Object.hasOwn(thread, 'projectId') ? (thread.projectId ? this.projectId(thread.projectId) || previous?.project || null : null) : previous?.project || null;
+    // Omit unresolved mappings. A synced null means the assignment was cleared.
+    let project = latest?.project;
+    if (thread.projectId) project = this.projectId(thread.projectId) ?? project;
+    else if (thread.projectId !== undefined && project !== undefined) project = null;
     // A provider can still list the old folder after a move on another computer.
-    if (observed && previous && latest?.project && project !== latest.project) {
+    if (observed && previous && latest?.project !== undefined && (project !== latest.project || (project === null && thread.projectId))) {
       project = latest.project;
-      thread = this.listedThreadMetadata(thread, { ...thread, project, name: latest.name });
+      thread = this.listedThreadMetadata(thread, { ...thread, project });
     }
     // A provisional folder cannot override a server-confirmed project.
     const source = project && this.binding(project)?.mergeSource;
@@ -310,7 +326,7 @@ class ConversationState {
       this.history.observe(thread);
       return newerCatalogMetadata(thread, savedName ? { ...previous, name: savedName } : previous);
     }
-    const value = { id: thread.id, name: thread.name || null, preview: (thread.preview || '').slice(0, 500), createdAt: thread.createdAt || 0, updatedAt: thread.updatedAt || 0, provider: thread.provider || agentTarget(thread.id, 'thread').provider, project };
+    const value = { id: thread.id, name: thread.name || null, preview: (thread.preview || '').slice(0, 500), createdAt: thread.createdAt || 0, updatedAt: thread.updatedAt || 0, provider: thread.provider || agentTarget(thread.id, 'thread').provider, ...(project !== undefined && { project }) };
     const cwd = thread.cwd || (latest?.project === project && pending?.localThread?.cwd);
     const localThread = pending?.localThread?.moved ? pending.localThread
       : !previous && cwd && !thread.sharedProject ? { cwd } : undefined;
@@ -340,7 +356,10 @@ class ConversationState {
     for (const op of this.sync.state.pending) {
       if (op.machine !== machine || (op.kind !== 'thread' && op.kind !== 'threadName')) continue;
       const received = this.sync.receivedEntry(op.key);
-      if (received && (!op.localThread?.moved || received.value === null)) continue;
+      if (received && (!op.localThread?.moved || received.value === null)) {
+        if (received.value && op.kind === 'threadName') rows.set(op.id, { ...received, value: { ...received.value, name: op.value.name } });
+        continue;
+      }
       if (!op.value?.id) {
         if (op.kind === 'thread') rows.delete(op.id);
         continue;
@@ -353,11 +372,14 @@ class ConversationState {
     if (!rows.size) return entries;
     return entries.filter(entry => entry.kind !== 'thread' || entry.machine !== machine || !rows.has(entry.id)).concat([...rows.values()]);
   }
-  threads(data, projectId, search = '', { capture = true, includeShared = true, archived = new Set(this.preferences.readForList().archivedThreads?.[this.machine()] || []) } = {}) {
+  threads(data, projectId, search = '', { capture = true, includeShared = true, readOnly = false, archived = new Set(this.preferences.readForList().archivedThreads?.[this.machine()] || []) } = {}) {
     data = data.filter(thread => !archived.has(thread.id));
     try {
       this.sync.load();
-      data = data.filter(thread => this.sync.receivedEntry(stateKey('thread', this.machine(), thread.id))?.value !== null);
+      data = data.filter(thread => {
+        const key = stateKey('thread', this.machine(), thread.id);
+        return this.sync.receivedEntry(key)?.value !== null && (!readOnly || this.sync.state.pending.findLast(op => op.key === key)?.value !== null);
+      });
     } catch (error) {
       if (this.shared.enabled) throw error;
       this.sync.log('conversation.archive-cache.failed', { error: error.message });
@@ -390,10 +412,14 @@ class ConversationState {
       if (!current() || !this.shared.enabled || machine !== this.machine() || namespace !== this.shared.key || session !== this.connection.session || launchOptions !== this.connection.launchOptions) throw new Error('Conversation connection changed. Refresh the list.');
     };
     check();
-    const signature = JSON.stringify([{ ...params, limit: undefined, cursor: undefined }, context.provider, context.nativeOnly === true]);
+    const signature = JSON.stringify([{ ...params, limit: undefined, cursor: undefined }, context.provider, context.nativeOnly === true, context.readOnly === true]);
     for (const [cursor, page] of this.threadPages) if (page.session !== session || page.launchOptions !== launchOptions || page.machine !== machine || page.namespace !== namespace) this.threadPages.delete(cursor);
     const previous = params.cursor ? this.threadPages.get(params.cursor) : null;
     if (params.cursor && (!previous || previous.signature !== signature)) throw Object.assign(new Error('Conversation list expired. Refresh the list.'), { code: 'CONVERSATION_LIST_EXPIRED' });
+    if (previous && context.bufferedThreadIds instanceof Set) {
+      for (const row of previous.native) context.bufferedThreadIds.add(row.id);
+      for (const id of previous.pendingUpdates.keys()) context.bufferedThreadIds.add(id);
+    }
     const listGeneration = previous?.listGeneration ?? ++this.threadPageGeneration;
     const sort = params.sortKey === 'created_at' ? 'createdAt' : 'updatedAt';
     const direction = params.sortDirection === 'asc' ? 1 : -1;
@@ -503,7 +529,7 @@ class ConversationState {
               refreshArchived();
               deadline = performance.now() + nativeCaptureBudgetMs;
             }
-            threads[index] = this.captureThread(threads[index], archived, observed);
+            threads[index] = this.captureThread(threads[index], archived, observed, context);
           }
         } catch (error) {
           check();

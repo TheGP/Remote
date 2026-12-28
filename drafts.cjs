@@ -95,7 +95,7 @@ class DraftStore {
     const marker = path.join(this.folder(target), 'turn.json');
     const held = fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, 'utf8'));
     return { ...value, revision, images: this.readImages(target, value.images),
-      ...(held?.revision === revision && { recovery: held.recovery }) };
+      ...(held?.revision === revision && { recovery: held.recovery, recoveredTurnId: held.turnId }) };
   }
   pendingFolder(target, turnId) {
     if (target?.kind !== 'composer' || !target.threadId || target.itemId) throw new Error('Invalid pending draft target.');

@@ -48,6 +48,21 @@ function reply(child, text) {
   child.close(0);
 }
 
+test('Claude Code launches with a private conversation MCP configuration file', async t => {
+  const f = await fixture(t);
+  const configPath = path.join(f.directory, 'conversation-mcp.json');
+  fs.writeFileSync(configPath, '{}');
+  f.connection.conversationMcp = { configPath, token: 'private-mcp-token' };
+  await f.start(await f.thread());
+  assert.deepEqual(f.children[0].args.slice(-2), ['--mcp-config', configPath]);
+  assert.ok(!f.children[0].args.join(' ').includes('private-mcp-token'));
+  reply(f.children[0], 'Done');
+  fs.unlinkSync(configPath);
+  await f.start(await f.thread());
+  assert.ok(!f.children[1].args.includes('--mcp-config'));
+  reply(f.children[1], 'Done');
+});
+
 test('Claude Code startup errors redact configured credentials from version checks', async t => {
   const f = await fixture(t);
   const executable = path.join(f.directory, 'failing-version.js');
@@ -317,6 +332,7 @@ test('native Claude Code history is imported without starting a turn', async t =
     { type: 'assistant', uuid: answer, sessionId: id, cwd: f.directory, timestamp: new Date().toISOString(), message: { id: 'native-answer', content: [{ type: 'text', text: 'Native answer' }], usage: { input_tokens: 80, output_tokens: 20, cache_read_input_tokens: 100 } } }
   ].map(JSON.stringify).join('\n') + '\n');
   const threads = await c.call('thread/list'); assert.equal(threads.data[0].id, id);
+  assert.equal(threads.data[0].transcriptPath, path.join(root, id + '.jsonl'));
   assert.deepEqual(await c.call('thread/tokenUsage/read', { threadId: id }), { total: { totalTokens: 200, inputTokens: 180, outputTokens: 20, cachedInputTokens: 100 }, recorded: true });
   const history = await c.call('thread/turns/list', { threadId: id });
   assert.equal(history.data[0].items[1].text, 'Native answer'); assert.equal(f.children.length, 0);
@@ -458,14 +474,20 @@ test('legacy interrupted turns recover native replies and migrate without rewrit
   fs.writeFileSync(sessionFile, JSON.stringify(record));
   const native = nativePrompt(f, thread, id, 'Original', 'Reply saved by native Claude before the crash');
   await c.connect(f.options);
+  const oldTurnFile = path.join(f.directory, 'claude-sessions', thread.id, id + '.json');
+  const snapshot = () => [sessionFile, oldTurnFile].map(file => fs.readFileSync(file, 'utf8'));
+  const original = snapshot();
+  const preview = await c.call('thread/turns/list', { threadId: thread.id, readOnly: true });
+  assert.equal(preview.data[0].items[1].text, 'Reply saved by native Claude before the crash');
+  assert.deepEqual(snapshot(), original);
   const history = await c.call('thread/turns/list', { threadId: thread.id });
   assert.equal(history.data[0].status, 'interrupted');
   assert.equal(history.data[0].items.length, 2);
   assert.equal(history.data[0].items[1].id, replyId);
   assert.equal(history.data[0].items[1].text, 'Reply saved by native Claude before the crash');
   assert.deepEqual(JSON.parse(fs.readFileSync(sessionFile)).turns, []);
-  const oldTurnFile = path.join(f.directory, 'claude-sessions', thread.id, id + '.json');
   const before = fs.readFileSync(oldTurnFile, 'utf8');
+  assert.notEqual(before, original[1]);
   const next = await f.start(thread, 'Continue');
   reply(f.children[0], 'Follow-up');
   assert.equal(fs.readFileSync(oldTurnFile, 'utf8'), before);
@@ -1113,4 +1135,29 @@ test('Claude discovery bounds parallel metadata reads even on a filtered search'
   });
   await c.call('thread/list', { searchTerm: 'missing', limit: 1 });
   assert.ok(peak > 1 && peak <= 32);
+});
+
+test('Claude Code resolves linked user and workspace skills and sends skill requests to the CLI', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const personal = path.join(f.directory, 'native', 'skills');
+  const shared = path.join(f.directory, 'shared');
+  fs.mkdirSync(personal, { recursive: true });
+  fs.mkdirSync(shared);
+  fs.writeFileSync(path.join(shared, 'SKILL.md'), '---\nname: cr\ndescription: Review code\n---\nPrivate instructions');
+  fs.symlinkSync(shared, path.join(personal, 'cr'), 'junction');
+  const query = { cwds: [thread.cwd] };
+  const [{ skills }] = (await c.call('skills/list', query)).data;
+  assert.deepEqual(skills, [{ name: 'cr', description: 'Review code', enabled: true, path: path.join(personal, 'cr', 'SKILL.md') }]);
+  const project = path.join(thread.cwd, '.claude', 'skills', 'cr');
+  fs.mkdirSync(project, { recursive: true });
+  fs.writeFileSync(path.join(project, 'SKILL.md'), 'Review this project');
+  const [scope] = (await c.call('skills/list', query)).data;
+  assert.equal(scope.skills.length, 1);
+  assert.equal(scope.skills[0].path, path.join(project, 'SKILL.md'));
+  const input = [{ type: 'text', text: '$cr review changes' }, { type: 'skill', name: 'cr', path: scope.skills[0].path }];
+  await c.call('turn/start', { threadId: thread.id, input });
+  const content = f.children[0].messages[0].message.content;
+  assert.deepEqual(content[0], input[0]);
+  assert.match(content[1].text, /Skill tool.*\/cr/);
+  reply(f.children[0], 'Done');
 });

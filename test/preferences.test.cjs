@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { PreferencesStore } = require('../preferences.cjs');
+const { PreferencesStore, shortcutFile, parseShortcutFile } = require('../preferences.cjs');
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-preferences-'));
@@ -143,6 +143,26 @@ test('prompt shortcuts persist, validate inputs, and allow removing all defaults
   assert.throws(() => store.update({ shortcuts: [{ ...shortcut, mode: 'invalid' }] }));
   assert.equal(store.read().shortcuts[0].mode, 'fill');
   store.update({ shortcuts: [] }); assert.deepEqual(new PreferencesStore(file).read().shortcuts, []);
+});
+
+test('shortcut files share prompts and workflows without local IDs, extra fields or duplicates', () => {
+  const simple = { id: 'local', label: 'Review', prompt: '$cr', secret: 'private' };
+  const workflow = {
+    id: 'flow', label: 'Review', prompt: '$cr', mode: 'fill',
+    workflow: { condition: 'No issues', steps: ['Fix', 'Test'], maxIterations: 5, usePreviousReply: true,
+      previousReplyPrompt: 'Start?', evaluationPrompt: 'Done?', responseRules: require('../workflow-rules.js').defaultResponseRules }
+  };
+  const data = shortcutFile([simple, workflow]);
+  assert.doesNotMatch(data, /"id"|private/);
+  const imported = parseShortcutFile(data, [{ ...simple, mode: 'send' }]);
+  assert.equal(imported.length, 1);
+  assert.notEqual(imported[0].id, workflow.id);
+  assert.deepEqual(imported[0], { ...workflow, id: imported[0].id });
+  assert.deepEqual(parseShortcutFile(data, [simple, ...imported]), []);
+  assert.equal(parseShortcutFile(shortcutFile([simple, { ...simple, id: 'copy' }]), []).length, 1);
+  for (const invalid of ['bad JSON', '{}', data.replace('"version": 1', '"version": 2'), data.replace('"maxIterations": 5', '"maxIterations": 99')]) {
+    assert.throws(() => parseShortcutFile(invalid, []));
+  }
 });
 
 test('shortcut moves preserve the latest saved prompts and list membership', t => {

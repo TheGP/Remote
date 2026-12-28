@@ -398,6 +398,22 @@ test('a failed machine switch clears its launch settings before connecting the o
   assert.equal(f.connection.machine, 'access:local'); assert.ok(f.connection.ready);
 });
 
+test('reconnecting with a dead shortcut tunnel refreshes the agents only when idle', async t => {
+  const f = await fixture(t);
+  const options = { mode: 'local', localCwd: f.directory };
+  await f.request('connect', options);
+  const adapter = f.adapters.get('codex');
+  Object.defineProperty(f.connection.conversationMcp, 'remoteFailed', { value: true });
+  const threadId = 'busy', turn = { id: 'run', status: 'inProgress' };
+  adapter.emit('notification', { method: 'turn/started', params: { threadId, turn } });
+  assert.ok((await f.request('connect', options)).reused);
+  assert.equal(adapter.disconnects, 0);
+  adapter.emit('notification', { method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'completed' } } });
+  await f.request('connect', options);
+  assert.notEqual(f.adapters.get('codex'), adapter);
+  assert.equal(f.connection.conversationMcp.remoteFailed, false);
+});
+
 test('failed partial recovery preserves a healthy running chat and can retry the unavailable agent', async t => {
   const f = await fixture(t, undefined, ['codex', 'sample']);
   const options = { mode: 'local', localCwd: f.directory };

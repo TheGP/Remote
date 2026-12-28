@@ -194,6 +194,7 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate('state.thread.id'), thread.id);
     assert.equal(await evaluate("document.getElementById('prompt').value"), 'Conversation draft');
     assert.equal(await evaluate("Boolean(document.querySelector('.thread-state.draft'))"), true);
+    assert.equal(await evaluate('drafts.pending.get(queueKey(state.thread.id))'), true, 'Restoring a draft did not populate its sidebar indicator');
     await evaluate("resetThread(); renderThreadIndicators()");
     assert.equal(await evaluate("Boolean(document.querySelector('.thread-state.draft'))"), true);
     await evaluate(`openThread(${JSON.stringify(thread)})`);

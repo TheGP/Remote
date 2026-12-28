@@ -60,6 +60,10 @@ class CodexConnection extends EventEmitter {
       ({ command, args, env } = localLaunch(options));
       cwd = options.localCwd;
       if (localProxy) args.splice(-2, 2, 'proxy');
+      if (this.conversationMcp && !localProxy) {
+        args.push('-c', `mcp_servers.remote_codex_conversations.url=${JSON.stringify(this.conversationMcp.url)}`, '-c', 'mcp_servers.remote_codex_conversations.bearer_token_env_var="REMOTE_CODEX_CONVERSATIONS_TOKEN"');
+        env.REMOTE_CODEX_CONVERSATIONS_TOKEN = this.conversationMcp.token;
+      }
       if (schedulerMcp) {
         args.push('-c', `mcp_servers.remote_codex_scheduler.url=${JSON.stringify(schedulerMcp.url)}`, '-c', 'mcp_servers.remote_codex_scheduler.bearer_token_env_var="REMOTE_CODEX_SCHEDULER_TOKEN"');
         env.REMOTE_CODEX_SCHEDULER_TOKEN = schedulerMcp.token;
@@ -188,6 +192,8 @@ class CodexConnection extends EventEmitter {
       }
       const result = await this.call('initialize', { clientInfo: { name: 'remote_codex', title: 'Remote Codex', version }, capabilities: { experimentalApi: true } });
       this.write({ method: 'initialized', params: {} });
+      if (options.mode === 'ssh' && this.conversationMcp) this.conversationMcp = await this.conversationMcp;
+      if (this.child !== child) throw new Error('The agent connection changed.');
       this.ready = true;
       return result;
     } catch (error) {
@@ -266,6 +272,10 @@ class CodexConnection extends EventEmitter {
   }
 
   call(method, params = {}, timeout = 90000) {
+    if (this.options?.mode === 'ssh' && this.conversationMcp?.command && ['thread/start', 'thread/resume', 'thread/fork'].includes(method)) {
+      const { command, args } = this.conversationMcp;
+      params = { ...params, config: { ...params.config, 'mcp_servers.remote_codex_shortcuts': { command, args } } };
+    }
     if (method === 'review/start' && params.serviceTierForTurn !== undefined) return this.startReview(params, timeout);
     if (method === 'thread/tokenUsage/read') return this.readTokenUsage(params.threadId, timeout);
     return new Promise((resolve, reject) => {

@@ -75,6 +75,7 @@ fieldset{border:0;padding:0;margin:0;min-width:0}dialog select#connection-mode{w
 .usage-reset{padding:10px 0}.usage-reset+.usage-reset{border-top:1px solid var(--border)}.usage-reset-label{display:block;color:var(--muted);font-size:11px;margin-bottom:4px}.usage-reset time{display:flex;align-items:baseline;justify-content:space-between;gap:14px;font-size:14px;font-variant-numeric:tabular-nums}.usage-reset time strong{font-weight:600}.usage-reset time span{white-space:nowrap}
 
 .usage-credits{border-top:1px solid var(--border);margin-top:4px;padding-top:10px}.usage-credits h3{margin:0;font-size:12px;font-weight:600}
+.usage-credits .usage-reset:has(button){display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:14px}.usage-credits button{grid-column:2;grid-row:1/3;align-self:center;font-size:12px}
 
 .changed-files{margin:12px 0 24px;border:1px solid var(--border);border-radius:8px;font-size:11px;background:var(--surface);overflow:hidden}.changed-files>summary{cursor:pointer;padding:10px 12px;font-weight:550}.change-counts{display:inline-flex;gap:8px;font-variant-numeric:tabular-nums;white-space:nowrap}.changed-files>summary .change-counts{float:right}.changed-file{display:flex;align-items:center;gap:12px;width:100%;padding:8px 12px;text-align:left;border:0;border-top:1px solid var(--border);background:none;font-size:11px;cursor:pointer;list-style:none}.changed-file::-webkit-details-marker{display:none}.changed-file::before{content:"›";color:var(--muted);width:8px;flex-shrink:0}.changed-file-entry[open]>.changed-file::before{content:"⌄"}.changed-file:hover{background:var(--accent-bg)}.changed-file-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.changed-file .open-changed-file{width:20px;height:20px;padding:2px;flex-shrink:0}.changed-file small{color:var(--muted);font-size:10px}.diff-added{color:light-dark(#287345,#83c99b)}.diff-removed{color:light-dark(#a8443e,#e79b95)}.diff-hunk{color:var(--accent)}.changed-file-content{padding:0 12px 10px}.changed-file-diff{max-height:min(420px,60vh);overflow:auto;margin:0;border:1px solid var(--border);border-radius:6px;background:var(--code)}.changed-file-diff pre{font:11px/20px ui-monospace,SFMono-Regular,Consolas,monospace;margin:0;padding:0;white-space:pre;width:max-content;min-width:100%}.changed-file-diff pre+pre{border-top:1px solid var(--border)}
 
@@ -83,9 +84,20 @@ fieldset{border:0;padding:0;margin:0;min-width:0}dialog select#connection-mode{w
 
 .sound-setting{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px}.sound-setting label{display:flex;align-items:center;gap:8px;margin:0}.sound-setting input{width:14px;height:14px;margin:0;padding:0;accent-color:var(--accent)}.sound-setting+p{margin:6px 0 12px}
 
+#shortcut-approval{width:540px}#shortcut-approval h2{margin:0;font-size:21px}#shortcut-preview{max-height:55vh;overflow:auto;user-select:text}#shortcut-preview pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--code);padding:12px;border-radius:6px}
 #shortcut-dialog{max-height:92vh;overflow:auto;width:560px;padding:20px 24px}
 .shortcut-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-#shortcut-dialog h2{font-size:22px;letter-spacing:-.5px;margin:0}
+#shortcut-dialog h2,#share-dialog h2{font-size:22px;letter-spacing:-.5px;margin:0}
+#share-dialog{width:510px;max-height:92vh;overflow:auto}
+#share-dialog p{margin:10px 0}
+#share-list{max-height:45vh;overflow:auto;border-block:1px solid var(--border)}
+#share-list>div{display:flex;align-items:baseline;gap:12px;padding:9px 0}
+#share-list>div+div{border-top:1px solid var(--border)}
+#share-list label{margin:0;font-size:12px;overflow-wrap:anywhere}
+#share-list details{flex:1;min-width:100px;font-size:11px;color:var(--muted)}
+#share-list summary{cursor:pointer;text-align:right}
+#share-list pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:var(--fg)}
+#share-error{color:var(--error)}
 #shortcut-tabs{display:flex;gap:2px;padding:3px;border:1px solid var(--border);border-radius:9px;background:var(--bg)}
 #shortcut-tabs button{border:0;border-radius:6px;background:transparent;color:var(--muted);padding:6px 14px;font-size:12px;font-weight:550}
 #shortcut-tabs button:hover{color:var(--fg)}

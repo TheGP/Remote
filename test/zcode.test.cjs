@@ -45,6 +45,27 @@ async function history(f) {
   return thread;
 }
 const commands = f => f.requests.filter(request => request.method === 'v4/command');
+test('slow shortcut setup cannot stall ZCode history and retries on resume', { timeout: 8000 }, async t => {
+  const f = await fixture(t);
+  const runtime = await f.connection.runtime(f.directory);
+  runtime.receive({ method: 'remote-codex/ready', params: { shortcuts: true } });
+  const write = runtime.write.bind(runtime);
+  const attempts = [];
+  t.mock.method(runtime, 'write', message => {
+    if (message.method !== 'session/resume') return write(message);
+    attempts.push(message);
+    if (attempts.length > 1) runtime.receive({ id: message.id, result: {} });
+  });
+  const thread = await history(f);
+  assert.equal(attempts.length, 1);
+  runtime.receive({ id: attempts[0].id, result: {} });
+  assert.ok(!f.requests.some(request => request.id === attempts[0].id));
+  await f.connection.call('thread/resume', { threadId: thread.id });
+  await f.connection.call('thread/resume', { threadId: thread.id });
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].params.sessionId, 'history-session');
+});
+
 test('ZCode leaves automatic titles open for OpenRouter and preserves custom names', async t => {
   const f = await fixture(t), c = f.connection;
   const { thread } = await c.call('thread/start', { cwd: f.directory });
@@ -380,6 +401,10 @@ test('ZCode usage reads the selected provider without issuing a chat command', a
   const usage = f.requests.filter(request => request.method === 'remote-codex/usage');
   assert.equal(usage[0].params.modelSelection, null);
   assert.deepEqual(usage[1].params.modelSelection, { providerId: 'fixture', modelId: 'model-a', options: { reasoningLevel: 'high' } });
+  const result = await f.connection.call('account/rateLimitResetCredit/consume', { model: modelId('fixture', 'model-a'), creditId: 'weekly', idempotencyKey: 'attempt' });
+  assert.equal(result.outcome, 'reset');
+  assert.deepEqual(f.requests.find(request => request.method === 'remote-codex/use-reset').params,
+    { modelSelection: usage[1].params.modelSelection, creditId: 'weekly', idempotencyKey: 'attempt' });
   assert.deepEqual(commands(f), []);
 });
 
@@ -410,6 +435,14 @@ test('ZCode usage maps chat quotas and plan dates and fences an account change',
   assert.match(partial.usageMessage, /plan details.*unavailable/);
   await assert.rejects(readZCodeUsage({ family: 'zai', authenticate: async () => { throw new Error('project_token_login_failed'); } }, fetcher), /Reopen Usage to retry/);
   assert.match((await readZCodeUsage({ family: 'custom', authenticate: () => assert.fail('A custom model tried to use account credentials') }, fetcher)).usageMessage, /individual Coding Plan/);
+  const scope = async (family, userId, accountScope) => (await readZCodeUsage({
+    family, authenticate: async () => ({ apiKey: 'fixture-credential', userId, accountScope })
+  }, fetcher)).rateLimits.resetScope;
+  const original = await scope('zai', 'first', 'login');
+  assert.match(original, /^[a-f0-9]{64}$/);
+  assert.equal(await scope('zai', 'first', 'renewed'), original);
+  assert.notEqual(await scope('zai', 'second', 'login'), original);
+  assert.notEqual(await scope('bigmodel', 'first', 'login'), original);
 });
 
 test('ZCode limits the first history page and keeps older turns reachable', async t => {

@@ -1,11 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const http = require('node:http');
-const { createHash, randomUUID, randomBytes, timingSafeEqual } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { validateQueue } = require('./queues.cjs');
 
 const statuses = new Set(['pending', 'sending', 'sent', 'cancelled', 'unconfirmed']);
-const protocols = new Set(['2025-03-26', '2025-06-18', '2025-11-25']);
 const scheduleDraftConflict = 'SCHEDULE_DRAFT_CONFLICT';
 
 const scheduleRequestHash = message => createHash('sha256').update(JSON.stringify([message.input, message.turnSettings])).digest('hex');
@@ -193,56 +191,28 @@ class Scheduler {
 }
 
 async function createSchedulerMcp({ store, context, changed = () => {} }) {
-  const token = randomBytes(32).toString('hex');
+  // The SSH schedule helper ships without desktop MCP support.
+  const { createLocalMcp } = require('./local-mcp.cjs');
   const tools = [
     { name: 'schedule_task', description: 'Schedule one follow-up message in this conversation. Use this instead of sleeping for long waits. Saved across app restarts; sends automatically when the app is connected locally and the chat is idle, including overdue tasks after wake. Does not wake the computer. Only schedule work the user requested.', inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: 'Complete instructions to send later; include the necessary context.' }, delay_seconds: { type: 'number', exclusiveMinimum: 0, description: 'Seconds from now, e.g. 21600 for 6 hours or 43200 for 12 hours.' }, run_at: { type: 'string', description: 'ISO 8601 timestamp with explicit timezone; use either run_at or delay_seconds.' } }, required: ['prompt'], additionalProperties: false, oneOf: [{ required: ['delay_seconds'] }, { required: ['run_at'] }] }, annotations: { destructiveHint: false, openWorldHint: false } },
     { name: 'list_scheduled_tasks', description: 'List saved scheduled tasks and delivery statuses for this conversation, with the current time.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true, openWorldHint: false } },
     { name: 'cancel_scheduled_task', description: 'Cancel a pending follow-up in this conversation.', inputSchema: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'], additionalProperties: false }, annotations: { idempotentHint: true, openWorldHint: false } }
   ];
-  const server = http.createServer(async (request, response) => {
-    const end = (status, data) => { response.writeHead(status, { 'Content-Type': 'application/json' }); response.end(data === undefined ? undefined : JSON.stringify(data)); };
-    const authorization = Buffer.from(request.headers.authorization || '');
-    const expected = Buffer.from('Bearer ' + token);
-    if (request.headers.origin || request.headers.host !== `127.0.0.1:${server.address().port}` || authorization.length !== expected.length || !timingSafeEqual(authorization, expected)) return end(403);
-    if (request.url !== '/mcp') return end(404);
-    if (request.method !== 'POST') { response.setHeader('Allow', 'POST'); return end(405); }
-    if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) return end(415);
-    if (request.headers['mcp-protocol-version'] && !protocols.has(request.headers['mcp-protocol-version'])) return end(400);
-    let message;
-    try {
-      const chunks = []; let size = 0;
-      for await (const chunk of request) { size += chunk.length; if (size > 65536) { end(413); return; } chunks.push(chunk); }
-      message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    } catch { return end(400); }
-    if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string' || Array.isArray(message)) return end(400);
-    if (message.id === undefined) return end(202);
-    const reply = result => end(200, { jsonrpc: '2.0', id: message.id, result });
-    if (message.method === 'initialize') return reply({ protocolVersion: protocols.has(message.params?.protocolVersion) ? message.params.protocolVersion : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'remote-codex-scheduler', version: '1.0.0' } });
-    if (message.method === 'ping') return reply({});
-    if (message.method === 'tools/list') return reply({ tools });
-    if (message.method !== 'tools/call') return end(200, { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found.' } });
-    try {
-      const params = message.params;
-      const threadId = params?._meta?.threadId;
-      if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Codex did not provide the conversation ID; no task was changed.');
-      if (!tools.some(tool => tool.name === params.name)) throw new Error('Unknown scheduler tool.');
-      const thread = await context(threadId);
-      const args = params.arguments || {};
-      let result;
-      if (params.name === 'schedule_task') result = store.add(thread, args, params._meta.itemId || params._meta.callId);
-      else if (params.name === 'list_scheduled_tasks') result = { now: new Date().toISOString(), tasks: store.list(threadId) };
-      else {
-        if (typeof args.task_id !== 'string') throw new Error('Provide task_id.');
-        result = store.cancel(args.task_id, threadId);
-      }
-      changed();
-      return reply({ content: [{ type: 'text', text: JSON.stringify(result) }] });
-    } catch (error) { return reply({ isError: true, content: [{ type: 'text', text: error.message }] }); }
+  return createLocalMcp('remote-codex-scheduler', tools, async params => {
+    const threadId = params?._meta?.threadId;
+    if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Codex did not provide the conversation ID; no task was changed.');
+    const thread = await context(threadId);
+    const args = params.arguments || {};
+    let result;
+    if (params.name === 'schedule_task') result = store.add(thread, args, params._meta.itemId || params._meta.callId);
+    else if (params.name === 'list_scheduled_tasks') result = { now: new Date().toISOString(), tasks: store.list(threadId) };
+    else {
+      if (typeof args.task_id !== 'string') throw new Error('Provide task_id.');
+      result = store.cancel(args.task_id, threadId);
+    }
+    changed();
+    return result;
   });
-  server.requestTimeout = 15000;
-  server.headersTimeout = 10000;
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  return { server, url: `http://127.0.0.1:${server.address().port}/mcp`, token };
 }
 
 module.exports = { ScheduleStore, Scheduler, createSchedulerMcp, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity, validateScheduledMessage };

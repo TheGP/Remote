@@ -1,3 +1,4 @@
+const defaultShortcuts = [{ id: 'review', label: 'Review', prompt: '$cr ur changes' }];
 const defaultResponseRules = {
   instructions: 'Use the JSON condition as the goal and the reply as evidence. First check whether the agent needs help or has finished the check. “I only checked part of it” is insufficient evidence. “Warnings: uploads stall. No critical issues. No edits made.” is a completed review with a fixable issue. Evaluate all findings together.',
   retries: 1,
@@ -35,4 +36,4 @@ function workflowSystemPrompt(prompt, rules, previous) {
     ...actions.map(action => rules[action].word + ' — ' + rules[action].when.trim())].filter(Boolean).join('\n');
 }
 
-if (typeof module !== 'undefined') module.exports = { defaultResponseRules, checkActions, previousActions, validResponseRules, workflowSystemPrompt };
+if (typeof module !== 'undefined') module.exports = { defaultShortcuts, defaultResponseRules, checkActions, previousActions, validResponseRules, workflowSystemPrompt };

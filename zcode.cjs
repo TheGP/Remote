@@ -13,7 +13,7 @@ const { tokenTotals } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
 
 const unconfirmedEdit = error => Object.assign(new Error(`Edit may have been submitted; check conversation history before retrying. ${error.message || error}`), { uncertain: true });
-const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/items/read', 'thread/tokenUsage/read', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'queue/delete', 'queue/resume', 'queue/sendNow', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read'];
+const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/items/read', 'thread/tokenUsage/read', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'queue/delete', 'queue/resume', 'queue/sendNow', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read', 'account/rateLimitResetCredit/consume'];
 const MAX_FRAME = 32 * 1024 * 1024;
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const namespace = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
@@ -130,6 +130,7 @@ class WorkspaceRuntime extends EventEmitter {
   }
   async start() {
     const launch = localLaunch(this.owner.options, this.cwd);
+    if (this.owner.conversationMcp?.command) launch.args.push(this.owner.conversationMcp.configPath);
     const child = this.owner.spawnProcess(launch.command, launch.args, { stdio: ['pipe', 'pipe', 'pipe'], cwd: this.cwd, env: launch.env, windowsHide: true });
     this.child = child;
     const decoder = new StringDecoder('utf8'); let buffer = '';
@@ -216,7 +217,10 @@ class WorkspaceRuntime extends EventEmitter {
   }
   receive(message) {
     if (this.closed) return;
-    if (message.method === 'remote-codex/ready') { this.hostReady = true; this.emit('state'); return; }
+    if (message.method === 'remote-codex/ready') {
+      if (message.params?.shortcuts) this.shortcutSessions = new Map();
+      this.hostReady = true; this.emit('state'); return;
+    }
     if (message.method === 'remote-codex/error') { this.fail(new Error(message.params?.message || 'ZCode host failed.')); return; }
     if (!message.method && this.pending.has(message.id)) {
       const pending = this.pending.get(message.id); this.pending.delete(message.id); clearTimeout(pending.timer);
@@ -224,14 +228,27 @@ class WorkspaceRuntime extends EventEmitter {
       return;
     }
     if (message.method === 'v4/conversation/frame') { this.frame(message.params); return; }
-    if (message.id !== undefined) {
+    if (message.id !== undefined && message.method) {
       if (['interaction/requestPermission', 'interaction/requestUserInput'].includes(message.method)) return;
       this.write({ id: message.id, error: { code: -32601, message: 'Remote Codex does not support this host request.' } });
       const sessionId = message.params?.sessionId;
       this.owner.notify('error', { threadId: typeof sessionId === 'string' && sessionId ? threadId(this.cwd, sessionId) : undefined, message: `ZCode requested an unsupported host feature: ${message.method}` });
     }
   }
-  async subscribe(topic, force = false) {
+  configureShortcuts(sessionId) {
+    if (!this.shortcutSessions.has(sessionId)) {
+      const setup = this.request('session/resume', { workspace: this.workspace, sessionId }, 2000).then(() => true, () => {
+        this.shortcutSessions.delete(sessionId);
+        this.owner.emit('diagnostic', { event: 'zcode.shortcuts.unavailable', details: { provider: 'zcode' } });
+      });
+      this.shortcutSessions.set(sessionId, setup);
+    }
+    return this.shortcutSessions.get(sessionId);
+  }
+  async subscribe(topic, force = false, retryShortcuts = false) {
+    if (this.shortcutSessions && topic.startsWith('conversation/') && (retryShortcuts || !this.topics.has(topic))) {
+      await this.configureShortcuts(topic.slice('conversation/'.length));
+    }
     let slot = this.topics.get(topic);
     if (slot?.state && !force) return slot;
     if (slot?.subscribing) { await slot.subscribing; return slot; }
@@ -625,10 +642,14 @@ class ZCodeConnection extends EventEmitter {
       const result = await runtime.request('mcp/list', { workspace: runtime.workspace, mode: 'connect' });
       return { data: Object.entries(result.statuses).map(([name, status]) => ({ name, status: status.status, toolCount: status.toolCount })), nextCursor: null };
     }
-    if (method === 'account/read' || method === 'account/rateLimits/read') {
+    if (method === 'account/read' || method === 'account/rateLimits/read' || method === 'account/rateLimitResetCredit/consume') {
       const runtime = await this.runtime(this.options.localCwd);
       const modelSelection = params.model ? this.selection(params.model) : null;
-      return runtime.request(method === 'account/read' ? 'remote-codex/account' : 'remote-codex/usage', { modelSelection });
+      if (method === 'account/rateLimitResetCredit/consume') {
+        return runtime.request('remote-codex/use-reset', { modelSelection, creditId: params.creditId, idempotencyKey: params.idempotencyKey });
+      }
+      if (method === 'account/read') return runtime.request('remote-codex/account', { modelSelection });
+      return runtime.request('remote-codex/usage', { modelSelection, includeResets: params.excludeResetCreditDetails === false });
     }
     if (method === 'model/list' || method === 'collaborationMode/list') {
       const runtime = await this.runtime(this.options.localCwd), catalog = await runtime.request('remote-codex/catalog', {});
@@ -643,6 +664,7 @@ class ZCodeConnection extends EventEmitter {
       const runtime = await this.runtime(params.cwd || this.options.localCwd), sessionId = randomUUID();
       const selection = params.model ? this.selection(params.model, params.reasoningEffort) : undefined;
       await runtime.command(null, 'createSession', { workspaceId: runtime.cwd, sessionId, config: { ...(selection ? { modelSelection: selection } : {}), mode: params.sandbox === 'danger-full-access' ? 'yolo' : 'build', followupMode: 'queue' } });
+      runtime.shortcutSessions?.set(sessionId, true);
       const slot = await runtime.subscribe('conversation/' + sessionId);
       return { thread: this.thread(runtime, slot.state) };
     }
@@ -656,7 +678,9 @@ class ZCodeConnection extends EventEmitter {
       if (!stat.isFile() || stat.size > 20 * 1024 * 1024) throw new Error('File exceeds 20 MB.');
       return { dataBase64: (await fs.promises.readFile(params.path)).toString('base64') };
     }
-    const target = await this.target(params.threadId), runtime = await this.runtime(target.cwd), slot = await runtime.subscribe('conversation/' + target.sessionId);
+    const target = await this.target(params.threadId), runtime = await this.runtime(target.cwd);
+    const retryShortcuts = ['thread/resume', 'turn/start', 'review/start', 'thread/edit'].includes(method);
+    const slot = await runtime.subscribe('conversation/' + target.sessionId, false, retryShortcuts);
     if (method === 'thread/read' || method === 'thread/resume') {
       const { rows, meta, logEpoch } = slot.state, { firstRowId } = rows;
       // Long snapshots contain only the tail. Never title a chat from a follow-up.

@@ -7,7 +7,7 @@ const { ZCodeConnection, connectionOptions: zcodeOptions, zcodeMethods } = requi
 const rendererMethods = Object.freeze(['thread/list', 'thread/read', 'thread/resume', 'thread/start', 'thread/fork', 'thread/revert', 'thread/edit', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'thread/items/list', 'thread/items/read', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update', 'project/list', 'project/create', 'project/update', 'project/move', 'turn/start', 'turn/steer', 'turn/interrupt', 'model/list', 'account/read', 'account/rateLimits/read', 'fs/readDirectory', 'skills/list', 'collaborationMode/list', 'thread/compact/start', 'review/start', 'mcpServerStatus/list', 'queue/delete', 'queue/resume', 'queue/sendNow']);
 const providers = Object.freeze({
   codex: {
-    id: 'codex', name: 'Codex', methods: [...rendererMethods.filter(method => !method.startsWith('queue/') && method !== 'thread/edit'), 'fs/readFile', 'thread/unsubscribe', 'experimentalFeature/list', 'thread/goal/get', 'thread/search'],
+    id: 'codex', name: 'Codex', methods: [...rendererMethods.filter(method => !method.startsWith('queue/') && method !== 'thread/edit'), 'fs/readFile', 'thread/unsubscribe', 'experimentalFeature/list', 'thread/goal/get', 'thread/search', 'account/rateLimitResetCredit/consume'],
     options(value) {
       const { codexPath, ...options } = codexOptions({ ...value, codexPath: value.executablePath ?? value.codexPath });
       return { ...options, executablePath: codexPath };
@@ -70,10 +70,11 @@ class AgentConnection extends EventEmitter {
   listProviders() { return Object.keys(this.registry).map(id => this.describe(id)); }
   supports(method) { return Boolean(this.provider?.methods.includes(method)); }
 
-  async connect(value) {
+  async connect(value, conversationMcp) {
     const options = connectionOptions(value, this.registry);
     const provider = providerFor(options.provider, this.registry);
     const adapter = provider.create(options);
+    if (conversationMcp) adapter.conversationMcp = conversationMcp;
     this.disconnect();
     const session = { generation: ++this.generation };
     this.adapter = adapter; this.provider = provider; this.session = session;

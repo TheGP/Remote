@@ -220,8 +220,10 @@ test('pending sends keep their own images and survive newer drafts, restarts and
   request('settle-draft', 'first', 'restore');
   assert.equal(restarted.read(target).revision, revision);
   assert.deepEqual(restarted.read(target).recovery, recovery);
+  assert.equal(restarted.read(target).recoveredTurnId, 'first');
   restarted.save(target, { text: 'Changed' });
   assert.equal(restarted.read(target).recovery, undefined);
+  assert.equal(restarted.read(target).recoveredTurnId, undefined);
   assert.deepEqual(restarted.pendingTurns(target), []);
 });
 

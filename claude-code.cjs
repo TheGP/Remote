@@ -11,7 +11,7 @@ const { rawThreadTitle, matchesTitleText } = require('./title-icons.js');
 const { readClaudeTokenUsage } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
 
-const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile'];
+const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile', 'skills/list'];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxImageBytes = 20 * 1024 * 1024;
 const historyCacheLimit = 4;
@@ -83,10 +83,39 @@ function userContent(content) {
     return [];
   });
 }
+async function claudeSkills(cwd, config) {
+  const skills = new Map();
+  for (const root of [config, path.join(cwd, '.claude')]) {
+    const directory = path.join(root, 'skills');
+    const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if ((!entry.isDirectory() && !entry.isSymbolicLink()) || !/^[\w.-]+$/.test(entry.name)) continue;
+      const file = path.join(directory, entry.name, 'SKILL.md');
+      try {
+        const stat = await fs.promises.stat(file);
+        if (!stat.isFile()) continue;
+        const source = stat.size <= 256 * 1024 ? await fs.promises.readFile(file, 'utf8') : '';
+        const header = source.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || '';
+        const description = header.match(/^description:[ \t]*(.+)$/m)?.[1]?.trim() || '';
+        skills.set(entry.name, { name: entry.name, description, path: file, enabled: true });
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
+      }
+    }
+  }
+  return { cwd, skills: [...skills.values()] };
+}
+
 function nativeInput(input) {
   return input.flatMap(part => {
     if (part.type === 'text') return [{ type: 'text', text: part.text }];
-    if (part.type === 'skill') return [];
+    if (part.type === 'skill') {
+      if (typeof part.name !== 'string' || !/^[\w.-]+$/.test(part.name)) throw new Error('Invalid Claude Code skill name.');
+      return [{ type: 'text', text: `Use the Skill tool to invoke /${part.name} for this request.` }];
+    }
     if (part.type !== 'image') throw new Error('Claude Code does not support this attachment type.');
     const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/=]+)$/.exec(part.url || '');
     if (!match || match[2].length > Math.ceil(maxImageBytes / 3) * 4) throw new Error('Claude Code requires a supported image of at most 20 MB.');
@@ -459,7 +488,7 @@ class ClaudeCodeConnection extends EventEmitter {
     if (turn.id !== turnId || !Array.isArray(turn.items) || !turn.items.length) throw new Error('Invalid saved Claude Code turn.');
     return turn;
   }
-  async loadIndex(record, refreshed) {
+  async loadIndex(record, refreshed, readOnly = false) {
     let stamp = this.indexStamp(record.id);
     if (record.index && record.indexStamp === stamp) return record.index;
     const session = this.session;
@@ -487,7 +516,7 @@ class ClaudeCodeConnection extends EventEmitter {
       record.index = new Map(headers.map(entry => [entry.id, entry]));
       record.turns ||= new Map();
       for (const turn of record.turns.values()) record.index.set(turn.id, this.header(turn));
-      if (rebuild && this.sessions.get(record.id) === record && !this.pendingSaves.has(record.id)) {
+      if (rebuild && !readOnly && this.sessions.get(record.id) === record && !this.pendingSaves.has(record.id)) {
         // A peer may have renamed or archived the chat during the scan.
         try {
           this.withWriter(record.id, () => {
@@ -625,6 +654,7 @@ class ClaudeCodeConnection extends EventEmitter {
   }
   thread(record) {
     return { id: record.id, cwd: record.cwd, name: record.name, preview: record.preview, model: record.model, createdAt: record.createdAt,
+      transcriptPath: this.native.get(record.id)?.file,
       updatedAt: Math.max(record.updatedAt || record.createdAt, seconds(this.native.get(record.id)?.mtime || 0)),
       status: { type: this.locks.has(record.id) ? 'active' : 'idle' }, historyMode: 'paginated' };
   }
@@ -691,7 +721,7 @@ class ClaudeCodeConnection extends EventEmitter {
     for (;;) {
       current();
       record = this.record(record.id);
-      if (!record.index || record.indexStamp !== this.indexStamp(record.id)) { await this.loadIndex(record); continue; }
+      if (!record.index || record.indexStamp !== this.indexStamp(record.id)) { await this.loadIndex(record, undefined, params.readOnly); continue; }
       const groups = new Map([...record.index.values()].flatMap(header => (header.steeredIds || []).map(id => [id, header.id])));
       const running = this.runs.get(record.id);
       for (const id of running?.steering.keys() || []) groups.set(id, running.turn.id);
@@ -727,11 +757,11 @@ class ClaudeCodeConnection extends EventEmitter {
           if (interrupted) summary.status = 'interrupted';
           return { ...summary, items: [] };
         }
-        const saved = record.turns.get(header.id) || loaded.get(header);
+        let saved = record.turns.get(header.id) || loaded.get(header);
         if (!saved) return native.get(header.id);
-        if (interrupted) saved.status = 'interrupted';
+        if (interrupted) saved = { ...saved, status: 'interrupted' };
         const recovered = recoveredTurn(native.get(header.id), saved);
-        if (recovered !== saved && JSON.stringify(recovered.items) !== JSON.stringify(saved.items)) {
+        if (!params.readOnly && recovered !== saved && JSON.stringify(recovered.items) !== JSON.stringify(saved.items)) {
           record.nativeHistory = true;
           this.persist(record, recovered);
         }
@@ -755,6 +785,11 @@ class ClaudeCodeConnection extends EventEmitter {
       return { data: this.models().map(model => ({ model, displayName: model, isDefault: model === this.defaultModel(), supportedReasoningEfforts: [] })), nextCursor: null };
     }
     if (method === 'collaborationMode/list') return { data: [{ mode: 'default', name: 'Default' }, { mode: 'plan', name: 'Plan' }], nextCursor: null };
+    if (method === 'skills/list') {
+      const config = this.launch.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+      const cwds = params.cwds || [params.threadId && this.record(params.threadId).cwd];
+      return { data: await Promise.all(cwds.map(cwd => claudeSkills(workspace(cwd || this.options.localCwd), config))) };
+    }
     if (method === 'fs/readDirectory') {
       const dir = params.path || params.directory || this.options.localCwd;
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -858,6 +893,7 @@ class ClaudeCodeConnection extends EventEmitter {
       const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: userContent(content), startedAtMs: at }] };
       const permission = params.collaborationMode?.mode === 'plan' ? 'plan' : mode === 'dangerFullAccess' ? 'bypassPermissions' : 'default';
       const args = [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(resume ? ['--resume', native.file] : ['--session-id', threadId])];
+      if (this.conversationMcp?.configPath && fs.existsSync(this.conversationMcp.configPath)) args.push('--mcp-config', this.conversationMcp.configPath);
       const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(content).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
       const child = this.spawnProcess(this.launch.command, args, { cwd, env: this.launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       const run = { record, turn, child, streams: new Map(), steering: new Map(), stopped: false, result: null, stderr: '' };

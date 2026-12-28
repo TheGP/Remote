@@ -13,7 +13,7 @@ const sameSharedValue = (kind, left, right) => isDeepStrictEqual(sharedValue(kin
 
 function sameThreadContent(left, right) {
   return left && right && left.updatedAt === right.updatedAt && left.preview === right.preview
-    && isDeepStrictEqual({ ...left, project: right.project, name: right.name }, right);
+    && isDeepStrictEqual({ ...left, project: right.project, name: right.name }, { ...right, project: right.project });
 }
 
 function canAdvanceThread(op, previous, entry) {
@@ -23,7 +23,7 @@ function canAdvanceThread(op, previous, entry) {
 
 function advanceThread(op, previous, entry) {
   op.observedThreadRevision = entry.revision;
-  if (!op.localThread?.moved) op.value.project = entry.value.project;
+  if (!op.localThread?.moved && entry.value.project !== undefined) op.value.project = entry.value.project;
   if (entry.previousName === (op.value.name ?? '') && op.value.name !== entry.value.name) op.staleThreadName = entry.previousName;
   if (entry.manualName || previous.name !== entry.value.name || op.staleThreadName !== undefined || !op.value.name) {
     op.value.name = entry.value.name;
@@ -59,6 +59,7 @@ class ConversationSync {
     this.threadMetadataClock = 0;
     this.threadMetadataFloor = 0;
     this.threadMetadataVersions = new Map();
+    this.threadProjectVersions = new Map();
   }
   load() {
     if (this.namespace === this.shared.key) return;
@@ -74,6 +75,7 @@ class ConversationSync {
     this.state = state;
     this.applyRetries.clear();
     this.threadMetadataVersions.clear();
+    this.threadProjectVersions.clear();
     this.threadMetadataFloor = ++this.threadMetadataClock;
     // Migrate failed records that older builds stored as observed revisions.
     let migrated = false;
@@ -512,6 +514,9 @@ class ConversationSync {
       }
       if (context?.acknowledgedThread !== true && (previous?.revision !== entry.revision || !isDeepStrictEqual(previous?.value, entry.value))) {
         this.markThreadMetadata(entry.key);
+        if (previous?.value ? previous.value.project !== entry.value?.project : entry.value?.project) {
+          this.threadProjectVersions.set(entry.machine, this.threadMetadataClock);
+        }
       }
     }
     if (entry.kind === 'thread' && entry.value === null) {

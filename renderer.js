@@ -20,6 +20,7 @@ const editorDrafts = new Map();
 const composerSends = new Map();
 const unconfirmedDrafts = new Map();
 const workflows = new Map(), workflowResults = new Map();
+let workflowAccessRevision = 0;
 const composerSend = () => state.thread ? composerSends.get(queueKey(state.thread.id)) : state.sendOperation;
 const composerSending = () => Boolean(composerSend());
 const resending = () => composerSend()?.edit;
@@ -188,6 +189,7 @@ function saveComposerDraft(deferred = false) {
   const expected = drafts.expected;
   const patch = { ...snapshot, ...(changedImages || pending?.hasImages ? { images } : {}) };
   const saved = revision => {
+    if (revision !== drafts.revision) drafts.recoveredTurnId = null;
     drafts.revision = revision ?? null;
     drafts.expected = composerExpected(snapshot.text || images.length ? snapshot : null);
     drafts.snapshot = snapshot;
@@ -321,8 +323,15 @@ function consumeSentDraft(target, revision, operation, message) {
   if (!api.settleDraft || !revision || !started) return api.consumeDraft(target, revision);
   const recovery = { previousTurnId: operation.previousTurnId, historyEpoch: started.historyEpoch, sourceCommandId: started.sourceCommandId, speed: message.speed, legacySpeed: message.legacySpeed,
     skills: message.input.filter(part => part.type === 'skill') };
-  if (isTerminalTurn(started) || !api.consumeDraft(target, revision, started.id, recovery)) return false;
+  const interrupted = isTerminalTurn(started);
+  if (interrupted && identityProvider(target.threadId) !== 'codex') return false;
+  if (!api.consumeDraft(target, revision, started.id, recovery)) return false;
+  if (interrupted && !editorForTurn(target, started.id)) {
+    api.settleDraft(target, started.id, 'restore');
+    return false;
+  }
   unconfirmedDrafts.set(pendingDraftKey(target.threadId, started.id, target.machine), { target, turnId: started.id, ...recovery, text: message.text, attachmentCount: message.images?.length });
+  if (interrupted) settleSentDraft(target.threadId, started);
   return true;
 }
 function reopenedDrafts(threadId) {
@@ -415,6 +424,10 @@ async function reconcileSentDrafts(thread, history, retried = false) {
     }
   }
 }
+function editorForTurn(target, turnId) {
+  const editor = composerSends.get(target.machine + ':' + target.threadId)?.edit || state.messageEdit;
+  if (editor?.turnId === turnId && editor.thread.id === target.threadId && editor.draftTarget.machine === target.machine) return editor;
+}
 async function settleSentDraft(threadId, turn, fromCompletion = false) {
   if (!unconfirmedDrafts.size) return;
   const key = pendingDraftKey(threadId, turn.id), pending = unconfirmedDrafts.get(key);
@@ -424,6 +437,11 @@ async function settleSentDraft(threadId, turn, fromCompletion = false) {
   if (!confirmed && (pending.confirmed || !isTerminalTurn(turn))) return;
   pending.confirmed = confirmed;
   const { target, turnId, message } = pending;
+  const editor = !confirmed && !message && identityProvider(threadId) === 'codex' && editorForTurn(target, turnId);
+  if (editor) {
+    editor.interruptedTurn = turn;
+    return;
+  }
   pending.saving = true;
   try {
     if (message) {
@@ -471,6 +489,7 @@ function activateComposerDraft() {
     drafts.target = target;
     drafts.revision = saved?.revision ?? null;
     drafts.recovery = saved?.recovery;
+    drafts.recoveredTurnId = saved?.recoveredTurnId;
     if (!target.threadId) {
       const key = newDraftKey(target);
       if (draftErrors.has(key) || visibleError?.draftKey) renderScopedError(true);
@@ -479,6 +498,7 @@ function activateComposerDraft() {
     drafts.expected = composerExpected(saved);
     if (saved) {
       $('prompt').value = saved.text; state.images = saved.images; $('send-time').value = String(saved.hours ?? 0);
+      cacheDraftIndicator(target, Boolean(saved.text.trim() || saved.images.length));
       const hasContent = Boolean(saved.text || saved.images.length);
       if (!target.threadId && hasContent) automaticNewChatModel = null;
       const projectProvider = !target.threadId && target.projectId && hasContent ? identityProvider(target.projectId) : null;
@@ -580,7 +600,7 @@ async function restoreLastDraft(preferredThread = null) {
       }
       if (state.options !== options || state.thread?.id !== thread.id) return;
       const record = find();
-      if (record?.item.type === 'userMessage' && !state.active.has(thread.id)) {
+      if (record?.item.type === 'userMessage' && (!nativeEdit || !state.active.has(thread.id))) {
         if (!nativeEdit && openMessageEdit(record)) return;
         if (nativeEdit && record.item.canEdit === true) {
           if (record.item.id === saved.target.itemId && openMessageEdit(record)) return;
@@ -649,6 +669,18 @@ $('file-opener').onchange = async () => {
   try { await savePreferences({ fileOpener: control.value }); }
   catch (error) { control.value = previous; showError(error); }
   finally { control.disabled = false; }
+};
+$('zcode-auto-reset').onchange = async () => {
+  const control = $('zcode-auto-reset'), machine = accessKey();
+  control.disabled = true;
+  try {
+    const enabled = await api.setZCodeAutoReset(machine, control.checked);
+    (preferences.zcodeAutoReset ||= {})[machine] = { enabled };
+  } catch (error) { $('settings-error').textContent = error.message; }
+  finally {
+    control.checked = preferences.zcodeAutoReset?.[accessKey()]?.enabled === true;
+    control.disabled = false;
+  }
 };
 $('skip-test-diffs').onchange = async () => {
   const control = $('skip-test-diffs'); const previous = preferences.skipTestDiffs !== false;
@@ -782,6 +814,9 @@ function updateSettingsActions() {
 }
 
 function fillSettings(options) {
+  $('share-shortcuts').hidden = !api.exportShortcuts || !api.importShortcuts;
+  $('zcode-auto-reset-setting').hidden = !api.setZCodeAutoReset;
+  $('zcode-auto-reset').checked = preferences.zcodeAutoReset?.[accessKey()]?.enabled === true;
   $('history-sync-interval').value = String(preferences.historySyncMinutes ?? 10);
   $('skip-test-diffs').checked = preferences.skipTestDiffs !== false;
   $('completion-sound').checked = preferences.completionSound !== false;
@@ -1152,12 +1187,13 @@ function applyRateLimit(snapshot) {
   usage.account = { ...account, rateLimits: !account.rateLimits || id === (account.rateLimits.limitId || 'codex') ? merged : account.rateLimits, rateLimitsByLimitId: { ...account.rateLimitsByLimitId, [id]: merged } };
 }
 async function refreshUsage() {
-  if (!state.connected || usage.reading || !supports('account/rateLimits/read')) return;
+  if (!state.connected || usage.reading || usage.resetting === usage.generation || !supports('account/rateLimits/read')) return;
+  const excludeResetCreditDetails = selectedProvider() === 'zcode' && !$('usage-panel').matches(':popover-open');
   const request = { options: state.options, generation: usage.generation, updates: [] }; usage.reading = request;
   renderUsage();
   try {
     const model = selectedProvider() === 'zcode' ? $('model').value : '';
-    const result = await rpc('account/rateLimits/read', { excludeResetCreditDetails: false, ...(model ? { model } : {}) });
+    const result = await rpc('account/rateLimits/read', { excludeResetCreditDetails, ...(model ? { model } : {}) });
     if (request.options !== state.options || request.generation !== usage.generation || !state.connected) return;
     usage.account = result;
     for (const snapshot of request.updates) applyRateLimit(snapshot);
@@ -1167,7 +1203,31 @@ async function refreshUsage() {
       if (selectedProvider() === 'zcode') usage.account = null;
       usage.error = error.message;
     }
-  } finally { if (usage.reading === request) { usage.reading = null; renderUsage(); } }
+  } finally {
+    if (usage.reading === request) {
+      usage.reading = null;
+      if (excludeResetCreditDetails && $('usage-panel').matches(':popover-open')) await refreshUsage();
+      else renderUsage();
+    }
+  }
+}
+async function useUsageReset(credit) {
+  if (usage.resetting != null || usage.reading || usage.error || !state.connected || !usage.account?.rateLimitResetCredits?.credits?.includes(credit)) return;
+  const generation = usage.generation;
+  usage.resetting = generation; usage.resetNotice = null; renderUsage();
+  let outcome;
+  try {
+    outcome = await api.useUsageReset({ machine: accessKey(), provider: selectedProvider(), model: usage.model, creditId: credit.id });
+  } catch { outcome = 'unconfirmed'; }
+  finally { usage.resetting = null; }
+  if (generation !== usage.generation || !state.connected || outcome === 'cancelled') { renderUsage(); return; }
+  const notices = {
+    reset: 'Reset applied.', alreadyRedeemed: 'Reset already applied.',
+    notSubmitted: 'Could not check available resets. No reset was sent. Try again.',
+    nothingToReset: 'No limits are eligible for a reset right now.', noCredit: 'This reset is no longer available.'
+  };
+  usage.resetNotice = { generation, text: notices[outcome] || 'Reset unconfirmed. Check your remaining resets before trying again.' };
+  await refreshUsage();
 }
 function usageWindowLabel(minutes, fallback) {
   if (!Number.isFinite(minutes) || minutes <= 0) return fallback;
@@ -1295,8 +1355,19 @@ function renderUsage() {
     const heading = document.createElement('h3'); heading.textContent = `Early resets · ${resets.availableCount} available`; section.append(heading);
     const available = (resets.credits || []).filter(credit => credit.status === 'available' && (credit.expiresAt == null || credit.expiresAt > Date.now() / 1000))
       .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
-    for (const credit of available) section.append(usageDateRow(`${credit.title || 'Reset'} · expires`, credit.expiresAt, credit.expiresAt === null ? 'No expiry' : 'Expiry unavailable'));
-    if (available.length < resets.availableCount) {
+    for (const credit of available) {
+      const label = (credit.title || 'Reset') + (credit.count > 1 ? ` × ${credit.count} · earliest expiry` : ' · expires');
+      const row = usageDateRow(label, credit.expiresAt, credit.expiresAt === null ? 'No expiry' : 'Expiry unavailable');
+      if (api.useUsageReset && resets.availableCount > 0 && credit.id) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'subtle'; button.textContent = 'Use reset';
+        button.disabled = Boolean(usage.reading || usage.error || usage.resetting != null);
+        button.onclick = () => useUsageReset(credit);
+        row.append(button);
+      }
+      section.append(row);
+    }
+    if (available.reduce((sum, credit) => sum + (credit.count || 1), 0) < resets.availableCount) {
       const unknown = document.createElement('p'); unknown.className = 'muted'; unknown.textContent = 'Some expiry dates unavailable.'; section.append(unknown);
     }
     details.push(section);
@@ -1307,6 +1378,15 @@ function renderUsage() {
     if (account.plan.renewsAt) details.push(usageDateRow('Plan renews', account.plan.renewsAt));
   }
   const notices = [];
+  if (usage.resetting === usage.generation) notices.push('Checking reset…');
+  else if (usage.resetNotice?.generation === usage.generation) notices.push(usage.resetNotice.text);
+  if (account?.resetMessage) notices.push(account.resetMessage);
+  if (selectedProvider() === 'claude' && api.openLink) {
+    const link = document.createElement('button');
+    link.type = 'button'; link.className = 'subtle'; link.textContent = 'Manage resets on Claude.ai ↗';
+    link.onclick = () => api.openLink('https://claude.ai/settings/usage').catch(showError);
+    details.push(link);
+  }
   if (account?.usageMessage) notices.push(account.usageMessage);
   if (!windows.length && !account?.usageMessage && !usage.error) notices.push(usage.reading ? 'Loading reset times…' : 'No reset time reported.');
   if (account?.ordinaryUsageAllowed === false) notices.push('Usage currently blocked.');
@@ -1325,6 +1405,7 @@ function positionUsagePanel() {
 }
 $('usage-meter').onclick = () => {
   if ($('usage-panel').matches(':popover-open')) { $('usage-panel').hidePopover(); return; }
+  usage.resetNotice = null;
   renderUsage(); $('usage-panel').showPopover(); positionUsagePanel();
   return refreshUsage();
 };
@@ -2049,6 +2130,39 @@ function refreshDraftIndicators(refresh = false) {
     if (request.again && machine === accessKey()) refreshDraftIndicators(request.refresh);
   });
 }
+const recentCompletions = new Map();
+function forgetCompletionPulse(key) {
+  const pending = recentCompletions.get(key);
+  if (!pending) return;
+  if (pending.dot) completionObserver.unobserve(pending.dot);
+  clearTimeout(pending.timer);
+  recentCompletions.delete(key);
+}
+function rememberCompletionPulse(key, completedAtMs) {
+  const now = Date.now();
+  const expires = (Number.isFinite(completedAtMs) ? Math.min(now, completedAtMs) : now) + 5 * 60 * 1000;
+  if (expires <= now) return;
+  recentCompletions.set(key, { expires, timer: setTimeout(() => forgetCompletionPulse(key), expires - now) });
+}
+const completionObserver = new IntersectionObserver(entries => {
+  for (const { target, intersectionRatio } of entries) {
+    if (document.hidden || intersectionRatio < 0.5 || !target.isConnected || !target.classList.contains('completed')) continue;
+    const key = queueKey(target.parentElement.dataset.threadId);
+    const pending = recentCompletions.get(key);
+    if (pending?.dot !== target) continue;
+    forgetCompletionPulse(key);
+    if (pending.expires <= Date.now() || matchMedia('(prefers-reduced-motion: reduce)').matches) continue;
+    target.animate([{ boxShadow: '0 0 0 0 #55a97700' }, { boxShadow: '0 0 0 4px #55a97755' }],
+      { duration: 1250, iterations: 4, direction: 'alternate', easing: 'steps(12, end)' });
+  }
+}, { threshold: 0.5 });
+document.addEventListener('visibilitychange', () => {
+  completionObserver.disconnect();
+  if (document.hidden) return;
+  for (const { dot } of recentCompletions.values()) {
+    if (dot?.isConnected && dot.classList.contains('completed')) completionObserver.observe(dot);
+  }
+});
 function renderThreadIndicators(threadId = null) {
   renderFinishedButton();
   if (threadId === null) {
@@ -2100,7 +2214,19 @@ function renderThreadIndicators(threadId = null) {
       button.prepend(indicator);
     }
     const indicatorClass = 'thread-state ' + (waiting ? 'waiting' : working ? 'working' : interrupted ? 'failed' : pending ? 'draft' : unread ? 'unread' : completion);
-    if (indicator.className !== indicatorClass) indicator.className = indicatorClass;
+    if (indicator.className !== indicatorClass) {
+      if (indicator.classList.contains('completed')) {
+        completionObserver.unobserve(indicator);
+        for (const animation of indicator.getAnimations()) animation.cancel();
+      }
+      indicator.className = indicatorClass;
+    }
+    const pulse = completion === 'completed' && recentCompletions.get(key);
+    if (pulse && indicator.classList.contains('completed')) {
+      if (pulse.dot && pulse.dot !== indicator) completionObserver.unobserve(pulse.dot);
+      pulse.dot = indicator;
+      if (!document.hidden) completionObserver.observe(indicator);
+    }
     if (indicator.title !== label) { indicator.title = label; indicator.setAttribute('aria-label', label); }
   }
 }
@@ -2156,8 +2282,10 @@ function setUnread(threadId, unread) {
     state.unread = next; renderThreadIndicators(threadId); return true;
   } catch (error) { showError(`Could not save unread markers: ${error.message}`); return false; }
 }
-function setCompletion(threadId, status = null) {
+function setCompletion(threadId, status = null, completedAtMs) {
   const key = queueKey(threadId);
+  forgetCompletionPulse(key);
+  if (status === 'completed') rememberCompletionPulse(key, completedAtMs);
   if ((state.completions.get(key) || null) === status) return true;
   const next = new Map(state.completions);
   if (status) next.set(key, status); else next.delete(key);
@@ -4282,9 +4410,9 @@ function hideSlash() {
   $('slash-menu').hidden = true; $('prompt').setAttribute('aria-expanded', 'false'); $('prompt').removeAttribute('aria-activedescendant');
   slash.dismissed = $('prompt').value; slash.skillOnly = false;
 }
-function skillQuery() {
-  const cwd = state.thread?.cwd || $('workspace').value.trim();
-  return { cwds: [cwd], ...(selectedProvider() === 'zcode' && state.thread ? { threadId: state.thread.id } : {}) };
+function skillQuery(thread = state.thread) {
+  const cwd = thread?.cwd || $('workspace').value.trim();
+  return { cwds: [cwd], ...(thread && threadProvider(thread) === 'zcode' ? { threadId: thread.id } : {}) };
 }
 async function loadSkills(force = false) {
   if (!state.connected || !supports('skills/list')) return;
@@ -4897,6 +5025,7 @@ function buildScheduleRow(id) {
 function queueKey(threadId) { return accessKey() + ':' + threadId; }
 const queueRowRevealDelay = 150;
 const deferredQueueRows = new WeakMap();
+const queuedWorkflowReplies = new WeakMap();
 const mobileTurnsAwaitingId = new Map();
 function turnBlocksSend(threadId) { return state.active.has(threadId) || mobileTurnsAwaitingId.has(threadId); }
 function markQueuePaused(queue, reason, turnId) {
@@ -4955,6 +5084,8 @@ function pendingQueueRetry(queue) {
 }
 async function retryQueue(queue, message = queue.messages[0]) {
   if (!message || message.pendingTurnId || !queue.messages.includes(message) || !queue.paused || pendingQueueRetry(queue) || queue.saving || queue.editing || queue.steering || queueLocked(queue) || state.dispatching.has(queue.key)) return;
+  if (queue.machine !== accessKey() || queue.thread.id !== state.thread?.id) return;
+  message.access = policy();
   trace('queue.retry', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length });
   const retry = { message, options: state.options, ready: false };
   delete queue.interruptionResume;
@@ -4979,6 +5110,7 @@ function canSteerTurn(thread) {
   return supports('turn/steer', threadProvider(thread)) && state.owned.has(thread.id) && state.active.has(thread.id) && !isPeerTurn(thread.id);
 }
 async function steerQueuedMessage(queue, message) {
+  if (message.workflowShortcut) return;
   const threadId = queue.thread.id, options = state.options;
   const turnId = state.active.get(threadId), provider = threadProvider(queue.thread);
   if (message.review || message.scheduleHours || !canSteerTurn(queue.thread) || !state.connected || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
@@ -5013,7 +5145,8 @@ function renderQueue() {
     if (queueDrag.source.queue === queue && queueDrag.source.options === state.options && queueDrag.source.selection === state.selection) return;
     clearQueueDrag(); return;
   }
-  const messages = queue?.messages.filter(message => !message.pendingTurnId && message !== composerSend()?.message && (queue.paused || !deferredQueueRows.has(message))) || [];
+  const runningWorkflow = workflows.get(state.thread?.id)?.queued;
+  const messages = queue?.messages.filter(message => message !== runningWorkflow && !message.pendingTurnId && message !== composerSend()?.message && (queue.paused || !deferredQueueRows.has(message))) || [];
   const container = $('queued-messages');
   const hidden = !messages.length && !native?.items.length;
   if (container.hidden !== hidden) container.hidden = hidden;
@@ -5027,19 +5160,20 @@ function renderQueue() {
     const entry = previous?.queue === queue ? previous : buildQueueRow(queue, message);
     const { row, handle, label, edit, retry: retryButton, steer, remove } = entry;
     const retrying = retry?.message === message;
-    const text = (queue.paused && !retrying ? 'Waiting · ' : 'Queued · ') + (message.text || `${message.images.length} image(s)`);
+    const text = (queue.paused && !retrying ? 'Waiting · ' : 'Queued · ') + (message.workflowShortcut ? '↻ ' + message.workflowShortcut.label : message.text || `${message.images.length} image(s)`);
     if (label.textContent !== text) label.textContent = text;
     const handleDisabled = Boolean(messages.length < 2 || state.loading || locked);
     if (handle.disabled !== handleDisabled) handle.disabled = handleDisabled;
     if (handle.draggable === handleDisabled) handle.draggable = !handleDisabled;
-    if (label.disabled !== locked) label.disabled = locked;
+    if (!message.workflowShortcut && label.disabled !== locked) label.disabled = locked;
     const disabled = Boolean(locked || !state.connected);
     for (const button of [edit, steer, remove]) if (button.disabled !== disabled) button.disabled = disabled;
     const retryDisabled = disabled || Boolean(retry);
     if (retryButton.disabled !== retryDisabled) retryButton.disabled = retryDisabled;
-    const controls = [handle, label, edit];
+    const controls = [handle, label];
+    if (!message.workflowShortcut) controls.push(edit);
     if (queue.paused && !retrying) controls.push(retryButton);
-    if (!message.review && !message.scheduleHours && canSteer) controls.push(steer);
+    if (!message.workflowShortcut && !message.review && !message.scheduleHours && canSteer) controls.push(steer);
     controls.push(remove);
     reconcileChildren(row, controls);
     children.push(row); rows.set(message, entry);
@@ -5054,7 +5188,8 @@ function renderQueue() {
     if (previous?.native !== native || previous.options !== options || previous.signature !== signature) {
       nativeQueueView = { native, options, signature, rows: buildNativeQueueRows(native, threadId, options, name, canResume, canDelete, canSendNow) };
     }
-    children.push(...nativeQueueView.rows);
+    if (messages[0]?.workflowShortcut) children.unshift(...nativeQueueView.rows);
+    else children.push(...nativeQueueView.rows);
   } else nativeQueueView = null;
   if (reconcileChildren(container, children) && state.thread && !state.loading) scrollToBottom();
 }
@@ -5074,9 +5209,13 @@ function buildQueueRow(queue, message) {
   };
   handle.ondragend = () => clearQueueDrag();
   bindQueueDrop(row, queue, message); row.append(handle);
-  const label = document.createElement('button'); label.type = 'button'; label.className = 'queued-copy';
-  label.title = 'Edit queued message';
-  label.onclick = () => editQueuedMessage(queue, message);
+  const label = document.createElement(message.workflowShortcut ? 'span' : 'button');
+  label.className = 'queued-copy';
+  if (message.workflowShortcut) label.title = message.workflowShortcut.prompt;
+  else {
+    label.type = 'button'; label.title = 'Edit queued message';
+    label.onclick = () => editQueuedMessage(queue, message);
+  }
   const action = (text, run) => {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'subtle'; button.textContent = text;
     button.onclick = () => { if (!button.disabled && !queue.steering && !queueLocked(queue)) return run().catch(showError); };
@@ -5089,6 +5228,7 @@ function buildQueueRow(queue, message) {
     const previous = queue.messages;
     queue.messages = queue.messages.filter(entry => entry !== message);
     try { await persistQueue(queue); } catch (error) { queue.messages = previous; throw error; } finally { renderQueue(); }
+    if (queue.machine === accessKey()) await flushQueue(queue.thread.id);
   });
   remove.setAttribute('aria-label', 'Remove queued message');
   return { queue, row, handle, label, edit, retry, steer, remove };
@@ -5329,6 +5469,7 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
   const reportError = threadErrorHandler(threadId);
   const selected = () => {
     if (steering) return queue.steering === steering && queue.messages.includes(message);
+    if (workflows.get(threadId)?.queued || message.workflowShortcut && state.nativeQueues.get(threadId)?.items.length) return false;
     if (queue.steering) return false;
     if (retry) return queue.retry === retry && queue.messages.includes(message);
     return !queue.paused && queue.messages[0] === message;
@@ -5375,6 +5516,11 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     }
     attempted = true;
     clearTimeout(deferredQueueRows.get(message));
+    if (message.workflowShortcut) {
+      if (queue.retry === retry) queue.retry = null;
+      if (awaited && queue.awaitedTurn === awaited) delete queue.awaitedTurn;
+      return await runWorkflow(message.workflowShortcut, message, expectedCompletedTurnId);
+    }
     if (scheduling) {
       state.dispatching.add(queue.key);
       updateBusy();
@@ -5459,12 +5605,14 @@ async function flushQueue(threadId, repairReasoning = false) {
     if (resume && state.options === steering.options && state.queues.get(queue.key) === queue) await flushQueue(threadId);
     return;
   }
+  if (workflows.get(threadId)?.queued) return;
   const pendingRetry = queue.paused ? pendingQueueRetry(queue) : null;
   const retry = pendingRetry?.ready ? pendingRetry : null;
   const message = queue.paused ? retry?.message : queue.messages[0];
   if (!message || !message.scheduleHours && turnBlocksSend(threadId)) return;
+  if (message.workflowShortcut && state.nativeQueues.get(threadId)?.items.length) return;
   await sendQueued(queue, message, null, repairReasoning || Boolean(retry), retry);
-  if (!queue.paused && queue.messages.length && !turnBlocksSend(threadId)) await flushQueue(threadId);
+  if (!queue.paused && queue.messages.length && state.queues.get(queueKey(threadId)) === queue && !turnBlocksSend(threadId)) await flushQueue(threadId);
 }
 function resumeQueueAfterNavigation(threadId) {
   if (threadId) flushQueue(threadId).catch(threadErrorHandler(threadId));
@@ -5485,6 +5633,8 @@ function endWorkflow(id, result, verdict) {
     return;
   }
   workflows.delete(id);
+  const queue = run.queued && state.queues.get(run.queued.machine + ':' + id);
+  if (!verdict && queue?.messages.length && !queue.paused) pauseQueue(queue, 'workflow-stopped').catch(threadErrorHandler(id));
   if (run.checkId) api.cancelWorkflowCheck?.(run.checkId);
   run.resolve?.(null);
   if (result) {
@@ -5572,21 +5722,21 @@ async function workflowCompletion(id, turn, verify = false) {
     }
     const queue = state.queues.get(queueKey(id));
     const steering = queue?.steering;
-    if (queue?.messages.some(message => !steering?.delivery || message !== steering.message)) return endWorkflow(id);
+    if (!run.queued && queue?.messages.some(message => !steering?.delivery || message !== steering.message)) return endWorkflow(id);
     run.reply = reply;
     run.resolve(steering?.delivery ? steering.delivery.then(sent => sent ? turn : null) : turn);
     run.resolve = null;
   }
 }
-async function runWorkflow(shortcut) {
-  const thread = state.thread, id = thread.id, key = queueKey(id), options = state.options;
+async function runWorkflow(shortcut, queued, expectedCompletedTurnId) {
+  const thread = queued?.thread || state.thread, id = thread.id, key = queueKey(id), options = state.options;
   const { steps, condition, maxIterations, usePreviousReply, previousReplyPrompt, evaluationPrompt = $('workflow-evaluation-prompt').defaultValue } = shortcut.workflow;
-  const message = { thread, machine: accessKey(), access: policy(), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings() };
-  const run = { label: shortcut.label, early: new Map() };
+  const message = queued || workflowMessage(thread);
+  const run = { label: shortcut.label, early: new Map(), queued };
   const current = () => workflows.get(id) === run && options === state.options && state.connected;
   const progress = text => { run.status = run.label + ' · ' + text; if (state.thread?.id === id) renderWorkflow(); };
   const available = () => current() && !state.connecting && !turnBlocksSend(id) && !interactionStatus(id) &&
-    !state.queues.get(key)?.messages.length && !state.nativeQueues.get(id)?.items.length && (!composerSends.has(key) || composerSends.get(key).scheduling) &&
+    (queued || !state.queues.get(key)?.messages.length && (!composerSends.has(key) || composerSends.get(key).scheduling)) && !state.nativeQueues.get(id)?.items.length &&
     !state.dispatching.has(key) && !conversationReadOnly(thread) && state.archiving?.threadId !== id;
   const wait = turn => new Promise(resolve => {
     run.turnId = turn.id;
@@ -5609,15 +5759,17 @@ async function runWorkflow(shortcut) {
     const active = state.active.get(id);
     const pending = active && wait({ id: active });
     run.waiting = Boolean(active);
-    const skills = await resolvePromptSkills([shortcut.prompt, ...steps].join(' '), true);
+    if (queued && !api.workflowVerdict) throw new Error('Workflows are unavailable on this device.');
+    const skills = await resolvePromptSkills([shortcut.prompt, ...steps].join(' '), true, thread);
     if (!current()) return;
-    let previous;
+    let previous = queuedWorkflowReplies.get(queued);
     if (active) {
       progress('Waiting for the current reply…');
-      previous = await pending;
+      const completed = await pending;
       run.waiting = false;
       run.turnId = null;
-      if (previous?.status !== 'completed') return;
+      if (completed?.status !== 'completed') return;
+      if (completed.statusKnown !== false) previous = { id: completed.id, reply: workflowReply(completed) };
     }
     async function step(prompt, status, needsReply = false) {
       if (!available()) throw new Error('Conversation busy or unavailable.');
@@ -5629,8 +5781,14 @@ async function runWorkflow(shortcut) {
       run.needsReply = needsReply;
       run.owner = null;
       run.sending = true;
-      const started = await submitMessage({ ...message, text, input, workflowStep: true });
+      const started = await submitMessage({ ...message, text, input, workflowStep: true, expectedCompletedTurnId });
       if (!started?.id || started.status === 'queued') throw new Error('The agent did not start the step immediately. Check its queue.');
+      expectedCompletedTurnId = undefined;
+      const queue = queued && state.queues.get(key);
+      if (queue?.messages.includes(queued)) {
+        queue.messages = queue.messages.filter(entry => entry !== queued);
+        await persistQueue(queue);
+      }
       run.sending = false;
       if (run.stopRequested && options === state.options) await interruptWorkflow(id, started.id, started);
       if (run.owner?.id === started.id && workflowOwnerChanged(started, run.owner) && current()) return endWorkflow(id, 'Stopped · another task took over');
@@ -5658,7 +5816,7 @@ async function runWorkflow(shortcut) {
     let startWithSteps = false;
     if (usePreviousReply && previousId && available()) {
       progress('OpenRouter checking the previous reply…');
-      const received = previous?.id === previousId && previous.statusKnown !== false && workflowReply(previous);
+      const received = previous?.id === previousId && previous.reply;
       const reply = received || await completedWorkflowReply(id, previousId, current).catch(error => {
         trace('workflow.previous-reply.unavailable', { threadId: id, error: error.message });
       });
@@ -5702,26 +5860,27 @@ async function runWorkflow(shortcut) {
 function shortcutUnavailable(shortcut) {
   if (shortcutBehavior(shortcut) === 'workflow') {
     const id = state.thread?.id;
-    if (!api.workflowVerdict || !id || workflows.has(id) || composerSending() || state.dispatching.has(queueKey(id)) ||
-        state.queues.get(queueKey(id))?.messages.length || state.nativeQueues.get(id)?.items.length) return true;
+    if (!api.workflowVerdict || !id || workflows.has(id)) return true;
   }
   if (openingConversation() || resending()) return true;
   if (shortcutBehavior(shortcut) === 'fill') return state.connecting && (state.connected || !canUseOffline()) || composerSending() || state.loading || state.commandBusy || drafts.suspended;
   return Boolean(state.messageEdit) || conversationReadOnly() || modelUnavailable() || !state.connected || state.connecting || state.loading || state.commandBusy || queueLocked(state.queues.get(queueKey(state.thread?.id)));
 }
 function promptSkillNames(text) { return [...new Set(text.split(/\s+/).filter(token => /^\$[a-zA-Z_][\w:.-]*$/.test(token)).map(token => token.slice(1)))]; }
-async function resolvePromptSkills(text, required = false) {
+async function resolvePromptSkills(text, required = false, thread = state.thread) {
   const names = promptSkillNames(text);
   if (!names.length) return [];
-  const result = await rpc('skills/list', { ...skillQuery(), forceReload: false });
+  const result = await rpc('skills/list', { ...skillQuery(thread), ...(thread && thread !== state.thread && { provider: threadProvider(thread) }), forceReload: false });
   const skills = (result.data || []).flatMap(entry => entry.skills || []).filter(skill => skill.enabled !== false && typeof skill.path === 'string');
   if (required) for (const name of names) if (!skills.some(skill => skill.name === name)) throw new Error(`Skill $${name} is unavailable in this conversation.`);
   return skills;
 }
+function workflowMessage(thread) {
+  return { thread, machine: accessKey(), access: policy(), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings() };
+}
 async function runShortcut(shortcut) {
   if (shortcutUnavailable(shortcut)) return;
-  if (shortcut.workflow) return runWorkflow(shortcut).catch(threadErrorHandler(state.thread.id));
-  if (shortcut.mode === 'fill') {
+  if (!shortcut.workflow && shortcut.mode === 'fill') {
     const prompt = $('prompt');
     prompt.value += (prompt.value && !prompt.value.endsWith('\n') ? '\n' : '') + shortcut.prompt;
     prompt.dispatchEvent(new Event('input', { bubbles: true }));
@@ -5729,34 +5888,140 @@ async function runShortcut(shortcut) {
     return;
   }
   const options = state.options, selection = state.selection, failure = state.lastSendFailure;
+  const accessRevision = workflowAccessRevision;
   let pendingSend = composerSend();
   const last = state.shortcutTask;
   const previous = last?.options === options && last?.selection === selection ? last : null;
   const waiting = previous && !previous.finished;
-  const current = () => options === state.options && selection === state.selection && state.connected;
+  let workflow;
+  if (shortcut.workflow) {
+    const id = state.thread.id, key = queueKey(id);
+    if (!waiting && !pendingSend && !state.dispatching.has(key) && !state.queues.get(key)?.messages.length && !state.nativeQueues.get(id)?.items.length) {
+      return runWorkflow(shortcut).catch(threadErrorHandler(id));
+    }
+    workflow = { ...workflowMessage(state.thread), draftId: crypto.randomUUID(), workflowShortcut: shortcut, text: shortcut.label, images: [], input: [] };
+  }
+  const current = () => options === state.options && state.connected && (workflow ? workflow.machine === accessKey() : selection === state.selection);
   const job = { finished: false, options, selection };
   job.promise = (previous?.promise || Promise.resolve()).then(async result => {
     if (!current()) return;
-    if (pendingSend) { await pendingSend.ready; if (!current() || !state.thread) return; }
-    const skills = await resolvePromptSkills(shortcut.prompt, true);
-    const currentSend = composerSend();
+    if (pendingSend) { await pendingSend.ready; if (!current() || !(workflow || state.thread)) return; }
+    const skills = workflow ? [] : await resolvePromptSkills(shortcut.prompt, true);
+    const currentSend = workflow ? composerSends.get(queueKey(workflow.thread.id)) : composerSend();
     if (currentSend && currentSend !== pendingSend) {
       pendingSend = currentSend;
       await pendingSend.ready;
-      if (!current() || !state.thread) return;
+      if (!current() || !(workflow || state.thread)) return;
     }
     const failed = state.lastSendFailure;
     const sendFailed = failed !== failure && failed?.options === options && failed?.selection === selection;
-    if (current() && !shortcutUnavailable(shortcut)) return send(null, false, { shortcut: shortcut.prompt, skills, paused: pendingSend?.failed || sendFailed || waiting && result?.failed && result.options === options && result.selection === selection });
-  }).catch(error => { if (current()) showError(error); }).finally(() => { job.finished = true; });
+    if (!current() || (!workflow && shortcutUnavailable(shortcut))) return;
+    const paused = pendingSend?.failed || sendFailed || waiting && (!result || result.failed);
+    if (!workflow) return send(null, false, { shortcut: shortcut.prompt, skills, paused });
+    const editing = state.messageEdit?.thread.id === workflow.thread.id;
+    const queue = await enqueueMessage(workflow, paused || editing || accessRevision !== workflowAccessRevision);
+    flushQueue(workflow.thread.id).catch(threadErrorHandler(workflow.thread.id));
+    return { failed: queue.paused && !queue.interruptionPause, options, selection };
+  }).catch(error => { if (current()) showError(error, workflow && { threadId: workflow.thread.id }); }).finally(() => { job.finished = true; });
   state.shortcutTask = job;
   return job.promise;
 }
-const defaultShortcuts = [{ id: 'review', label: 'Review', prompt: '$cr ur changes' }];
 const shortcutDragType = 'application/x-remote-codex-shortcut';
 const shortcutMode = $('shortcut-form').elements.namedItem('shortcut-mode');
 let draggedShortcut = null;
+function showShortcutProposal({ id, source, before, after }) {
+  const dialog = $('shortcut-approval');
+  if (!after) {
+    if (dialog.dataset.request === id) dialog.close();
+    return;
+  }
+  dialog.dataset.request = id;
+  $('shortcut-approval-title').textContent = before ? 'Update shortcut?' : 'Create shortcut?';
+  $('shortcut-source').textContent = source + ' requested this change. Saving won’t run the shortcut.';
+  const preview = $('shortcut-preview');
+  preview.replaceChildren();
+  for (const item of [before, after]) {
+    if (!item) continue;
+    const heading = document.createElement('strong'), body = document.createElement('pre');
+    heading.textContent = (item === before ? 'Current' : 'Proposed') + ' · ' + item.label + ' · ' +
+      (item.workflow ? 'Workflow' : item.mode === 'fill' ? 'Fill prompt only' : 'Send immediately');
+    body.textContent = item.prompt + (item.workflow ? '\n\n' + JSON.stringify(item.workflow, null, 2) : '');
+    preview.append(heading, body);
+  }
+  const answer = approved => { dialog.close(); api.answerShortcut(id, approved); };
+  $('reject-shortcut').onclick = () => answer(false);
+  $('approve-shortcut').onclick = () => answer(true);
+  dialog.oncancel = () => answer(false);
+  dialog.showModal();
+  preview.scrollTop = 0;
+}
+api.onShortcutProposal?.(showShortcutProposal);
 function promptShortcuts() { return preferences.shortcuts ?? defaultShortcuts; }
+function shareShortcuts() {
+  if (state.savingShortcut) return;
+  const dialog = $('share-dialog'), list = $('share-list'), all = $('share-all');
+  const load = $('import-shortcuts'), confirm = $('share-confirm'), cancel = $('share-cancel'), error = $('share-error');
+  const revision = preferences.shortcuts ?? null, existing = revision ?? defaultShortcuts;
+  let items = existing, busy = false;
+  const selected = () => items.filter((_, index) => list.children[index].querySelector('input').checked);
+  function update() {
+    const count = selected().length;
+    all.checked = count > 0 && count === items.length;
+    all.indeterminate = count > 0 && count < items.length;
+    all.disabled = busy || !items.length;
+    list.inert = busy;
+    load.disabled = cancel.disabled = busy;
+    confirm.disabled = busy || !count;
+    confirm.textContent = (items === existing ? 'Export' : 'Import') + ' selected (' + count + ')';
+  }
+  function render() {
+    const importing = items !== existing;
+    $('share-title').textContent = importing ? 'Import shortcuts' : 'Export shortcuts';
+    $('share-hint').textContent = importing
+      ? 'Review prompts before importing. Selected shortcuts are added without running them. Exact duplicates are skipped.'
+      : 'Select shortcuts to save as JSON. Check prompts and workflow steps for private information before sharing.';
+    list.replaceChildren();
+    for (const shortcut of items) {
+      const row = document.createElement('div'), label = document.createElement('label'), box = document.createElement('input');
+      box.type = 'checkbox'; box.checked = importing;
+      label.className = 'checkbox-label'; label.append(box, shortcut.label);
+      const preview = document.createElement('details'), summary = document.createElement('summary'), text = document.createElement('pre');
+      summary.textContent = shortcut.workflow ? 'Workflow' : shortcut.mode === 'fill' ? 'Fill prompt' : 'Send';
+      text.textContent = shortcut.prompt + (shortcut.workflow ? '\n\n' + JSON.stringify(shortcut.workflow, null, 2) : '');
+      preview.append(summary, text); row.append(label, preview); list.append(row);
+    }
+    update();
+  }
+  async function perform(action) {
+    if (busy) return;
+    busy = true; error.hidden = true; update();
+    try { await action(); }
+    catch (reason) { error.textContent = errorMessage(reason.message); error.hidden = false; }
+    finally { busy = false; update(); }
+  }
+  list.onchange = update;
+  all.onchange = () => { for (const box of list.querySelectorAll('input')) box.checked = all.checked; update(); };
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (busy) event.preventDefault(); };
+  load.onclick = () => perform(async () => {
+    const incoming = await api.importShortcuts(existing);
+    if (!incoming) return;
+    if (!incoming.length) throw new Error('All shortcuts in this file are already saved.');
+    items = incoming; render();
+  });
+  confirm.onclick = () => perform(async () => {
+    const chosen = selected();
+    if (items === existing) {
+      if (!await api.exportShortcuts(chosen)) return;
+    } else {
+      if (existing.length + chosen.length > 50) throw new Error('Select fewer shortcuts. You can save up to 50 in total.');
+      await savePreferences({ shortcuts: [...existing, ...chosen] }, revision);
+    }
+    dialog.close();
+  });
+  error.hidden = true; render(); dialog.showModal();
+}
+$('share-shortcuts').onclick = shareShortcuts;
 function selectShortcutTab(selected) {
   for (const tab of $('shortcut-tabs').children) {
     const panel = $(tab.getAttribute('aria-controls'));
@@ -6020,7 +6285,8 @@ async function send(event, steer = false, action = null) {
   if (modelUnavailable()) { showError(`${agentName()} model is unavailable. Reconnect or select another model.`); return; }
   if (conversationReadOnly()) { showError('Use this conversation on this computer before sending messages.'); return; }
   const delayHours = !steer && !action ? Number($('send-time').value) : 0;
-  if (state.thread && !delayHours && !steer && !state.active.has(state.thread.id) && !workflows.get(state.thread.id)?.sending) endWorkflow(state.thread.id);
+  const queuedWorkflow = workflows.get(state.thread?.id)?.queued;
+  if (state.thread && !delayHours && !steer && !queuedWorkflow && !state.active.has(state.thread.id) && !workflows.get(state.thread.id)?.sending) endWorkflow(state.thread.id);
   dismissError();
   saveComposerDraft(); const originalDraft = drafts.target;
   const firstDraft = !state.thread && !shortcut && api.saveDraftIfEmpty ? { ...composerSnapshot(), images } : null;
@@ -6159,7 +6425,7 @@ async function send(event, steer = false, action = null) {
     const key = queueKey(threadId);
     const queue = state.queues.get(key);
     const pendingEarlier = queue?.messages.length && (!queue.paused || queue.steering || pendingQueueRetry(queue));
-    if (!steer && (turnBlocksSend(threadId) || state.dispatching.has(key) || pendingEarlier)) {
+    if (!steer && (turnBlocksSend(threadId) || state.dispatching.has(key) || pendingEarlier || workflows.get(threadId)?.queued)) {
       await enqueueMessage(message);
       consumed = true;
       return;
@@ -6270,7 +6536,7 @@ async function send(event, steer = false, action = null) {
         }
         restoreComposerReasoning();
         if (api.consumeDraft) {
-          drafts.revision = null; drafts.recovery = null;
+          drafts.revision = null; drafts.recovery = null; drafts.recoveredTurnId = null;
           drafts.expected = composerExpected(null);
           drafts.snapshot = $('prompt').value || state.images.length ? null : composerSnapshot();
           drafts.images = []; drafts.dirty = false;
@@ -6391,6 +6657,21 @@ async function archiveConversation(thread) {
   } catch (error) { if (state.archiving === operation && state.options === operation.options) showError(error); }
   finally { if (state.archiving === operation) { state.archiving = null; state.commandBusy = false; updateBusy(); renderThreads(); } }
 }
+function holdRecoveredPrompt(editor) {
+  const { target, recoveredTurnId: turnId } = drafts;
+  if (!target || turnId !== editor.turnId || editorForTurn(target, turnId) !== editor || identityProvider(target.threadId) !== 'codex') return;
+  if (drafts.dirty || drafts.autosave || drafts.snapshot?.text !== $('prompt').value || state.images.length !== drafts.images.length
+    || state.images.some((image, index) => image !== drafts.images[index].image || image.url !== drafts.images[index].url)) return;
+  // Keep the original recoverable on Cancel without displaying it in both editors.
+  try {
+    if (!api.consumeDraft(target, drafts.revision, turnId, drafts.recovery)) return;
+    unconfirmedDrafts.set(pendingDraftKey(target.threadId, turnId), { target, turnId });
+    editor.interruptedTurn = { id: turnId, status: 'interrupted' };
+    cacheDraftIndicator(target, false);
+    drafts.target = null;
+    activateComposerDraft();
+  } catch (error) { showError(error); }
+}
 function openMessageEdit(record) {
   const nativeEdit = supportsNativeEdit(state.thread);
   if (editSendState().blocked(record.turnId) || state.commandBusy || state.loading || state.offlineHistory === 'cached' || !record.turnId || state.items.get(record.item.id) !== record
@@ -6406,6 +6687,7 @@ function openMessageEdit(record) {
   const attachmentCount = nativeEdit ? record.item.attachmentCount || 0 : content.filter(part => part.type !== 'text' && part.type !== 'skill').length;
   const latestTurnId = state.active.get(state.thread.id) || observedTurns.get(queueKey(state.thread.id));
   state.messageEdit = { record, thread: state.thread, latestTurnId, turnId: record.turnId, itemId: record.item.id, content, attachmentCount, options: state.options, queue, draftTarget };
+  if (!nativeEdit) holdRecoveredPrompt(state.messageEdit);
   if (queue) queue.editing = true;
   $('edit-message-error').textContent = ''; $('edit-message-error').hidden = true;
   const displayedText = userPromptText(record.item);
@@ -6481,6 +6763,9 @@ function closeMessageEdit({ save = false, focus = false, resumeQueue = true } = 
   if (save) saveMessageEdit();
   clearTimeout(target.draftTimer); target.autosave = null;
   state.messageEdit = null;
+  if (target.interruptedTurn && composerSends.get(queueKey(target.thread.id))?.edit !== target) {
+    settleSentDraft(target.thread.id, target.interruptedTurn);
+  }
   $('edit-message-form').hidden = true;
   $('edit-message-form').remove();
   target.record.body.hidden = false;
@@ -6523,6 +6808,13 @@ async function resendMessage(target, text) {
   composerSends.set(key, operation); updateBusy();
   const current = () => composerSends.get(key) === operation && state.options === target.options && state.connected;
   const refreshEditedThread = async updated => {
+    const pendingKey = pendingDraftKey(thread.id, target.turnId, machine);
+    const pending = target.interruptedTurn && unconfirmedDrafts.get(pendingKey);
+    if (pending) {
+      api.settleDraft(pending.target, target.turnId, 'confirm');
+      unconfirmedDrafts.delete(pendingKey);
+      delete target.interruptedTurn;
+    }
     clearDraft(target.draftTarget, expected);
     recentTimelines.delete(thread.id);
     if (state.thread?.id !== thread.id) return;
@@ -6599,6 +6891,7 @@ async function resendMessage(target, text) {
     if (lock) await api.editLock(thread.id, lock).catch(error => trace('edit.unlock.failed', { threadId: thread.id, error: error.message }));
     if (composerSends.get(key) === operation) {
       composerSends.delete(key); updateBusy();
+      if (target.interruptedTurn && state.messageEdit !== target && target.options === state.options) settleSentDraft(thread.id, target.interruptedTurn);
       if (target.options === state.options && target.queue && !target.queue.paused) flushQueue(thread.id).catch(threadErrorHandler(thread.id));
     }
   }
@@ -6957,7 +7250,10 @@ function handleNotification(message, reconciledRetry) {
   }
   if (method === 'provider/queue/updated') {
     if (params.queue?.items?.length) state.nativeQueues.set(params.threadId, params.queue);
-    else state.nativeQueues.delete(params.threadId);
+    else if (state.nativeQueues.delete(params.threadId)) {
+      const queue = state.queues.get(queueKey(params.threadId));
+      if ((pendingQueueRetry(queue)?.message || queue?.messages[0])?.workflowShortcut) flushQueue(params.threadId).catch(threadErrorHandler(params.threadId));
+    }
     if (state.thread?.id === params.threadId) { renderQueue(); updateMessageEdits(); }
     return;
   }
@@ -7227,7 +7523,7 @@ function handleNotification(message, reconciledRetry) {
       if (['completed', 'failed', 'interrupted'].includes(params.turn.status)) {
         if (send?.stop && send.edit.latestTurnId === params.turn.id) send.stop.resolve();
         if (isViewingLatest(params.threadId)) { setCompletion(params.threadId); setUnread(params.threadId, false); }
-        else setCompletion(params.threadId, params.turn.status);
+        else setCompletion(params.threadId, params.turn.status, params.turn.completedAtMs);
       }
       const queue = state.queues.get(queueKey(params.threadId));
       if (queue?.steering?.turnId === params.turn.id && params.turn.status === 'completed') {
@@ -7235,6 +7531,11 @@ function handleNotification(message, reconciledRetry) {
         queue.steering.ready = true;
       }
       if (state.connected && params.turn.status === 'completed') {
+        const next = queue?.messages[0];
+        if (next?.workflowShortcut?.workflow.usePreviousReply && params.turn.statusKnown !== false) {
+          const reply = workflowReply(params.turn);
+          if (reply && reply.length <= 32000) queuedWorkflowReplies.set(next, { id: params.turn.id, reply });
+        }
         if (identityProvider(params.threadId) === 'claude' && queue?.messages.length && (!queue.paused || queue.interruptionResume)) {
           // Another task may have stopped on the peer since this completion was observed.
           if (fromPeer) requireQueueHistory(queue, params.turn.id);
@@ -8029,7 +8330,14 @@ for (const type of ['dragover', 'drop']) document.addEventListener(type, event =
 });
 $('permissions').onchange = () => {
   localStorage.setItem(accessKey(), $('permissions').value);
+  workflowAccessRevision++;
   for (const id of workflows.keys()) endWorkflow(id, 'Stopped · permissions changed');
+  for (const queue of state.queues.values()) {
+    if (queue.machine !== accessKey() || queue.paused && !queue.retry && !queue.interruptionPause) continue;
+    if (queue.retry || queue.messages.some(message => message.workflowShortcut)) {
+      pauseQueue(queue, 'permissions-changed').catch(threadErrorHandler(queue.thread.id));
+    }
+  }
 };
 function accessKey() {
   if (state.options?.machine) return state.options.machine;
