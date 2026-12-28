@@ -3,6 +3,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { EventEmitter } = require('node:events');
 const { gzipSync } = require('node:zlib');
+const { unconfirmedEdit } = require('./zcode.cjs');
 const { spawnSsh } = require('./shared-schedules.cjs');
 
 // Runs in the SSH login account. Only bundled code and the remote cwd cross stdin.
@@ -10,10 +11,11 @@ function serve() {
   const fs = require('node:fs'), path = require('node:path');
   const lines = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
   const send = message => process.stdout.write(JSON.stringify(message) + '\n');
-  let adapter, dir;
-  function close() {
-    adapter?.disconnect();
-    process.exit();
+  let adapter, dir, closing = false;
+  async function close() {
+    if (closing) return;
+    closing = true;
+    try { await adapter?.disconnect(); } finally { process.exit(); }
   }
   lines.on('close', close);
   process.on('SIGHUP', close);
@@ -28,6 +30,7 @@ function serve() {
         const { bundle, cwd, provider } = args;
         const minimum = provider === 'zcode' ? 24 : 22;
         if (Number(process.versions.node.split('.')[0]) < minimum) throw new Error('Install Node.js ' + minimum + ' or later on the SSH server.');
+        if (provider === 'claude' && !require('node:module').isBuiltin('node:sqlite')) throw new Error('Claude Code needs Node.js with SQLite support (22.13 or later) on the SSH server.');
         const files = JSON.parse(require('node:zlib').gunzipSync(Buffer.from(bundle, 'base64')));
         dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'remote-codex-agent-'));
         for (const [name, source] of Object.entries(files)) {
@@ -116,11 +119,12 @@ class RemoteAgent extends EventEmitter {
     return new Promise((resolve, reject) => {
       if (!this.child?.stdin.writable) throw new Error('Remote agent disconnected.');
       const line = JSON.stringify({ id, op, args }) + '\n';
+      const lost = error => reject(op === 'call' && args[0] === 'thread/edit' ? unconfirmedEdit(error) : error);
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error('Remote agent request timed out.'));
+        lost(new Error('Remote agent request timed out.'));
       }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, lost, timer });
       this.child.stdin.write(line);
     });
   }
@@ -129,7 +133,7 @@ class RemoteAgent extends EventEmitter {
     const details = { requestId, method, threadId: params?.threadId };
     this.emit('rpc', { ...details, phase: 'started' });
     let result;
-    try { return result = await this.request('call', [method, params ?? {}, timeout], timeout); }
+    try { return result = await this.request('call', [method, params ?? {}, timeout], timeout ?? (method === 'thread/edit' ? 180000 : undefined)); }
     finally { this.emit('rpc', { ...details, phase: 'finished', result }); }
   }
   respond(id, result) { return this.request('respond', [id, result]); }
@@ -144,7 +148,7 @@ class RemoteAgent extends EventEmitter {
       timer.unref();
       child.once('close', () => clearTimeout(timer));
     }
-    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }
+    for (const request of this.pending.values()) { clearTimeout(request.timer); request.lost(error); }
     this.pending.clear();
     this.emit('disconnected');
   }

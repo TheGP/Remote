@@ -3,7 +3,7 @@ const path = require('node:path');
 const { connectionKey } = require('./providers.cjs');
 
 class PinStore {
-  constructor(file) { this.file = file; }
+  constructor(file, log) { this.file = file; this.log = log; }
 
   key(options) {
     if (options.provider && options.provider !== 'codex') return JSON.stringify([connectionKey(options)]);
@@ -22,17 +22,19 @@ class PinStore {
 
   get(options) { return this.read()[this.key(options)] || []; }
 
-  set(options, threadId, pinned) {
+  set(options, threadId, pinned, source = 'sidebar') {
     if (typeof threadId !== 'string' || !threadId || threadId.length > 200 || typeof pinned !== 'boolean') throw new Error('Invalid conversation pin.');
     const data = this.read();
     const key = this.key(options);
     const ids = new Set(data[key] || []);
-    if (ids.has(threadId) === pinned && ids.size === (data[key]?.length || 0)) return [...ids];
+    const changed = ids.has(threadId) !== pinned;
+    if (!changed && ids.size === (data[key]?.length || 0)) return [...ids];
     if (pinned) ids.add(threadId); else ids.delete(threadId);
     data[key] = [...ids];
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     fs.writeFileSync(this.file + '.tmp', JSON.stringify(data, null, 2), { mode: 0o600 });
     fs.renameSync(this.file + '.tmp', this.file);
+    if (changed) this.log?.write(pinned ? 'conversation.pinned' : 'conversation.unpinned', { machine: connectionKey(options), threadId, source });
     return data[key];
   }
 }

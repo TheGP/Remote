@@ -45,6 +45,58 @@ async function history(f) {
   return thread;
 }
 const commands = f => f.requests.filter(request => request.method === 'v4/command');
+test('ZCode leaves automatic titles open for OpenRouter and preserves custom names', async t => {
+  const f = await fixture(t), c = f.connection;
+  const { thread } = await c.call('thread/start', { cwd: f.directory });
+  assert.equal(thread.name, '');
+  const sessionId = thread.id.split(':').at(-1);
+  const read = async () => (await c.call('thread/read', { threadId: thread.id })).thread;
+  const initial = '$scout Initial question';
+  await c.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: initial }] });
+  assert.match(commands(f).at(-1).params.payload.text, /scout skill\/SKILL\.md/);
+  await c.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Follow-up' }] });
+  f.send({ action: 'title', sessionId, meta: { title: 'Native title', titleSource: 'generated' } });
+  const slot = (await c.runtime(f.directory)).topics.get('conversation/' + sessionId);
+  await until(() => slot.state.meta.title === 'Native title');
+  const loaded = await read();
+  assert.equal(loaded.name, '');
+  assert.equal(loaded.preview, initial);
+  slot.state.rows.window = slot.state.rows.window.filter(row => row.rowId > 3);
+  const ranges = () => f.requests.filter(request => request.method === 'v4/conversation/rowsRange').length;
+  const before = ranges();
+  assert.deepEqual(f.notifications.filter(event => event.params.firstPrompt).map(event => event.params.item.content[0].text), [initial]);
+  const tail = await read();
+  assert.equal(tail.preview, 'Native title');
+  assert.equal(tail.needsTitlePrompt, true);
+  assert.equal(ranges(), before);
+  assert.equal((await c.call('thread/read', { threadId: thread.id, loadTitlePrompt: true })).titlePrompt, initial);
+  assert.equal((await read()).preview, initial);
+  assert.equal(ranges(), before + 1);
+  assert.equal((await c.call('thread/list', {})).data.find(row => row.id === thread.id).name, '');
+  const names = () => f.notifications.filter(event => event.method === 'thread/name/updated' && event.params.threadId === thread.id);
+  assert.equal(names().length, 0);
+  await c.call('thread/name/set', { threadId: thread.id, name: 'Native title' });
+  await until(() => names().length);
+  assert.equal((await read()).name, 'Native title');
+  await c.call('thread/name/set', { threadId: thread.id, name: 'My rename' });
+  await until(async () => (await read()).name === 'My rename');
+});
+
+test('ZCode caches an image-only opening without using a later prompt for the title', async t => {
+  const f = await fixture(t), c = f.connection;
+  const { thread: { id: threadId } } = await c.call('thread/start', { cwd: f.directory });
+  await c.call('turn/start', { threadId, input: [{ type: 'image', url: 'data:image/png;base64,iVBORw0KGgo=' }] });
+  await c.call('turn/start', { threadId, input: [{ type: 'text', text: 'Follow-up' }] });
+  const slot = (await c.runtime(f.directory)).topics.get('conversation/' + threadId.split(':').at(-1));
+  slot.state.rows.window = slot.state.rows.window.filter(row => row.rowId > 3);
+  const read = () => c.call('thread/read', { threadId, loadTitlePrompt: true });
+  const loaded = await read();
+  assert.equal(loaded.titlePrompt, '');
+  assert.ok(!loaded.thread.needsTitlePrompt);
+  assert.equal((await read()).titlePrompt, '');
+  assert.equal(f.requests.filter(request => request.method === 'v4/conversation/rowsRange').length, 1);
+});
+
 test('ZCode searches rendered emoji and shortcode titles in one catalog request', async t => {
   const f = await fixture(t), thread = await history(f);
   await f.connection.call('thread/name/set', { threadId: thread.id, name: ':red_circle: Regression :warning:' });
@@ -538,6 +590,7 @@ test('ZCode retains the running turn owner when a different prompt is acknowledg
   runtime.command = async () => ({ status: 'accepted', commandId: 'follow-up', result: { delivery: 'startNow' } });
   const { turn } = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Ask' }] });
   assert.equal(turn.sourceCommandId, 'owner');
+  await assert.rejects(f.connection.call('turn/start', { threadId: thread.id, workflowStep: true, input: [{ type: 'text', text: 'Ask' }] }), /another task/);
 });
 
 test('ZCode cancels only its workflow command when queue state arrives after acknowledgement', async t => {
@@ -805,6 +858,19 @@ test('ZCode accepts native tool-output and subagent-summary streaming paths with
   assert.equal(f.requests.filter(request => request.method === 'v4/conversation/rowsRange').at(-1).params.limit, 1);
   assert.deepEqual((await f.connection.call('thread/items/read', { threadId: thread.id, turnId: 'other-turn', itemIds: [item.id] })).data, []);
   await assert.rejects(f.connection.call('thread/items/read', { threadId: thread.id, turnId: turn.id, itemIds: ['r:other:2'] }), /Invalid ZCode message identity/);
+});
+
+test('ZCode announces a corrected owner even if the turn ends in the same update', () => {
+  const connection = new ZCodeConnection(), events = [];
+  connection.on('notification', ({ method, params }) => {
+    if (params.turn) events.push([method, params.turn.sourceCommandId]);
+  });
+  const row = { rowId: 1, turnId: 1, kind: 'turnHeader', state: 'running', sourceCommandId: 'first' };
+  const previous = { sessionId: 'fixture', seq: 1, logEpoch: 'log', rows: { window: [row] }, control: { phase: 'running' } };
+  connection.project({ cwd: '/tmp', reviews: new Map() }, { ...previous, seq: 2, rows: { window: [
+    { ...row, state: 'completedSuccess', sourceCommandId: 'other' }
+  ] } }, previous);
+  assert.deepEqual(events, [['turn/commandUpdated', 'other'], ['turn/completed', 'other']]);
 });
 
 test('ZCode matches interrupted prompts by command and falls back to the first input per turn', () => {

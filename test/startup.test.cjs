@@ -74,7 +74,7 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(errors, []); assert.deepEqual(exits, []); assert.equal(windows.length, 1);
   const event = { sender: windows[0].webContents, senderFrame: { url: pathToFileURL(windows[0].file).href } };
-  return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, quit: app.quit, send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
+  return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, powerMonitor: electron.powerMonitor, quit: app.quit, send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
 }
 
 test('rejected AI titles and results overtaken by a synced rename never write a provider name', async t => {
@@ -102,7 +102,7 @@ test('rejected AI titles and results overtaken by a synced rename never write a 
   assert.deepEqual(writes, []);
 });
 
-test('manual unpins log the saved conversation and message identities once after removal', async t => {
+test('pin logs distinguish sidebar and sync changes and record only successful changes', async t => {
   const f = await fixture(t);
   const host = `user@sk-staging.${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.example`;
   const { options: { machine } } = await f.request('connect', { mode: 'ssh', host, port: 22, cwd: '/remote' });
@@ -125,14 +125,18 @@ test('manual unpins log the saved conversation and message identities once after
     f.request('set-pin', threadId, false);
     unpin();
   }
+  for (const value of [true, true, false]) f.conversations.apply({ kind: 'pin', machine, id: threadId, value });
   const logs = path.join(f.directory, 'logs');
   const log = fs.readFileSync(path.join(logs, 'pins', 'diagnostics.log'), 'utf8');
   assert.ok(!fs.readFileSync(path.join(logs, 'diagnostics.log'), 'utf8').includes('.unpinned'));
-  const removals = log.trim().split('\n').map(line => JSON.parse(line));
-  assert.ok(removals.every(entry => Number.isFinite(Date.parse(entry.at))));
-  assert.deepEqual(removals.map(({ at, ...entry }) => entry), [
-    { event: 'conversation.unpinned', machine, threadId },
-    { event: 'message.unpinned', machine, threadId, turnId, itemId }
+  const changes = log.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(changes.every(entry => Number.isFinite(Date.parse(entry.at))));
+  assert.deepEqual(changes.map(({ at, ...entry }) => entry), [
+    { event: 'conversation.pinned', machine, threadId, source: 'sidebar' },
+    { event: 'conversation.unpinned', machine, threadId, source: 'sidebar' },
+    { event: 'message.unpinned', machine, threadId, turnId, itemId },
+    { event: 'conversation.pinned', machine, threadId, source: 'sync' },
+    { event: 'conversation.unpinned', machine, threadId, source: 'sync' }
   ]);
   assert.ok(!log.includes('Private message preview'));
 });
@@ -910,7 +914,7 @@ test('quit releases a pending history reservation without dispatching a late sen
   assert.deepEqual(calls, [['turn/start', 'running'], ['turn/interrupt', 'running']]);
 });
 
-test('clean quit interrupts only running local sends and offers each continuation once', async t => {
+for (const exit of ['quit', 'shutdown']) test(`clean ${exit} interrupts only running local sends and offers each continuation once`, async t => {
   const f = await fixture(t);
   const options = { mode: 'local', localCwd: f.directory };
   await f.request('connect', options);
@@ -939,7 +943,11 @@ test('clean quit interrupts only running local sends and offers each continuatio
   await f.request('rpc', 'turn/interrupt', { threadId: 'manual', turnId: 'manual-turn' });
   const saved = () => JSON.parse(fs.readFileSync(path.join(f.directory, 'preferences.json'), 'utf8'));
   assert.equal(saved().activeRuns['access:local'].running.continuation, undefined);
-  f.quit();
+  if (exit === 'shutdown') {
+    let prevented = false;
+    f.powerMonitor.emit('shutdown', { preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+  } else f.quit();
   assert.deepEqual(stops, ['manual-turn', 'running-turn', 'race-turn', 'stopping-turn']);
   await f.request('rpc', 'turn/interrupt', { threadId: 'stopping', turnId: 'stopping-turn' });
   complete('stopping', 'interrupted');

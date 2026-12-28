@@ -245,6 +245,11 @@ class AgentPool extends EventEmitter {
 
   nativeParams(provider, params) {
     const native = { ...params };
+    if (provider === 'zcode' && native.expectedRun) {
+      const command = agentTarget(native.expectedRun.commandId, 'turn');
+      if (command.provider !== provider) throw new Error('This command belongs to another coding agent.');
+      native.expectedRun = { ...native.expectedRun, commandId: command.value };
+    }
     if (native.itemIds !== undefined) {
       if (!Array.isArray(native.itemIds) || !native.itemIds.length || native.itemIds.length > 100 || native.itemIds.some(id => typeof id !== 'string' || !id)) throw new Error('Invalid message identities.');
       native.itemIds = native.itemIds.map(id => {
@@ -253,7 +258,7 @@ class AgentPool extends EventEmitter {
         return target.value;
       });
     }
-    for (const [key, kind] of [['threadId', 'thread'], ['turnId', 'turn'], ['beforeTurnId', 'turn'], ['expectedTurnId', 'turn'], ['itemId', 'item'], ['projectId', 'project'], ['beforeProjectId', 'project'], ['model', 'model']]) {
+    for (const [key, kind] of [['threadId', 'thread'], ['turnId', 'turn'], ['beforeTurnId', 'turn'], ['expectedTurnId', 'turn'], ['expectedCompletedTurnId', 'turn'], ['itemId', 'item'], ['projectId', 'project'], ['beforeProjectId', 'project'], ['model', 'model']]) {
       if (native[key] === undefined || native[key] === null || native[key] === '') continue;
       const target = agentTarget(native[key], kind);
       if (target.provider !== provider) throw new Error('This conversation belongs to another coding agent.');

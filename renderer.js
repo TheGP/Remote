@@ -331,7 +331,11 @@ function reopenedDrafts(threadId) {
 }
 let draftRefreshAfterLoad = null;
 function refreshReopenedDrafts(threadId, completedTurn) {
-  if (state.thread?.id !== threadId || !state.connected || openingConversation() || (!completedTurn && !reopenedDrafts(threadId).length)) return;
+  if (state.thread?.id !== threadId || !state.connected || (!completedTurn && !reopenedDrafts(threadId).length)) return;
+  if (openingConversation()) {
+    if (completedTurn) threadLookup.refresh = { threadId, completedTurn };
+    return;
+  }
   if (state.loading) {
     if (completedTurn || draftRefreshAfterLoad?.selection !== state.selection) draftRefreshAfterLoad = { selection: state.selection, completedTurn };
     return;
@@ -889,12 +893,34 @@ function status(text) {
   updateSettingsActions();
   updateBusy();
 }
+const peerTurns = new Map();
+function setActiveTurn(threadId, turn) {
+  state.active.set(threadId, turn.id);
+  if (turn.fromPeer) peerTurns.set(threadId, turn.id);
+  else peerTurns.delete(threadId);
+}
+function requireQueueHistory(queue, turnId) {
+  // Recheck from the last local completion so an intervening stop cannot be skipped.
+  queue.awaitedTurn = queue.awaitedTurn?.completed ?? queue.awaitedTurn ?? turnId;
+}
+function clearActiveForHistory(threadId) {
+  // History can report an idle thread before its stop notification arrives.
+  const turnId = state.active.get(threadId);
+  if (turnId && identityProvider(threadId) === 'claude') {
+    const queue = state.queues.get(queueKey(threadId));
+    if (queue?.messages.length && !queue.paused) requireQueueHistory(queue, turnId);
+  }
+  state.active.delete(threadId);
+}
+function isPeerTurn(threadId) {
+  return peerTurns.has(threadId) && peerTurns.get(threadId) === state.active.get(threadId);
+}
 function composerTurnRunning() {
   return state.connected && (state.owned.has(state.thread?.id) && state.active.has(state.thread?.id)
     || threadProvider(state.thread) === 'zcode' && state.thread?.status?.type === 'active' && agentMetadata('zcode')?.connected !== false);
 }
 function canStopTurn() {
-  return state.connected && !state.connecting && !composerSending() && !state.loading && !state.commandBusy && composerTurnRunning() && !$('prompt').value.trim() && !state.images.length;
+  return state.connected && !state.connecting && !composerSending() && !state.loading && !state.commandBusy && composerTurnRunning() && !isPeerTurn(state.thread?.id) && !$('prompt').value.trim() && !state.images.length;
 }
 function conversationAccess(thread = state.thread) {
   if (state.options?.mode !== 'local' || !thread || threadProvider(thread) !== 'codex') return null;
@@ -1587,10 +1613,18 @@ function nextThreadNavigation() {
   threadNavigation++;
   if (threadLookup) {
     trace('thread.lookup.canceled', { threadId: threadLookup.threadId });
-    threadLookup = null;
-    updateBusy();
+    finishThreadLookup();
   }
   return threadNavigation;
+}
+function finishThreadLookup() {
+  const { options, selection, refresh } = threadLookup;
+  threadLookup = null;
+  updateBusy();
+  // Give successful navigation a chance to select its destination first.
+  if (refresh) setTimeout(() => {
+    if (options === state.options && selection === state.selection) refreshReopenedDrafts(refresh.threadId, refresh.completedTurn);
+  }, 0);
 }
 function openingConversation() {
   return Boolean(threadLookup && threadLookup.options === state.options && threadLookup.selection === state.selection && state.connected);
@@ -1621,7 +1655,7 @@ async function readThreadForNavigation(threadId, navigation) {
   try { return await readThreadMetadata(threadId); }
   finally {
     while (navigation === threadNavigation && disclosurePress?.navigation === navigation) await disclosurePress.finished;
-    if (threadLookup === lookup) { threadLookup = null; updateBusy(); }
+    if (threadLookup === lookup) finishThreadLookup();
   }
 }
 function matchesThreadRead(result, id) {
@@ -1922,7 +1956,8 @@ function renderThreads() {
   renderThreadIndicators();
   if (!initialPreview) {
     refreshDraftIndicators();
-    for (const thread of available) requestTitle(thread);
+    // ZCode's catalog has no original prompt. Wait for the conversation to open.
+    for (const thread of available) if (threadProvider(thread) !== 'zcode') requestTitle(thread);
   }
 }
 
@@ -2240,7 +2275,7 @@ async function reconcileActiveTurn(threadId, retry) {
       if (!terminal || !stopping && state.queues.get(key)?.steering?.turnId !== turnId && workflows.get(threadId)?.turnId !== turnId) return;
     }
     if (terminal) handleNotification({ method: 'turn/completed', params: { threadId, turn: latest } }, check.retry);
-    else if (latest?.status === 'inProgress') { state.active.set(threadId, latest.id); setThreadRuntimeStatus(threadId, { type: 'active' }); updateBusy(); renderQueue(); }
+    else if (latest?.status === 'inProgress') { setActiveTurn(threadId, latest); setThreadRuntimeStatus(threadId, { type: 'active' }); updateBusy(); renderQueue(); }
   })();
   check.promise = Promise.race([historyCheck, completed]).finally(() => { if (activeChecks.get(threadId) === check) activeChecks.delete(threadId); });
   return check.promise;
@@ -3323,6 +3358,7 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
     }
     if (selection !== state.selection) return;
     setThread(result.thread, true);
+    if (threadProvider(result.thread) === 'zcode') requestTitle({ ...result.thread, preview: result.titlePrompt });
     const existing = recoverDrafts ? state.historyView : cached?.view;
     const view = existing && (existing.path == null || existing.path === result.thread.path) && existing.cwd === result.thread.cwd ? existing : null;
     const history = await readInitialTurns(thread.id, view, () => selection === state.selection);
@@ -3334,11 +3370,11 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
     if (awaitingTurn && latest?.id === awaitingTurn && latest.id === activeDuringRead && isTerminalTurn(latest)) {
       handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: latest } });
     }
-    state.active.delete(thread.id);
+    clearActiveForHistory(thread.id);
     compacting.delete(thread.id);
     for (const turn of [...history.data].reverse()) {
       const running = turn.status === 'inProgress' && !state.finished.has(turn.id);
-      if (running) state.active.set(thread.id, turn.id);
+      if (running) setActiveTurn(thread.id, turn);
       const last = turn.items?.at(-1);
       if (last?.type !== 'contextCompaction') continue;
       if (last.status ? last.status === 'inProgress' && (running || last.origin === 'manual' && result.thread.compacting) : running && Number.isFinite(last.startedAtMs) && last.completedAtMs == null) {
@@ -4863,8 +4899,8 @@ const queueRowRevealDelay = 150;
 const deferredQueueRows = new WeakMap();
 const mobileTurnsAwaitingId = new Map();
 function turnBlocksSend(threadId) { return state.active.has(threadId) || mobileTurnsAwaitingId.has(threadId); }
-function markQueuePaused(queue, reason) {
-  queue.interruptionPause = reason === 'turn-interrupted' && !queue.paused ? Symbol() : null;
+function markQueuePaused(queue, reason, turnId) {
+  queue.interruptionPause = reason === 'turn-interrupted' && !queue.paused ? { turnId } : null;
   delete queue.interruptionResume;
   queue.paused = true; queue.retry = null; queue.steering = null; queue.pendingSend?.abort();
 }
@@ -4874,7 +4910,7 @@ async function resumeInterruptedQueue(queue, resume) {
   queue.paused = false;
   queue.interruptionPause = null;
   delete queue.interruptionResume;
-  if (queue.mobileAwaitedTurn === resume.awaitedTurn) delete queue.mobileAwaitedTurn;
+  if (queue.awaitedTurn === resume.awaitedTurn) delete queue.awaitedTurn;
   await persistQueue(queue);
 }
 function observeInterruptionReplacement(threadId, turn) {
@@ -4904,7 +4940,12 @@ async function restoreQueues() {
   }
 }
 const stopsQueue = status => status === 'failed' || status === 'interrupted';
-function pauseQueue(queue, reason = 'requested') { trace('queue.paused', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length, reason }); markQueuePaused(queue, reason); return persistQueue(queue); }
+async function pauseQueue(queue, reason = 'requested', turnId) {
+  if (reason === 'turn-interrupted' && turnId && queue.interruptionPause?.turnId === turnId) return;
+  trace('queue.paused', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length, reason });
+  markQueuePaused(queue, reason, turnId);
+  return persistQueue(queue);
+}
 function pauseQueues(reason = 'reconnect') {
   for (const queue of state.queues.values()) if (queue.machine === accessKey() && queue.messages.length) pauseQueue(queue, reason).catch(threadErrorHandler(queue.thread.id));
 }
@@ -4934,10 +4975,13 @@ async function retryQueue(queue, message = queue.messages[0]) {
     if (!retry.ready && queue.retry === retry) { queue.retry = null; renderQueue(); }
   }
 }
+function canSteerTurn(thread) {
+  return supports('turn/steer', threadProvider(thread)) && state.owned.has(thread.id) && state.active.has(thread.id) && !isPeerTurn(thread.id);
+}
 async function steerQueuedMessage(queue, message) {
   const threadId = queue.thread.id, options = state.options;
   const turnId = state.active.get(threadId), provider = threadProvider(queue.thread);
-  if (message.review || message.scheduleHours || !supports('turn/steer', provider) || !turnId || !state.connected || !state.owned.has(threadId) || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
+  if (message.review || message.scheduleHours || !canSteerTurn(queue.thread) || !state.connected || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
   const followsCurrentTurn = provider === 'zcode';
   const steering = { message, options, turnId, followsCurrentTurn, ready: followsCurrentTurn, completed: false, delivery: null, flushPending: false };
   queue.steering = steering;
@@ -4977,7 +5021,7 @@ function renderQueue() {
   const rows = new Map();
   const children = [];
   const locked = Boolean(queue && (state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)));
-  const canSteer = queue && supports('turn/steer', threadProvider(queue.thread)) && state.owned.has(queue.thread.id) && state.active.has(queue.thread.id);
+  const canSteer = queue && canSteerTurn(queue.thread);
   for (const message of messages) {
     const previous = queueRows.get(message);
     const entry = previous?.queue === queue ? previous : buildQueueRow(queue, message);
@@ -5142,12 +5186,12 @@ async function ensureWritable(threadId) {
       const result = await rpc('thread/resume', { threadId, excludeTurns: true });
       if (state.options !== options || !state.connected) throw new Error('Connection changed before the conversation was ready.');
       state.owned.add(threadId); state.writerConflicts.delete(key);
-      if (result.thread.status?.type !== 'active') state.active.delete(threadId);
+      if (result.thread.status?.type !== 'active') clearActiveForHistory(threadId);
       else if (!state.active.has(threadId)) {
         const history = await rpc('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' });
         if (state.options === options) {
           const turn = history.data.find(turn => turn.status === 'inProgress');
-          if (turn && !state.finished.has(turn.id)) state.active.set(threadId, turn.id);
+          if (turn && !state.finished.has(turn.id)) setActiveTurn(threadId, turn);
         }
       }
     } catch (error) {
@@ -5182,7 +5226,7 @@ async function continueInterruptedRun(run, options) {
     (!observedTurns.has(key) || observedTurns.get(key) === turnId) &&
     !workflows.has(threadId) && !interactionStatus(threadId) && state.archiving?.threadId !== threadId &&
     state.messageEdit?.thread?.id !== threadId && !state.nativeQueues.get(threadId)?.items.length &&
-    $('permissions').value === continuation.sandbox;
+    savedAccess() === continuation.sandbox;
   let thread;
   try {
     if (!current() || identityProvider(threadId) !== provider || agentMetadata(provider)?.connected === false) return;
@@ -5210,7 +5254,8 @@ async function continueInterruptedRun(run, options) {
   state.owned.add(threadId);
   const text = 'Continue the task interrupted when the app closed. Check what already finished before repeating any actions.';
   const { model, effort, speed, legacySpeed, mode } = continuation;
-  await submitMessage({ thread, machine, model, effort, speed, legacySpeed, mode, access: policy(), resuming: true,
+  await submitMessage({ thread, machine, model, effort, speed, legacySpeed, mode, access: policy(continuation.sandbox), resuming: true,
+    ...(provider === 'claude' && { expectedTurnId: turnId }),
     text, input: [{ type: 'text', text, text_elements: [] }] });
 }
 async function submitMessage(message, steer = false, repairReasoning = false, signal) {
@@ -5249,6 +5294,8 @@ async function submitMessage(message, steer = false, repairReasoning = false, si
         }, false, signal);
       } else result = await rpc('turn/start', {
         ...settings, input: message.input,
+        ...(message.expectedTurnId && { expectedTurnId: message.expectedTurnId }),
+        ...(message.expectedCompletedTurnId && { expectedCompletedTurnId: message.expectedCompletedTurnId }),
         ...((message.workflowStep || message.resuming) && threadProvider(message.thread) === 'zcode' && { workflowStep: true })
       }, repairReasoning, signal, restartContext(message));
       startedTurn = result.turn;
@@ -5262,8 +5309,11 @@ async function submitMessage(message, steer = false, repairReasoning = false, si
         renderItem(prompt ?? pending.item, false, startedTurn.id);
       }
     }
-    if (accessKey() === message.machine && startedTurn?.status === 'inProgress' && !state.finished.has(startedTurn.id)) state.active.set(message.thread.id, startedTurn.id);
-    if (accessKey() === message.machine) { state.newThreads.delete(message.thread.id); if (!message.resuming) requestTitle({ ...message.thread, preview: message.text }); }
+    if (accessKey() === message.machine && startedTurn?.status === 'inProgress' && !state.finished.has(startedTurn.id)) setActiveTurn(message.thread.id, startedTurn);
+    if (accessKey() === message.machine) {
+      state.newThreads.delete(message.thread.id);
+      if (!message.resuming && threadProvider(message.thread) !== 'zcode') requestTitle({ ...message.thread, preview: message.text });
+    }
     trace('message.accepted', { machine: message.machine, threadId: message.thread.id, steer });
     return startedTurn;
   } catch (error) {
@@ -5283,7 +5333,7 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     if (retry) return queue.retry === retry && queue.messages.includes(message);
     return !queue.paused && queue.messages[0] === message;
   };
-  const canSteer = () => steering && (steering.followsCurrentTurn || state.active.get(threadId) === steering.turnId);
+  const canSteer = () => steering && !isPeerTurn(threadId) && (steering.followsCurrentTurn || state.active.get(threadId) === steering.turnId);
   const ready = () => state.options === options && state.connected && accessKey() === queue.machine && state.queues.get(queue.key) === queue && selected() && !composerSends.has(queue.key) && !state.dispatching.has(queue.key) && !queue.saving && !queueLocked(queue) && !queue.editing && (scheduling || canSteer() || !turnBlocksSend(threadId) && (!steering || steering.completed));
   const deferred = phase => trace('queue.deferred', { machine: queue.machine, threadId: queue.thread.id, phase, connected: state.connected, working: state.active.has(queue.thread.id), paused: queue.paused, queueLength: queue.messages.length });
   if (!ready()) return;
@@ -5293,8 +5343,9 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     if (!ready()) { deferred('after-save'); return; }
     if (!scheduling && !state.owned.has(threadId)) await ensureWritable(threadId);
     if (!ready()) { deferred('after-resume'); return; }
-    const awaited = !steering && !retry && queue.mobileAwaitedTurn;
-    if (awaited) {
+    const awaited = !canSteer() && !retry && queue.awaitedTurn;
+    let expectedCompletedTurnId = awaited?.completed;
+    if (awaited && !expectedCompletedTurnId) {
       // A known turn is included. An early active notification gives only the preceding history boundary.
       const after = typeof awaited === 'object';
       const boundary = after ? awaited.after : awaited;
@@ -5302,13 +5353,14 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
       let cursor, found = false, sawNewer = false;
       while (boundary && !found && !cursors.has(cursor)) {
         const page = await rpc('thread/turns/list', { threadId: queue.thread.id, limit: 50, sortDirection: 'desc', itemsView: 'notLoaded', ...(cursor ? { cursor } : {}) });
-        if (!ready() || queue.mobileAwaitedTurn !== awaited) return;
+        if (!ready() || queue.awaitedTurn !== awaited) return;
+        if (!cursor && threadProvider(queue.thread) === 'claude') expectedCompletedTurnId = page.data[0]?.id;
         if (!cursor && page.data[0]?.status === 'inProgress' && !state.finished.has(page.data[0].id)) {
-          state.active.set(queue.thread.id, page.data[0].id); updateBusy(); return;
+          setActiveTurn(queue.thread.id, page.data[0]); updateBusy(); return;
         }
         for (const turn of page.data) {
           if (after && turn.id === boundary) { found = true; break; }
-          if (stopsQueue(turn.status)) { await pauseQueue(queue, 'turn-' + turn.status); return; }
+          if (stopsQueue(turn.status)) { await pauseQueue(queue, 'turn-' + turn.status, turn.id); return; }
           if (turn.statusKnown === false || turn.status !== 'completed' && !(turn.status === 'inProgress' && state.finished.has(turn.id))) {
             await pauseQueue(queue, 'turn-unconfirmed'); return;
           }
@@ -5336,7 +5388,7 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
       const steer = Boolean(canSteer());
       if (steering && !steer) endWorkflow(threadId);
       const previousTurnId = observedTurns.get(queue.key);
-      const turn = await submitMessage(message, steer, repairReasoning, pendingSend?.signal);
+      const turn = await submitMessage(expectedCompletedTurnId ? { ...message, expectedCompletedTurnId } : message, steer, repairReasoning, pendingSend?.signal);
       const pending = retry && message.recoveredTurnId && unrecordedTurn(turn, retry);
       if (pending) {
         queue.retry = null;
@@ -5353,7 +5405,7 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
       }
       if (retry?.completedTurns.has(turn?.id) && state.connected && state.options === options) playCompletionSound();
     }
-    if (awaited && queue.mobileAwaitedTurn === awaited) delete queue.mobileAwaitedTurn;
+    if (awaited && queue.awaitedTurn === awaited) delete queue.awaitedTurn;
     if (queue.retry?.message === message) queue.retry = null;
     queue.messages = queue.messages.filter(entry => entry !== message);
     await persistQueue(queue);
@@ -5446,15 +5498,27 @@ function endWorkflow(id, result, verdict) {
   }
   updateBusy(id);
 }
+async function interruptWorkflow(id, turnId, turn) {
+  if (!turnId || state.active.get(id) !== turnId) return;
+  const params = { threadId: id, turnId };
+  const report = threadErrorHandler(id);
+  if (identityProvider(id) === 'zcode') {
+    const warn = () => report(new Error('Workflow stopped, but ZCode may still be running. Check the current task.'));
+    if (!turn.sourceCommandId || !turn.historyEpoch) return warn();
+    params.expectedRun = { commandId: turn.sourceCommandId, historyEpoch: turn.historyEpoch };
+    const result = await rpc('turn/interrupt', params).catch(report);
+    if (result?.skipped && state.active.get(id) === turnId) warn();
+    return;
+  }
+  await rpc('turn/interrupt', params).catch(report);
+}
 $('stop-workflow').onclick = async () => {
   const id = state.thread?.id, run = workflows.get(id);
   workflowResults.delete(id);
   if (!run) { renderWorkflow(); return; }
   run.stopRequested = true;
   endWorkflow(id, 'Stopped');
-  if (run.turnId && !run.waiting && state.active.get(id) === run.turnId) {
-    await rpc('turn/interrupt', { threadId: id, turnId: run.turnId }).catch(threadErrorHandler(id));
-  }
+  if (!run.waiting) await interruptWorkflow(id, run.turnId, run);
 };
 function workflowReply(turn) {
   return turn.items?.findLast(item => item.type === 'agentMessage' && item.phase !== 'commentary')?.text?.trim();
@@ -5477,6 +5541,10 @@ async function readWorkflowTurn(id, turnId, current, expected) {
 async function completedWorkflowReply(id, turnId, current, expected) {
   const { latest, reply } = await readWorkflowTurn(id, turnId, current, expected);
   if (current() && latest?.id === turnId && latest.statusKnown !== false && latest.status === 'completed') return reply;
+}
+function workflowOwnerChanged(run, turn) {
+  return run.sourceCommandId && turn.sourceCommandId && (!matchesTurnCommand(run, turn) ||
+    run.historyEpoch && turn.historyEpoch && run.historyEpoch !== turn.historyEpoch);
 }
 async function workflowCompletion(id, turn, verify = false) {
   const run = workflows.get(id);
@@ -5559,13 +5627,13 @@ async function runWorkflow(shortcut) {
       const text = prompt.trim();
       const input = [{ type: 'text', text, text_elements: [] }, ...matchingSkillInputs(text, skills)];
       run.needsReply = needsReply;
+      run.owner = null;
       run.sending = true;
       const started = await submitMessage({ ...message, text, input, workflowStep: true });
       if (!started?.id || started.status === 'queued') throw new Error('The agent did not start the step immediately. Check its queue.');
       run.sending = false;
-      if (run.stopRequested && options === state.options && started?.id && state.active.get(id) === started.id) {
-        await rpc('turn/interrupt', { threadId: id, turnId: started.id }).catch(threadErrorHandler(id));
-      }
+      if (run.stopRequested && options === state.options) await interruptWorkflow(id, started.id, started);
+      if (run.owner?.id === started.id && workflowOwnerChanged(started, run.owner) && current()) return endWorkflow(id, 'Stopped · another task took over');
       if (options !== state.options || !state.connected) return;
       let early = run.early.get(started.sourceCommandId) || run.early.get(started.id);
       if ((!early || early.verify) && isTerminalTurn(started)) early = { turn: started };
@@ -5921,6 +5989,7 @@ async function enqueueMessage(message, paused = false, first = false) {
     queue.paused = false;
     queue.interruptionPause = null;
     delete queue.interruptionResume;
+    delete queue.awaitedTurn;
     const checkingIdle = message.thread.status?.type === 'idle' && activeChecks.has(threadId);
     if (!turnBlocksSend(threadId) || checkingIdle) {
       deferredQueueRows.set(message, setTimeout(() => {
@@ -6057,7 +6126,7 @@ async function send(event, steer = false, action = null) {
       }
       state.threads = [result.thread, ...state.threads.filter(row => row.id !== result.thread.id)];
       renderThreads(); updateBusy();
-      if (delayHours) {
+      if (delayHours && provider !== 'zcode') {
         const name = (text || 'Scheduled image').replace(/\s+/g, ' ').slice(0, 80);
         await rpc('thread/name/set', { threadId: result.thread.id, name });
         if (sameConnection()) applyName(result.thread.id, name);
@@ -6111,7 +6180,7 @@ async function send(event, steer = false, action = null) {
     const interruptionPause = !steer && !message.review && queue?.interruptionPause;
     const existingResume = queue?.interruptionResume;
     const resume = interruptionPause && (existingResume && existingResume.options === options && existingResume.pause === interruptionPause
-      ? existingResume : { options, pause: interruptionPause, awaitedTurn: queue.mobileAwaitedTurn, commands: new Set() });
+      ? existingResume : { options, pause: interruptionPause, awaitedTurn: queue.awaitedTurn, commands: new Set() });
     if (resume) { queue.interruptionResume = resume; resume.observed = new Set(); }
     let turn;
     try { turn = await submitMessage(message, steer, true); }
@@ -6241,7 +6310,7 @@ function clearTitleRetry(threadId) {
   if (threadErrors.get(threadId)?.kind === 'title') clearScopedError(threadErrors, threadId);
 }
 function requestTitle(thread) {
-  if (!api.title || !state.connected || !thread.preview?.trim() || thread.name || state.names.has(thread.id) || state.titling.has(thread.id) || state.newThreads.has(thread.id) || state.archiving?.threadId === thread.id || Date.now() < (state.titleRetries.get(thread.id)?.after || 0)) return;
+  if (!api.title || !state.connected || (!thread.needsTitlePrompt && !thread.preview?.trim()) || thread.name || state.names.has(thread.id) || state.titling.has(thread.id) || state.newThreads.has(thread.id) || state.archiving?.threadId === thread.id || Date.now() < (state.titleRetries.get(thread.id)?.after || 0)) return;
   const options = state.options;
   const operation = {};
   state.titling.set(thread.id, operation);
@@ -6249,8 +6318,19 @@ function requestTitle(thread) {
   state.titleTask = state.titleTask.catch(() => {}).then(async () => {
     if (!current() || !state.connected || state.names.has(thread.id)) return;
     const previous = state.titleRetries.get(thread.id);
-    let name, error;
-    try { name = await api.title(thread.id, thread.preview.slice(0, 4000), previous?.alternate); }
+    let name, error, lookupPending = thread.needsTitlePrompt;
+    try {
+      let prompt = thread.preview;
+      if (lookupPending) {
+        const result = await rpc('thread/read', { threadId: thread.id, includeTurns: false, loadTitlePrompt: true });
+        if (!current() || !state.connected || state.names.has(thread.id) || result.thread.name) return;
+        if (result.thread.needsTitlePrompt) throw new Error('ZCode could not load the first message for the title.');
+        prompt = result.titlePrompt;
+        if (!prompt?.trim()) return clearTitleRetry(thread.id);
+        lookupPending = false;
+      }
+      name = await api.title(thread.id, prompt.slice(0, 4000), previous?.alternate);
+    }
     catch (failure) { error = failure; }
     if (!current() || !state.connected || state.names.has(thread.id)) return;
     if (!error && !name?.rejected) {
@@ -6267,7 +6347,7 @@ function requestTitle(thread) {
       if (state.options === options && state.titleRetries.get(thread.id) === retry) requestTitle(thread);
     }, 60000);
     trace('title.failed', { threadId: thread.id, error: error?.message || 'Title language check failed.', count });
-    if (error && !threadErrors.has(thread.id)) showError(error, { threadId: thread.id, kind: 'title' });
+    if (error && (!lookupPending || !retry.timer) && !threadErrors.has(thread.id)) showError(error, { threadId: thread.id, kind: 'title' });
   }).finally(() => { if (current()) state.titling.delete(thread.id); });
 }
 function showThreadMenu(thread, x, y) {
@@ -6737,7 +6817,7 @@ async function connect(options) {
   resetThreadListRequests();
   state.folderGeneration++;
   $('folder-dialog').close();
-  state.active.clear(); mobileTurnsAwaitingId.clear(); compacting.clear(); interruptions.clear();
+  state.active.clear(); peerTurns.clear(); mobileTurnsAwaitingId.clear(); compacting.clear(); interruptions.clear();
   state.finished.clear();
   state.requests.clear();
   connectionLabels();
@@ -6962,7 +7042,7 @@ function handleNotification(message, reconciledRetry) {
     for (const threadId of activeChecks.keys()) if (identityProvider(threadId) === provider) activeChecks.delete(threadId);
     for (const threadId of state.nativeQueues.keys()) if (identityProvider(threadId) === provider) state.nativeQueues.delete(threadId);
     const agent = agentMetadata(provider); if (agent) agent.connected = false;
-    for (const map of [state.active, state.resuming, mobileTurnsAwaitingId, interruptions]) for (const threadId of map.keys()) if (identityProvider(threadId) === provider) map.delete(threadId);
+    for (const map of [state.active, peerTurns, state.resuming, mobileTurnsAwaitingId, interruptions]) for (const threadId of map.keys()) if (identityProvider(threadId) === provider) map.delete(threadId);
     for (const threadId of state.owned) if (identityProvider(threadId) === provider) state.owned.delete(threadId);
     for (const threadId of compacting.keys()) if (identityProvider(threadId) === provider) compacting.delete(threadId);
     for (const thread of [...state.threads, ...state.pinnedThreads.values(), ...(state.thread ? [state.thread] : [])]) if (threadProvider(thread) === provider) thread.status = { type: 'notLoaded' };
@@ -6996,12 +7076,12 @@ function handleNotification(message, reconciledRetry) {
         if (queue.steering) { pauseQueue(queue, 'connection-closed').catch(threadErrorHandler(queue.thread.id)); continue; }
         queue.retry = null;
         const turn = mobileTurnsAwaitingId.get(queue.thread.id) || state.active.get(queue.thread.id);
-        if (turn && !queue.paused && queue.messages.length) queue.mobileAwaitedTurn ||= turn;
+        if (turn && !queue.paused && queue.messages.length) queue.awaitedTurn ||= turn;
       }
       mobileTurnsAwaitingId.clear();
     } else pauseQueues('connection-closed');
     state.nativeQueues.clear();
-    state.connected = false; state.owned.clear(); state.resuming.clear(); state.active.clear(); state.requests.clear(); compacting.clear(); interruptions.clear();
+    state.connected = false; state.owned.clear(); state.resuming.clear(); state.active.clear(); peerTurns.clear(); state.requests.clear(); compacting.clear(); interruptions.clear();
     resetThreadListRequests(true);
     if (state.loading) state.historyLoadFailed = true;
     state.selection++; state.loading = false; state.historyEvents = null;
@@ -7052,7 +7132,7 @@ function handleNotification(message, reconciledRetry) {
       mobileTurnsAwaitingId.delete(params.threadId);
       const queue = state.queues.get(queueKey(params.threadId));
       if (queue?.messages.length) {
-        queue.mobileAwaitedTurn ||= boundary;
+        queue.awaitedTurn ||= boundary;
         flushQueue(params.threadId).catch(threadErrorHandler(params.threadId));
       }
     }
@@ -7068,6 +7148,12 @@ function handleNotification(message, reconciledRetry) {
     }
     return;
   }
+  if ((method === 'turn/commandUpdated' || method === 'turn/started') && params.turn.sourceCommandId) {
+    const run = workflows.get(params.threadId);
+    if (run?.sending) run.owner = params.turn;
+    else if (run?.turnId === params.turn.id && workflowOwnerChanged(run, params.turn)) endWorkflow(params.threadId, 'Stopped · another task took over');
+  }
+  if (method === 'turn/commandUpdated') return;
   if (method === 'turn/started' && !state.finished.has(params.turn.id)) {
     const run = workflows.get(params.threadId);
     if (run && !run.sending && run.turnId !== params.turn.id) endWorkflow(params.threadId, 'Stopped · another turn started');
@@ -7084,10 +7170,14 @@ function handleNotification(message, reconciledRetry) {
     const stop = interruptions.get(params.threadId);
     if (stop && !stop.turnId && stop.pending) stop.turnId = params.turn.id;
     else if (stop && stop.turnId !== params.turn.id) interruptions.delete(params.threadId);
-    state.active.set(params.threadId, params.turn.id); updateBusy(params.threadId);
+    setActiveTurn(params.threadId, params.turn); updateBusy(params.threadId);
     observeInterruptionReplacement(params.threadId, params.turn);
   }
   if ((method === 'item/completed' || method === 'item/started' && message.provider === 'zcode') && params.item.type === 'userMessage' && params.turnId) {
+    if (message.provider === 'zcode' && params.firstPrompt) {
+      state.newThreads.delete(params.threadId);
+      requestTitle({ id: params.threadId, preview: params.item.content[0]?.text });
+    }
     const promptTurn = { id: params.turnId, sourceCommandId: params.sourceCommandId };
     const send = composerSends.get(queueKey(params.threadId));
     if (send) send.promptTurn = promptTurn;
@@ -7099,7 +7189,9 @@ function handleNotification(message, reconciledRetry) {
   const firstCompletion = method === 'turn/completed' && !state.finished.has(params.turn.id);
   if (method === 'turn/completed') {
     // A ZCode history reset can reuse a completed turn ID for a new draft.
-    let completedDraftTurn;
+    const fromPeer = params.fromPeer || params.turn.fromPeer || peerTurns.get(params.threadId) === params.turn.id;
+    if (fromPeer && peerTurns.get(params.threadId) === params.turn.id) peerTurns.delete(params.threadId);
+    let completedDraftTurn = fromPeer ? params.turn : undefined;
     const send = composerSends.get(queueKey(params.threadId));
     if (send) send.finishedTurn = params.turn;
     const retry = pendingQueueRetry(state.queues.get(queueKey(params.threadId)));
@@ -7142,8 +7234,13 @@ function handleNotification(message, reconciledRetry) {
         queue.steering.completed = true;
         queue.steering.ready = true;
       }
-      if (queue?.mobileAwaitedTurn === params.turn.id && params.turn.status === 'completed') delete queue.mobileAwaitedTurn;
       if (state.connected && params.turn.status === 'completed') {
+        if (identityProvider(params.threadId) === 'claude' && queue?.messages.length && (!queue.paused || queue.interruptionResume)) {
+          // Another task may have stopped on the peer since this completion was observed.
+          if (fromPeer) requireQueueHistory(queue, params.turn.id);
+          // A local completion can precede its start acknowledgement. The writer verifies this ID under lock.
+          else queue.awaitedTurn = { completed: params.turn.id };
+        } else if (queue?.awaitedTurn === params.turn.id) delete queue.awaitedTurn;
         observeInterruptionReplacement(params.threadId, params.turn);
         const retry = pendingQueueRetry(queue);
         if (retry) retry.completedTurns?.add(params.turn.id);
@@ -7151,7 +7248,7 @@ function handleNotification(message, reconciledRetry) {
       }
       if (queue && stopsQueue(params.turn.status)) {
         queue.steering = null;
-        if (!reconciledRetry || queue.retry !== reconciledRetry) pauseQueue(queue, 'turn-' + params.turn.status).catch(threadErrorHandler(params.threadId));
+        if (!reconciledRetry || queue.retry !== reconciledRetry) pauseQueue(queue, 'turn-' + params.turn.status, params.turn.id).catch(threadErrorHandler(params.threadId));
       }
     }
     state.finished.add(params.turn.id);
@@ -7939,9 +8036,12 @@ function accessKey() {
   if (state.options?.provider && state.options.provider !== 'codex') throw new Error('Missing agent connection identity.');
   return 'access:' + (isLocal() ? 'local' : `${state.options?.host || ''}:${state.options?.port || 22}`);
 }
-function restoreAccess() {
+function savedAccess() {
   const saved = localStorage.getItem(accessKey());
-  $('permissions').value = ['read-only', 'workspace-write', 'danger-full-access'].includes(saved) ? saved : 'workspace-write';
+  return ['read-only', 'workspace-write', 'danger-full-access'].includes(saved) ? saved : 'workspace-write';
+}
+function restoreAccess() {
+  $('permissions').value = savedAccess();
 }
 $('prompt').oninput = () => {
   automaticNewChatModel = null;

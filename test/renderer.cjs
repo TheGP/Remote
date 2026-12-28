@@ -943,6 +943,14 @@ async function checks(makeAndroidBridge) {
   const initialPins = $('threads').querySelectorAll('.pin-thread');
   check(getComputedStyle(initialPins[0]).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(initialPins[0].querySelector('svg')).fill === getComputedStyle(initialPins[0]).color, 'Pinned icon should be filled without a button background');
   check(getComputedStyle(initialPins[1]).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(initialPins[1].querySelector('svg')).fill === 'none', 'Unpinned icon should be an outline without a button background');
+  const pinBounds = initialPins[1].getBoundingClientRect();
+  const pinStyle = getComputedStyle(initialPins[1]);
+  check(pinStyle.opacity !== '0' || pinStyle.pointerEvents === 'none', 'An invisible pin still intercepts sidebar clicks');
+  if (matchMedia('(hover:hover)').matches) {
+    const row = initialPins[1].parentElement.getBoundingClientRect();
+    const edge = document.elementFromPoint(row.right - 28, row.top + 14);
+    check(pinBounds.left > row.right - 28 && edge?.closest('.thread')?.dataset.threadId === recent.id, 'The margin around the pin stole a conversation click');
+  }
   const pinTheme = document.documentElement.dataset.theme || 'system';
   for (const [theme, expected] of [['light', 'rgb(138, 107, 19)'], ['dark', 'rgb(216, 195, 127)'], ['purple', 'rgb(216, 195, 127)']]) {
     applyTheme(theme);
@@ -2825,6 +2833,32 @@ async function checks(makeAndroidBridge) {
   results.push('ZCode recovers removed edit drafts alongside composer drafts, leaves partial legacy turns unbound, restores exact edits, and resends attachment-only edits once');
 
   resetThread(); state.active.clear(); state.queues.clear(); state.names.clear(); state.titling.clear(); state.titleRetries.clear();
+  {
+    const thread = { id: 'agent:zcode:thread:auto-title', provider: 'zcode', cwd: '/tmp', preview: 'Native title' };
+    const prompts = [];
+    api.title = async (_id, prompt) => { prompts.push(prompt); return 'OpenRouter title'; };
+    api.rpc = async method => method === 'thread/read' ? { thread: { ...thread, preview: 'Newer synced preview' }, titlePrompt: 'Original question' } : { data: [], nextCursor: null };
+    state.threads = [thread];
+    renderThreads(); await state.titleTask;
+    check(!prompts.length, 'ZCode sent a catalog preview to OpenRouter');
+    await openThread(thread); await state.titleTask;
+    check(prompts.length === 1 && prompts[0] === 'Original question' && $('thread-title').textContent === 'OpenRouter title',
+      'Opening a ZCode chat did not replace the native title from its first prompt');
+    const queued = { ...thread, id: 'agent:zcode:thread:queued-title', name: '' };
+    state.newThreads.add(queued.id); state.owned.add(queued.id);
+    api.rpc = async () => ({ turn: { id: 'queued-input', status: 'queued' } });
+    await submitMessage({ thread: queued, machine: accessKey(), text: 'Queued draft', input: [], access: policy() });
+    await state.titleTask;
+    check(prompts.length === 1, 'ZCode sent an undelivered queued draft to OpenRouter');
+    handleNotification({ method: 'item/started', provider: 'zcode', params: { threadId: queued.id, turnId: 'queued-turn', firstPrompt: true,
+      item: { id: 'queued-message', type: 'userMessage', content: [{ type: 'text', text: 'Delivered prompt' }] } } });
+    await state.titleTask;
+    check(prompts.length === 2 && prompts[1] === 'Delivered prompt', 'ZCode did not title the delivered queued input exactly once');
+    state.owned.delete(queued.id);
+    delete api.title;
+    resetThread(); state.threads = []; state.names.clear();
+  }
+  results.push('ZCode generates a title from the opened conversation’s first prompt and skips catalog previews');
   const initialPromptText = ':red_circle: ' + 'Fix the project setup\nThen check the build and explain the changes. '.repeat(3).trim();
   const previewTitle = initialPromptText.replace(/\s+/g, ' ').slice(0, 80).replace(':red_circle:', '🔴');
   let finishTitle; let finishFirstTurn;
@@ -2893,6 +2927,33 @@ async function checks(makeAndroidBridge) {
       await state.titleTask; await settle();
     };
     try {
+      const long = { id: 'agent:zcode:thread:long', provider: 'zcode', cwd: '/tmp', preview: 'Native title', needsTitlePrompt: true };
+      const prompts = [];
+      let finishLookup;
+      api.title = async (_id, prompt) => { prompts.push(prompt); return 'Recovered ZCode title'; };
+      api.rpc = async (method, params) => method !== 'thread/read' ? { data: [], nextCursor: null }
+        : params.loadTitlePrompt ? new Promise(resolve => { finishLookup = resolve; }) : { thread: long };
+      await openThread(long);
+      check(!state.loading && finishLookup && $('thread-title').textContent === long.preview, 'A slow title lookup blocked opening or dropped the preview');
+      finishLookup({ thread: long }); await state.titleTask;
+      check(!prompts.length && retryTimers.size === 1 && !state.titling.has(long.id), 'A failed lookup sent the fallback title or skipped retry');
+      api.rpc = async () => ({ thread: { ...long, needsTitlePrompt: false, preview: 'Newer synced preview' }, titlePrompt: 'First long prompt' });
+      await advanceRetry();
+      check(prompts.length === 1 && prompts[0] === 'First long prompt' && !state.titleRetries.has(long.id), 'Automatic retry did not recover the original prompt');
+      const imageOnly = { id: 'agent:zcode:thread:image-only', needsTitlePrompt: true };
+      const syncedImage = { thread: { id: imageOnly.id, cwd: '/tmp', preview: 'Newer synced preview', updatedAt: 101 }, titlePrompt: '' };
+      api.rpc = async method => method === 'thread/read' ? syncedImage : { data: [], nextCursor: null };
+      await openThread({ ...imageOnly, cwd: '/tmp', updatedAt: 100 }); await state.titleTask;
+      check(prompts.length === 1 && $('thread-title').textContent === syncedImage.thread.preview, 'A synced preview replaced the empty title prompt or disappeared from the header');
+      requestTitle(imageOnly); await state.titleTask;
+      check(prompts.length === 1 && !retryTimers.size && !threadErrors.has(imageOnly.id), 'An image-only opening triggered a title request, retry or error');
+      api.rpc = async () => ({ thread: imageOnly });
+      requestTitle(imageOnly); await state.titleTask;
+      api.rpc = async () => syncedImage;
+      await advanceRetry();
+      check(prompts.length === 1 && !state.titleRetries.has(imageOnly.id) && !retryTimers.size, 'Image-only recovery kept a failed title lookup pending');
+      resetThread();
+
       const titleCalls = []; const diagnosticStart = diagnostics.length;
       const broken = { id: 'title-network-failure', preview: 'PRIVATE_TITLE_PROMPT' };
       api.title = async id => {
@@ -3276,7 +3337,7 @@ async function checks(makeAndroidBridge) {
       disconnect(); pendingSend(Object.assign(new Error('Disconnected before dispatch'), { requestNotSent: true }));
       await settle();
       check(!queue.paused && queue.messages.length === 1 && !savedQueues.get(queue.key)?.paused, 'An unsent follow-up was paused on disconnect');
-      check(queue.mobileAwaitedTurn === lastTurn.id, 'Losing a bridge slot erased the turn to recheck on the next reconnect');
+      check(queue.awaitedTurn === lastTurn.id, 'Losing a bridge slot erased the turn to recheck on the next reconnect');
       api.rpc = autosendRpc;
       await connect(options); await settle();
       check(autosent === 2 && !queue.messages.length, 'The unsent follow-up did not resume exactly once');
@@ -3299,7 +3360,7 @@ async function checks(makeAndroidBridge) {
       await connect(options); await settle();
       check(!pendingSend && queue.paused, 'Reconnect sent a follow-up after its preceding turn failed');
 
-      delete queue.mobileAwaitedTurn;
+      delete queue.awaitedTurn;
       queue.paused = false;
       let bridgeSignal;
       const waitForBridgeSlot = (method, params, context) => {
@@ -3316,7 +3377,7 @@ async function checks(makeAndroidBridge) {
       await queued;
       check(queue.paused && queue.messages.length === 1 && !state.dispatching.has(queue.key), 'Pausing an unsent message lost its draft or kept its dispatch lock');
 
-      queue.paused = false; queue.mobileAwaitedTurn = 'before-stale-read';
+      queue.paused = false; queue.awaitedTurn = 'before-stale-read';
       const historyReplies = [];
       let resumed = 0;
       api.rpc = (method, params) => {
@@ -3379,7 +3440,7 @@ async function checks(makeAndroidBridge) {
         const missedStatus = scenario === 'interrupted' ? 'interrupted' : 'completed';
         if (scenario === 'no previous turn ID') observedTurns.delete(queueKey(thread.id));
         else observedTurns.set(queueKey(thread.id), baseline.id);
-        queue.paused = false; delete queue.mobileAwaitedTurn;
+        queue.paused = false; delete queue.awaitedTurn;
         handleNotification({ method: 'thread/status/changed', params: { threadId: thread.id, status: { type: 'active' } } });
         disconnect();
         const latest = { id: 'later-' + scenario, status: 'completed', items: [] };
@@ -4996,6 +5057,24 @@ async function checks(makeAndroidBridge) {
   $('send-time').value = '48'; $('prompt').value = 'First message in two days'; await send();
   check(scheduledCalls.map(call => call.method).join(',') === 'thread/start,thread/name/set' && scheduledSends.at(-1).message.thread.id === 'scheduled-new-chat' && scheduledSends.at(-1).hours === 48 && $('send-time').value === '0', 'A scheduled first message was sent early, lost its target, or did not persist the empty conversation');
   results.push('Send time defaults to Now, schedules without executing or claiming writers, preserves attachments/model/access, retains failed drafts, resets after scheduling, and keeps Send unchanged while busy');
+
+  {
+    resetThread();
+    const id = 'agent:zcode:thread:scheduled', prompts = [];
+    const oldModel = $('model').value;
+    $('model').add(new Option('ZCode', 'agent:zcode:model:test', false, true));
+    api.title = async (_id, prompt) => { prompts.push(prompt); return 'Delivered title'; };
+    api.rpc = async method => method === 'thread/start' ? { thread: { id, cwd: '/tmp', provider: 'zcode' } } : {};
+    $('send-time').value = '24'; $('prompt').value = 'Original scheduled draft'; await send(); await state.titleTask;
+    check(scheduledSends.at(-1).message.thread.id === id && !prompts.length, 'Scheduled ZCode draft went to OpenRouter before delivery');
+    handleNotification({ method: 'item/started', provider: 'zcode', params: { threadId: id, turnId: 'delivered', firstPrompt: true,
+      item: { id: 'delivered-message', type: 'userMessage', content: [{ type: 'text', text: 'Edited before delivery' }] } } });
+    await state.titleTask;
+    check(prompts.length === 1 && prompts[0] === 'Edited before delivery', 'ZCode did not title the delivered version of a scheduled prompt');
+    delete api.title;
+    resetThread(); $('model').querySelector('option[value="agent:zcode:model:test"]')?.remove(); $('model').value = oldModel;
+  }
+  results.push('ZCode titles scheduled messages only after delivery');
 
   const draftData = new Map(); const draftLast = new Map(); const draftWrites = [];
   const draftId = target => JSON.stringify([target.machine, target.kind, target.threadId || [target.cwd, target.projectId || null], target.itemId || null]);
@@ -7404,6 +7483,160 @@ async function checks(makeAndroidBridge) {
   }
   results.push('stopped prompts keep their editor, recover overlapping confirmation events, and preserve an active native editor during reconciliation');
   {
+    const previous = { options: state.options, connected: state.connected, rpc: api.rpc };
+    state.connected = true;
+    state.options = { mode: 'local', agents: [{ id: 'claude', connected: true, methods: ['thread/read', 'thread/turns/list', 'turn/start', 'turn/steer', 'turn/interrupt'] }] };
+    const thread = { id: 'agent:claude:thread:peer', provider: 'claude', cwd: '/tmp' };
+    const turn = { id: 'agent:claude:turn:peer', status: 'completed' };
+    const prompt = { id: 'peer-prompt', type: 'userMessage', content: [{ type: 'text', text: 'Question' }] };
+    const reply = { id: 'peer-reply', type: 'agentMessage', text: 'Answer from another computer' };
+    let reads = 0;
+    api.rpc = async method => {
+      if (method === 'thread/read') return { thread };
+      if (method === 'thread/turns/list') {
+        reads++;
+        return { data: [{ ...turn, items: [prompt, reply] }], nextCursor: null };
+      }
+      return { data: [], nextCursor: null };
+    };
+    setThread(thread);
+    applyInitialTurns({ data: [{ ...turn, status: 'inProgress', items: [prompt] }] }, thread, null);
+    state.active.set(thread.id, turn.id);
+    $('prompt').value = 'Unsent draft';
+    const completion = { provider: 'claude', method: 'turn/completed', params: { threadId: thread.id, turn, fromPeer: true } };
+    handleNotification(completion);
+    await settle();
+    handleNotification(completion);
+    handleNotification({ ...completion, params: { ...completion.params, threadId: 'agent:claude:thread:other', turn: { ...turn, id: 'other-turn' } } });
+    await settle();
+    check(reads === 1 && state.items.size === 2 && state.items.get(reply.id)?.element.checkVisibility() &&
+      $('prompt').value === 'Unsent draft' && !state.active.has(thread.id), 'Peer completion did not refresh the visible reply exactly once or disturbed the draft');
+    const readPeer = api.rpc;
+    for (const cancel of [false, true]) {
+      const lookup = Promise.withResolvers(), other = 'agent:claude:thread:lookup-' + cancel;
+      api.rpc = (method, params) => params.threadId === other ? lookup.promise : readPeer(method, params);
+      const navigating = readThreadForNavigation(other, nextThreadNavigation()).catch(() => {});
+      const before = reads;
+      turn.id = 'agent:claude:turn:lookup-' + cancel;
+      handleNotification(completion);
+      await settle();
+      check(reads === before, 'Peer refresh interrupted navigation');
+      if (cancel) nextThreadNavigation();
+      lookup.reject(new Error('Lookup failed'));
+      await navigating;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await settle();
+      check(reads === before + 1 && state.thread.id === thread.id, 'Peer refresh lost after ' + (cancel ? 'canceled' : 'failed') + ' navigation');
+    }
+    state.owned.add(thread.id);
+    $('prompt').value = '';
+    for (const fromPeer of [true, false]) {
+      const task = { id: 'agent:claude:turn:' + (fromPeer ? 'reopen' : 'owner'), status: 'inProgress', fromPeer, items: [prompt] };
+      const sends = [];
+      let historyReads = 0;
+      const complete = turn => handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn, fromPeer: turn.fromPeer } });
+      api.rpc = async (method, params) => {
+        if (method === 'thread/turns/list') { historyReads++; return { data: [{ ...task }], nextCursor: null }; }
+        if (method === 'turn/start') {
+          sends.push(params);
+          const next = { id: task.id + '-follow-' + sends.length, status: 'inProgress' };
+          if (sends.length === 1) complete({ ...next, status: 'completed' });
+          return { turn: next };
+        }
+        return readPeer(method, params);
+      };
+      await openThread(thread);
+      const message = { thread, machine: accessKey(), text: 'Follow up', images: [], input: messageInput('Follow up', []), access: policy(), mode: 'default' };
+      const queue = await enqueueMessage(message);
+      historyReads = 0;
+      if (fromPeer) {
+        task.status = 'interrupted';
+        await openThread(thread);
+        await settle();
+        check(!sends.length && queue.paused && queue.messages[0] === message, 'Reopening before the peer stop notification sent a follow-up');
+        const pause = queue.interruptionPause;
+        complete(task);
+        await settle();
+        check(pause && queue.interruptionPause === pause && !sends.length, 'Delayed peer stop prevented automatic resume after a manual send');
+        $('model').replaceChildren(new Option('Claude', 'agent:claude:model:'));
+        $('prompt').value = 'Resume';
+        await send();
+        await settle();
+        check(sends.length === 2 && sends[0].input[0].text === 'Resume' && sends[1].expectedCompletedTurnId === task.id + '-follow-1'
+          && !queue.messages.length, 'Early manual resume completion lost the Claude follow-up guard');
+      } else {
+        await enqueueMessage({ ...message, text: 'Second', input: messageInput('Second', []) });
+        task.status = 'completed';
+        complete(task);
+        await settle();
+        check(sends.length === 2 && sends[0].expectedCompletedTurnId === task.id && sends[1].expectedCompletedTurnId === task.id + '-follow-1'
+          && !queue.messages.length, 'Early Claude completion lost the next follow-up’s locked history check');
+        check(!historyReads, 'Known local Claude completions reread the full conversation');
+      }
+      state.queues.delete(queue.key);
+      state.active.delete(thread.id);
+    }
+    for (const interrupted of [false, true]) {
+      const local = { id: 'agent:claude:turn:local-' + interrupted, status: 'completed' };
+      const peer = { id: 'agent:claude:turn:peer-' + interrupted, status: 'completed' };
+      const history = [peer, local];
+      if (interrupted) history.splice(1, 0, { id: 'agent:claude:turn:stopped', status: 'interrupted' });
+      const sends = [];
+      api.rpc = async (method, params) => {
+        if (method === 'thread/turns/list') return { data: history, nextCursor: null };
+        if (method === 'turn/start') { sends.push(params); return { turn: { id: 'after-peer', status: 'inProgress' } }; }
+        return readPeer(method, params);
+      };
+      const queue = await enqueueMessage({ thread, machine: accessKey(), text: 'Next', images: [], input: messageInput('Next', []), access: policy(), mode: 'default' });
+      queue.editing = true;
+      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: local } });
+      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: peer, fromPeer: true } });
+      await settle();
+      queue.editing = false;
+      await flushQueue(thread.id);
+      check(interrupted ? !sends.length && queue.paused : sends.length === 1 && sends[0].expectedCompletedTurnId === peer.id,
+        'Claude did not recheck intervening turns after a peer took over');
+      state.queues.delete(queue.key);
+      state.active.delete(thread.id);
+    }
+    for (const [status, steering] of [['interrupted'], ['failed'], ['interrupted', true], ['completed']]) {
+      const message = { thread, machine: accessKey(), text: 'Follow up', images: [], input: [{ type: 'text', text: 'Follow up' }], access: policy(), mode: 'default' };
+      const queue = { key: queueKey(thread.id), thread, machine: accessKey(), messages: [message], paused: false };
+      state.queues.set(queue.key, queue);
+      turn.id = 'agent:claude:turn:before-' + status + (steering ? '-steering' : '');
+      const running = { ...turn, status: 'inProgress', fromPeer: !steering, items: [prompt] };
+      const newer = { id: 'agent:claude:turn:newer-' + status, status, items: [] };
+      let finished = false, refreshes = 0;
+      const sends = [];
+      api.rpc = async (method, params) => {
+        if (method === 'thread/turns/list') {
+          if (!finished) return { data: [running], nextCursor: null };
+          if (params.limit === 1) return { data: [{ ...turn, fromPeer: true }], nextCursor: null };
+          if (params.itemsView === 'full') refreshes++;
+          return { data: [newer, { ...turn, items: [prompt, reply] }], nextCursor: null };
+        }
+        if (method === 'turn/start') { sends.push(params); return { turn: { id: 'follow-up', status: 'inProgress' } }; }
+        return readPeer(method, params);
+      };
+      await openThread(thread);
+      const steer = [...$('queued-messages').querySelectorAll('button')].find(button => button.textContent === 'Steer');
+      check(canStopTurn() === Boolean(steering) && Boolean(steer) === Boolean(steering), 'Claude controls did not match the running task owner');
+      finished = true;
+      if (steering) { await steer.onclick(); await settle(); }
+      handleNotification(completion);
+      await settle();
+      check(refreshes === 1 && state.items.has(reply.id), 'Claude completion did not refresh the reply exactly once');
+      check(status === 'completed' ? sends.length === 1 && sends[0].expectedCompletedTurnId === newer.id && !queue.messages.length
+        : !sends.length && queue.paused && queue.messages[0] === message,
+        'Peer completion ignored newer ' + status + ' turn when draining the queue');
+      state.queues.delete(queue.key);
+    }
+    state.active.delete(thread.id); state.owned.delete(thread.id);
+    $('prompt').value = '';
+    resetThread(); api.rpc = previous.rpc; state.options = previous.options; state.connected = previous.connected;
+  }
+  results.push('Claude peer replies survive canceled navigation, preserve drafts and respect newer stops before sending follow-ups');
+  {
     const previousOptions = state.options, previousRpc = api.rpc, previousAgents = agents.available, previousModels = state.models;
     resetThread(); state.active.clear(); state.threads = []; state.connected = true;
     const codex = { id: 'codex', name: 'Codex', connected: true, defaultModel: '', methods: ['model/list', 'thread/start', 'thread/list', 'thread/read', 'thread/turns/list', 'turn/start', 'turn/interrupt', 'thread/revert'] };
@@ -8630,13 +8863,14 @@ async function checkZCodeReview() {
   api.saveQueue = async () => {};
   state.connected = true;
   const model = 'agent:zcode:model:fixture';
-  const zcode = { id: 'zcode', name: 'ZCode', connected: true, methods: ['skills/list', 'review/start', 'turn/start', 'turn/steer', 'thread/read', 'thread/turns/list', 'thread/items/read', 'thread/edit', 'queue/delete'] };
+  const zcode = { id: 'zcode', name: 'ZCode', connected: true, methods: ['skills/list', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/read', 'thread/turns/list', 'thread/items/read', 'thread/edit', 'queue/delete'] };
   state.options = { mode: 'local', machine: 'access:local', localCwd: '/tmp', agents: [zcode] };
   state.models = [{ model, provider: 'zcode', displayName: 'Test model' }];
   const thread = { id: 'agent:zcode:thread:skill-selection', provider: 'zcode', cwd: '/tmp', model };
   renderModels(); setThread(thread);
   {
-    const saved = $('permissions').value;
+    const saved = $('permissions').value, previousAccess = localStorage.getItem(accessKey());
+    localStorage.setItem(accessKey(), 'workspace-write');
     $('permissions').value = 'workspace-write';
     zcode.methods.push('thread/resume');
     const threadId = 'agent:zcode:thread:reopen', turnId = 'agent:zcode:turn:paused';
@@ -8648,7 +8882,8 @@ async function checkZCodeReview() {
         if (method === 'thread/resume') return { thread: { ...thread, id: threadId, cwd: scenario === 'moved' ? '/other' : '/tmp',
           status: { type: scenario === 'busy' ? 'active' : 'idle' } }, queuedMessageCount: Number(scenario === 'queued') };
         if (method === 'thread/turns/list') {
-          if (scenario === 'permissions') $('permissions').value = 'read-only';
+          if (scenario === 'permissions') localStorage.setItem(accessKey(), 'read-only');
+          if (scenario === 'interrupted') $('permissions').value = 'danger-full-access';
           if (scenario === 'overtaken') observedTurns.set(queueKey(threadId), 'new-turn');
           if (['partial-empty', 'interrupted'].includes(scenario) && !params.cursor) {
             return { historyEpoch: 'log', nextCursor: 'header', data: [{ id: turnId, status: 'completed', statusKnown: false, items: [{ type: 'userMessage', sourceCommandId: 'guide' }] }] };
@@ -8690,6 +8925,7 @@ async function checkZCodeReview() {
         check(!pendingContinuations.has(threadId), 'Reconnected provider retained a claimed continuation');
       } else await continueInterruptedRun(run, state.options);
       observedTurns.delete(queueKey(threadId));
+      localStorage.setItem(accessKey(), 'workspace-write');
       $('permissions').value = 'workspace-write';
       check(sent.length === Number(scenario === 'interrupted'), 'Incorrect restart continuation for ' + scenario);
     }
@@ -8711,6 +8947,8 @@ async function checkZCodeReview() {
     check(sends === 1 && !pendingContinuations.has(threadId), 'An uncertain continuation send was retried');
     state.owned.delete(threadId);
     zcode.methods.pop();
+    if (previousAccess === null) localStorage.removeItem(accessKey());
+    else localStorage.setItem(accessKey(), previousAccess);
     $('permissions').value = saved;
   }
   state.owned.add(thread.id);
@@ -8749,6 +8987,34 @@ async function checkZCodeReview() {
   finishStart({ turn: { id: 'agent:zcode:turn:late', status: 'completed' } });
   await stoppedWorkflow;
   check(!workflows.size && $('workflow-status').textContent.includes('Stopped'), 'Late ZCode reply restarted a stopped workflow');
+  $('stop-workflow').click();
+  const stops = [];
+  for (const scenario of ['corrected', 'early correction', 'stop', 'early stop', 'skipped stop', 'missing owner']) {
+    const turn = { id: 'agent:zcode:turn:' + scenario, sourceCommandId: 'agent:zcode:turn:owner', historyEpoch: 'log', status: 'inProgress' };
+    const correct = () => handleNotification({ method: 'turn/commandUpdated', provider: 'zcode',
+      params: { threadId: thread.id, turn: { ...turn, sourceCommandId: 'agent:zcode:turn:other' } } });
+    api.rpc = async (method, params) => {
+      if (method === 'turn/interrupt') { stops.push(params); return { skipped: scenario === 'skipped stop' }; }
+      if (method !== 'turn/start') return beforeWorkflow(method, params);
+      if (scenario === 'early correction') correct();
+      if (scenario === 'missing owner') delete turn.sourceCommandId;
+      if (scenario === 'early stop') await $('stop-workflow').onclick();
+      return { turn };
+    };
+    const running = runWorkflow({ label: 'Review', prompt: 'Check', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 1 } });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (scenario === 'corrected') correct();
+    if (['stop', 'skipped stop', 'missing owner'].includes(scenario)) await $('stop-workflow').onclick();
+    if (scenario === 'skipped stop' || scenario === 'missing owner') {
+      check(threadErrors.get(thread.id)?.message.includes('ZCode may still be running'), 'Unconfirmed stop was silent for ' + scenario);
+      $('dismiss-error').click();
+    }
+    check(!workflows.has(thread.id), 'Workflow waited after ' + scenario);
+    await running;
+    state.active.delete(thread.id);
+  }
+  check(stops.length === 3 && stops.every(stop => stop.turnId.endsWith('stop') && stop.expectedRun?.commandId === 'agent:zcode:turn:owner' &&
+    stop.expectedRun.historyEpoch === 'log'), 'Workflow stopped another ZCode command or lost its ownership guard');
   $('stop-workflow').click(); api.rpc = beforeWorkflow;
   check(sent?.params.input[0].text === `[$scout](<${skills[0].path}>) Check this`, 'Selecting the workspace skill lost its exact path');
   const edited = skillInputs('$scout Check again', skills, thread.cwd, [skills[0]]);

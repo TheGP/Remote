@@ -79,7 +79,9 @@ function command(request) {
   const envelope = request.params, payload = envelope.payload || {};
   const value = sessions.get(envelope.sessionId);
   if (envelope.type === 'createSession') {
-    const id = payload.sessionId || 'created-session'; sessions.set(id, snapshot(id, 'New conversation'));
+    const id = payload.sessionId || 'created-session', created = snapshot(id, 'New conversation');
+    created.meta.titleSource = 'default';
+    sessions.set(id, created);
     return ack(request, envelope, { type: 'createSession', sessionId: id });
   }
   if (envelope.type === 'sendText' || envelope.type === 'editUserQuery') {
@@ -219,6 +221,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 process.on('message', control => {
   const value = sessions.get(control.sessionId || 'history-session');
+  if (control.action === 'title') return delta(value.sessionId, [{ op: 'state.updated', patch: { meta: control.meta } }]);
   if (control.action === 'publish-edit') { const publish = deferredEdits.get(value.sessionId); deferredEdits.delete(value.sessionId); return publish?.(); }
   if (control.action === 'close') return process.exit(0);
   if (control.action === 'long-turn') {

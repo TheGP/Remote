@@ -38,11 +38,11 @@ function fixture(t, provider) {
     fs.rmSync(home, { recursive: true, force: true });
     assert.deepEqual(left, []);
   });
-  return { home, cwd, bin, agent, connect };
+  return { home, cwd, bin, agent, connect, options };
 }
 
 test('Claude SSH uses server settings, forwards approvals and keeps history across reconnects', { timeout: 15000 }, async t => {
-  const { home, cwd, bin, agent, connect } = fixture(t, 'claude');
+  const { home, cwd, bin, agent, connect, options } = fixture(t, 'claude');
   fs.mkdirSync(path.join(home, '.config/remote-codex'), { recursive: true });
   fs.writeFileSync(path.join(home, '.config/remote-codex/claude-code.json'), JSON.stringify({ ANTHROPIC_MODEL: 'server-model' }));
   fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
@@ -58,19 +58,34 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   const [models, { thread }] = await Promise.all([agent.call('model/list'), agent.call('thread/start')]);
   assert.equal(models.data[0].model, 'server-model');
   assert.equal(thread.cwd, cwd);
-  const notification = method => new Promise(resolve => {
+  const notification = (method, source = agent) => new Promise(resolve => {
     const receive = value => {
-      if (value.method === method) { agent.off('notification', receive); resolve(value); }
+      if (value.method === method) { source.off('notification', receive); resolve(value); }
     };
-    agent.on('notification', receive);
+    source.on('notification', receive);
   });
   const approval = notification('item/commandExecution/requestApproval');
   const completed = notification('turn/completed');
   await agent.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Test' }] });
   const question = await approval;
   assert.match(question.params.command, /pwd/);
-  await agent.respond(question.id, { decision: 'accept' });
-  assert.equal((await completed).params.turn.status, 'completed');
+  const peer = new AgentConnection();
+  try {
+    await peer.connect(options);
+    assert.equal((await peer.call('thread/list')).data.find(row => row.id === thread.id).status.type, 'active');
+    assert.equal((await peer.call('thread/read', { threadId: thread.id })).thread.status.type, 'active');
+    assert.equal((await peer.call('thread/turns/list', { threadId: thread.id })).data[0].status, 'inProgress');
+    await assert.rejects(peer.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Duplicate' }] }), /already running/);
+    await assert.rejects(peer.call('thread/archive', { threadId: thread.id }), /already running/);
+    const peerCompleted = notification('turn/completed', peer);
+    await agent.respond(question.id, { decision: 'accept' });
+    const turn = (await completed).params.turn;
+    assert.equal(turn.status, 'completed');
+    const observed = (await peerCompleted).params;
+    assert.equal(observed.fromPeer, true);
+    assert.equal(observed.turn.id, turn.id);
+    assert.equal(observed.turn.status, 'completed');
+  } finally { peer.disconnect(); }
   agent.disconnect();
   await connect();
   const history = await agent.call('thread/turns/list', { threadId: thread.id });
@@ -99,4 +114,16 @@ exec "${process.execPath}" "$@"
   agent.adapter.child.kill();
   await closed;
   assert.equal(agent.ready, false);
+});
+
+test('a lost SSH edit reply requires checking history before retrying', async () => {
+  const agent = new RemoteAgent();
+  agent.child = { stdin: { writable: true, write() {}, end() {} } };
+  const uncertain = error => error.uncertain && /Edit may have been submitted/.test(error.message);
+  await assert.rejects(agent.call('thread/edit', {}, 5), uncertain);
+  assert.equal(agent.pending.size, 0);
+  const edit = agent.call('thread/edit', {});
+  agent.disconnect();
+  await assert.rejects(edit, uncertain);
+  await assert.rejects(agent.call('thread/edit', {}), error => !error.uncertain && /disconnected/.test(error.message));
 });

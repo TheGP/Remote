@@ -74,7 +74,7 @@ app.whenReady().then(async () => {
     }
   }
   if (smoke) settings = connectionOptions({ mode: localSmoke ? 'local' : 'ssh' }, connection.registry);
-  const pins = new PinStore(path.join(app.getPath('userData'), 'pins.json'));
+  const pins = new PinStore(path.join(app.getPath('userData'), 'pins.json'), pinLog);
   const queues = new QueueStore(path.join(app.getPath('userData'), 'queues'));
   const drafts = new DraftStore(path.join(app.getPath('userData'), 'drafts'));
   const preferences = new PreferencesStore(path.join(app.getPath('userData'), 'preferences.json'));
@@ -295,7 +295,7 @@ app.whenReady().then(async () => {
       for (const [threadId, candidate] of stops) {
         const params = { threadId, turnId: candidate.turnId };
         if (candidate.provider === 'zcode') params.expectedRun = {
-          commandId: agentTarget(candidate.settings.sourceCommandId, 'turn').value,
+          commandId: candidate.settings.sourceCommandId,
           historyEpoch: candidate.settings.historyEpoch
         };
         connection.call('turn/interrupt', params).then(result => {
@@ -310,6 +310,9 @@ app.whenReady().then(async () => {
     pause(restartable);
     return true;
   }
+  powerMonitor.on('shutdown', event => {
+    if (pauseForExit(event)) quitting = true;
+  });
   app.on('before-quit', event => {
     quitting = true;
     if (pauseForExit(event)) return;
@@ -583,10 +586,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('set-pin', (event, threadId, pinned) => {
     checkSender(event);
     if (!connection.ready) throw new Error('Connect to a coding agent first.');
-    const removed = pinned === false && pins.get(settings).includes(threadId);
     const result = pins.set(settings, threadId, pinned);
     const machine = scheduleMachine();
-    if (removed) pinLog.write('conversation.unpinned', { machine, threadId });
     conversations.sync.capture('pin', machine, threadId, pinned); return result;
   });
   ipcMain.handle('choose-key', async event => {
@@ -684,7 +685,7 @@ app.whenReady().then(async () => {
       if (queues.hasMessages(rpcMachine + ':' + params.threadId)) throw new Error('Send or remove queued messages before archiving.');
       const options = settings;
       const pinned = pins.get(options).includes(params.threadId);
-      if (pinned) pins.set(options, params.threadId, false);
+      if (pinned) pins.set(options, params.threadId, false, 'archive');
       let result, missingNative = false;
       try {
         if (localArchive) { conversations.archive(params.threadId); result = {}; }
@@ -693,7 +694,7 @@ app.whenReady().then(async () => {
       catch (error) {
         missingNative = conversations.history.enabled && rpcSession === connection.session && rpcMachine === scheduleMachine() && rpcSyncKey === shared.key && !params.threadId.startsWith('agent:') && /^(?:thread not loaded:|no rollout found for thread id )/i.test(error.message);
         if (!missingNative && pinned) {
-          try { pins.set(options, params.threadId, true); }
+          try { pins.set(options, params.threadId, true, 'archive-rollback'); }
           catch (pinError) { throw new Error(`Archive failed: ${error.message}. Could not restore its pin: ${pinError.message}`); }
         }
         if (!missingNative) throw error;
@@ -703,7 +704,7 @@ app.whenReady().then(async () => {
         try {
           if (pinned) conversations.sync.capture('pin', rpcMachine, params.threadId, false);
           if (!localArchive) conversations.sync.capture('thread', rpcMachine, params.threadId, null);
-        } catch (error) { conversations.sync.failed(error); if (missingNative) { if (pinned) pins.set(options, params.threadId, true); throw error; } }
+        } catch (error) { conversations.sync.failed(error); if (missingNative) { if (pinned) pins.set(options, params.threadId, true, 'archive-rollback'); throw error; } }
       }
       return result;
     }
@@ -867,7 +868,6 @@ app.whenReady().then(async () => {
         candidate.pendingHeader = turn;
         if (candidate.settings.sourceCommandId === turn.sourceCommandId) confirmRun(threadId, candidate, turn);
       }
-      return;
     }
     if ((message.method === 'item/started' || message.method === 'item/completed') && params.item?.type === 'userMessage' && params.sourceCommandId) {
       const candidate = startingRuns.get(params.threadId), header = candidate?.pendingHeader;

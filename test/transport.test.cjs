@@ -111,7 +111,8 @@ test('shared SSH attaches a WebSocket to the daemon through stdio without openin
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   server.on('upgrade', (request, stream, head) => sockets.handleUpgrade(request, stream, head, socket => sockets.emit('connection', socket)));
   t.after(() => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); server.close(); });
-  let invocation, remote;
+  let invocation, remote, restoring;
+  const restoreRequested = new Promise(resolve => { restoring = resolve; });
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
   const stream = Duplex.from({ readable: child.stdin, writable: child.stdout });
@@ -121,7 +122,10 @@ test('shared SSH attaches a WebSocket to the daemon through stdio without openin
     remote = socket;
     socket.on('message', data => {
       const message = JSON.parse(data); writes.push(message);
-      if (message.id !== undefined) socket.send(JSON.stringify({ id: message.id, result: message.method === 'initialize' ? { userAgent: 'shared-test' } : { data: ['shared-history'] } }));
+      if (message.method === 'thread/settings/update' && message.params.serviceTier === null) return restoring();
+      const result = message.method === 'initialize' ? { userAgent: 'shared-test' }
+        : message.method === 'review/start' ? { turn: { id: 'running', status: 'inProgress' } } : { data: ['shared-history'] };
+      if (message.id !== undefined) socket.send(JSON.stringify({ id: message.id, result }));
     });
   });
   const connection = new CodexConnection((...args) => { invocation = args; server.emit('connection', stream); return child; });
@@ -136,6 +140,12 @@ test('shared SSH attaches a WebSocket to the daemon through stdio without openin
   const notification = new Promise(resolve => connection.once('notification', resolve));
   remote.send(JSON.stringify({ method: 'turn/completed', params: { threadId: 'shared-thread' } }));
   assert.equal((await notification).params.threadId, 'shared-thread');
+  const review = connection.call('review/start', { threadId: 'shared-thread', serviceTierForTurn: 'priority' });
+  await restoreRequested;
+  assert.equal((await Promise.race([review, new Promise(resolve => setImmediate(resolve))]))?.turn.id, 'running');
+  assert.deepEqual(writes.slice(-3).map(message => [message.method, message.params.serviceTier]), [
+    ['thread/settings/update', 'priority'], ['review/start', undefined], ['thread/settings/update', null]
+  ]);
   connection.disconnect();
   assert.ok(child.killed);
   assert.equal(connection.socket, null);
@@ -534,4 +544,33 @@ test('a conflicting speed update before review start does not run or undo the ne
   assert.equal(writes.at(-1), update);
   assert.equal(connection.tiers.get(threadId), null);
   assert.equal(connection.reviewTiers.has(threadId), false);
+});
+
+test('a lost shared review acknowledgement restores only the unchanged temporary tier on reconnect', async t => {
+  const connect = async () => {
+    const f = fixture();
+    await f.connection.connect({ host: 'shared-review' });
+    f.connection.socket = { send: line => f.child.stdin.write(line), terminate() {} };
+    t.after(() => f.connection.disconnect());
+    return { ...f, reply: result => f.child.stdout.write(JSON.stringify({ id: f.writes.at(-1).id, result }) + '\n') };
+  };
+  for (const tier of ['priority', 'other']) {
+    const threadId = 'review-' + tier;
+    const first = await connect();
+    const review = first.connection.call('review/start', { threadId, serviceTierForTurn: 'priority' });
+    first.reply({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(first.writes.at(-1).method, 'review/start');
+    first.connection.disconnect();
+    await assert.rejects(review, /Disconnected/);
+    const next = await connect();
+    const resume = next.connection.call('thread/resume', { threadId });
+    next.reply({ thread: { id: threadId }, serviceTier: tier });
+    await resume;
+    if (tier === 'other') assert.equal(next.writes.at(-1).method, 'thread/resume');
+    else {
+      assert.deepEqual(next.writes.at(-1).params, { threadId, serviceTier: null });
+      next.reply({});
+    }
+  }
 });

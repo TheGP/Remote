@@ -887,3 +887,17 @@ test('an evicted ZCode snapshot expires the entire retained project cursor', asy
   pool.connections.delete('codex');
   await assert.rejects(pool.call('thread/list', { ...params, cursor: nativeCursor }), expired);
 });
+
+test('ZCode workflow and quit guards target only the native command of that provider', t => {
+  const { pool } = fixture(t);
+  const params = { expectedRun: { commandId: agentId('zcode', 'turn', 'owner:1'), historyEpoch: 'log' } };
+  assert.deepEqual(pool.nativeParams('zcode', params).expectedRun, { commandId: 'owner:1', historyEpoch: 'log' });
+  assert.throws(() => pool.nativeParams('zcode', { expectedRun: { commandId: 'agent:claude:turn:other' } }), /another coding agent/);
+});
+
+test('Claude follow-ups use the verified native turn ID', t => {
+  const { pool } = fixture(t);
+  const params = { expectedCompletedTurnId: agentId('claude', 'turn', 'completed') };
+  assert.equal(pool.nativeParams('claude', params).expectedCompletedTurnId, 'completed');
+  assert.throws(() => pool.nativeParams('zcode', params), /another coding agent/);
+});

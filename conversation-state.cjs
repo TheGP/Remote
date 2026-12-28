@@ -826,7 +826,7 @@ class ConversationState {
     if (kind === 'thread' && value === null) {
       preferences.archiveThread(machine, id);
     } else if (kind === 'pin') {
-      if (machine === this.machine()) this.pins.set(this.options(), id, Boolean(value));
+      if (machine === this.machine()) this.pins.set(this.options(), id, Boolean(value), 'sync');
     } else if (kind === 'note') {
       preferences.update({ conversationNote: { machine, threadId: id, text: value || '' } });
     } else if (kind === 'finished') {

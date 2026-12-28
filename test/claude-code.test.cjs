@@ -636,6 +636,23 @@ test('a disconnected history read cannot overwrite a replacement connection turn
   } finally { release.resolve(); replacement.disconnect(); }
 });
 
+test('failed Claude replacements remove temporary snapshots on every retry', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const turn = await f.start(thread), file = c.turnFile(thread.id, turn.id);
+  const rename = fs.renameSync;
+  const failure = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === file) throw new Error('Temporary rename failure');
+    rename(from, to);
+  });
+  reply(f.children[0], 'Saved after retry');
+  c.flushSaves();
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+  assert.equal((await c.readSavedTurn(thread.id, turn.id)).status, 'inProgress');
+  failure.mock.restore();
+  c.flushSaves();
+  assert.equal((await c.readSavedTurn(thread.id, turn.id)).status, 'completed');
+});
+
 test('a failed completed-turn write retries while idle and survives reopening', async t => {
   const f = await fixture(t), c = f.connection;
   const thread = await f.thread(), turn = await f.start(thread);
@@ -767,4 +784,333 @@ test('a dirty turn does not prevent subsequent turns from being persisted', asyn
   assert.equal(record.turns.size, 0);
   assert.equal(JSON.parse(fs.readFileSync(path.join(folder, first.id + '.json'), 'utf8')).status, 'completed');
   assert.equal(c.pendingSaves.size, 0);
+});
+
+test('a peer cannot undo a Claude archive or rename with a cached turn index', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread(), archived = await f.thread();
+  const peer = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  await peer.connect(f.options);
+  try {
+    await c.call('thread/name/set', { threadId: thread.id, name: 'Peer name' });
+    await c.call('thread/archive', { threadId: archived.id });
+    await assert.rejects(peer.call('thread/name/set', { threadId: archived.id, name: 'Stale' }), /not found/);
+    await assert.rejects(peer.call('turn/start', { threadId: archived.id, input: [{ type: 'text', text: 'Stale' }] }), /not found/);
+    await peer.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Fresh' }] });
+    assert.equal(f.children.length, 1);
+    reply(f.children[0], 'Complete');
+    await c.connect(f.options);
+    assert.deepEqual((await c.call('thread/list')).data.map(row => row.name), ['Peer name']);
+  } finally { peer.disconnect(); }
+});
+
+test('a Claude peer tracks only the live turn and reuses the updated index across pages', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread(), threadId = thread.id;
+  const record = c.sessions.get(threadId), id = randomUUID();
+  const orphan = { id, status: 'inProgress', items: [{ id, type: 'userMessage', startedAtMs: Date.now() - 1000, content: [] }] };
+  record.indexStamp = c.saveIndexedTurn(record, orphan);
+  record.index.set(id, c.header(orphan));
+  c.saveMetadata(record);
+  const peer = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  await peer.connect(f.options);
+  try {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const headers = { threadId, itemsView: 'notLoaded', limit: 1 };
+    assert.equal((await peer.call('thread/turns/list', headers)).data[0].status, 'interrupted');
+    const read = t.mock.method(peer, 'readSavedTurn');
+    const turn = await f.start(thread);
+    await peer.call('thread/resume', { threadId });
+    const latest = await peer.call('thread/turns/list', headers);
+    assert.equal(latest.data[0].status, 'inProgress');
+    assert.equal(latest.data[0].fromPeer, true);
+    assert.equal((await peer.call('thread/turns/list', { ...headers, cursor: latest.nextCursor })).data[0].status, 'interrupted');
+    assert.equal(read.mock.callCount(), 0);
+    assert.deepEqual((await peer.call('thread/turns/list', { threadId })).data.map(row => row.status), ['inProgress', 'interrupted']);
+    const events = [];
+    peer.on('notification', event => events.push(event));
+    t.mock.timers.tick(1000);
+    assert.equal(events.length, 0);
+    f.children[0].close(1);
+    t.mock.timers.tick(2000);
+    assert.deepEqual(events.map(event => event.method), ['turn/completed', 'thread/status/changed']);
+    assert.equal(events[0].params.turn.id, turn.id);
+    assert.equal(events[0].params.turn.status, 'failed');
+    assert.equal(events[1].params.status.type, 'idle');
+    assert.equal(peer.peerChecks.size, 0);
+  } finally { peer.disconnect(); }
+});
+
+test('opening a Claude conversation before its first turn is saved still delivers the peer reply', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread(), threadId = thread.id;
+  const peer = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  await peer.connect(f.options);
+  t.after(() => peer.disconnect());
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const events = [];
+  peer.on('notification', event => events.push(event));
+  for (const failed of [true, false]) {
+    const gate = deferred();
+    t.mock.method(c, 'discover', async () => {
+      await gate.promise;
+      if (failed) throw new Error('Startup failed');
+    }, { times: 1 });
+    const starting = f.start(thread);
+    assert.equal((await peer.call('thread/read', { threadId })).thread.status.type, 'active');
+    assert.deepEqual((await peer.call('thread/turns/list', { threadId })).data, []);
+    gate.resolve();
+    if (failed) {
+      await assert.rejects(starting, /Startup failed/);
+      t.mock.timers.tick(3000);
+      assert.deepEqual(events.splice(0).map(event => event.method), ['thread/status/changed']);
+    } else {
+      const turn = await starting;
+      reply(f.children[0], 'Peer reply');
+      t.mock.method(peer, 'readMetadata', () => { throw new Error('Temporary read failure'); }, { times: 1 });
+      t.mock.timers.tick(1000);
+      assert.equal(events.length, 0);
+      t.mock.timers.tick(1000);
+      assert.deepEqual(events.map(event => event.method), ['turn/completed', 'thread/status/changed']);
+      assert.equal(events[0].params.turn.id, turn.id);
+      assert.equal(events[0].params.fromPeer, true);
+    }
+  }
+});
+
+async function observedClaudeTurn(t) {
+  const f = await fixture(t), c = f.connection, thread = await f.thread(), threadId = thread.id;
+  const peer = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  await peer.connect(f.options);
+  t.after(() => peer.disconnect());
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const first = await f.start(thread);
+  nativePrompt(f, thread, first.id, 'Hello', 'First reply');
+  const page = await peer.call('thread/turns/list', { threadId, itemsView: 'notLoaded' });
+  assert.equal(page.data[0].status, 'inProgress');
+  const events = [];
+  peer.on('notification', event => events.push(event));
+  return { f, c, peer, thread, threadId, first, events };
+}
+
+test('a Claude queued send checks the verified completion under the writer lock', async t => {
+  const { f, c, peer, thread, threadId, first } = await observedClaudeTurn(t);
+  reply(f.children[0], 'First reply');
+  const [verified] = (await peer.call('thread/turns/list', { threadId, itemsView: 'notLoaded' })).data;
+  assert.equal(verified.status, 'completed');
+  assert.equal(verified.fromPeer, true);
+  const send = expectedCompletedTurnId => peer.call('turn/start', { threadId, expectedCompletedTurnId, input: [{ type: 'text', text: 'Follow up' }] });
+  const next = await f.start(thread, 'Another task');
+  await c.call('turn/interrupt', { threadId, turnId: next.id });
+  f.children[1].close(null);
+  await assert.rejects(send(first.id), /history changed/);
+  await assert.rejects(send(next.id), /history changed/);
+  assert.equal(f.children.length, 2);
+  const last = await f.start(thread, 'Resume');
+  reply(f.children[2], 'Done');
+  assert.equal((await send(last.id)).turn.status, 'inProgress');
+  assert.equal(f.children.length, 4);
+});
+
+test('a Claude observer catches a newer manual stop between polls', async t => {
+  const { f, c, peer, thread, threadId, events } = await observedClaudeTurn(t);
+  reply(f.children[0], 'First reply');
+  const next = await f.start(thread, 'Next');
+  await c.call('turn/interrupt', { threadId, turnId: next.id });
+  f.children[1].close(null);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(events.map(({ method, params }) => [method, params.turn?.id, params.turn?.status || params.status.type]), [
+    ['turn/started', next.id, 'inProgress'],
+    ['turn/completed', next.id, 'interrupted'],
+    ['thread/status/changed', undefined, 'idle']
+  ]);
+  assert.equal(peer.peerChecks.size, 0);
+});
+
+test('a Claude observer keeps watching when the next task starts during a metadata read', async t => {
+  const { f, c, peer, thread, threadId, events } = await observedClaudeTurn(t);
+  reply(f.children[0], 'First reply');
+  const read = peer.readMetadata.bind(peer);
+  let starting;
+  t.mock.method(peer, 'readMetadata', id => {
+    const snapshot = read(id);
+    starting = f.start(thread, 'Next');
+    return snapshot;
+  }, { times: 1 });
+  t.mock.timers.tick(1000);
+  const next = await starting;
+  assert.equal(events.length, 0);
+  await c.call('turn/interrupt', { threadId, turnId: next.id });
+  f.children[1].close(null);
+  t.mock.timers.tick(1000);
+  assert.equal(events[1].params.turn.id, next.id);
+  assert.equal(events[1].params.turn.status, 'interrupted');
+  assert.equal(events[1].params.fromPeer, true);
+});
+
+test('a Claude observer discards a failed final read when another task finished during it', async t => {
+  const { f, c, peer, thread, threadId, events } = await observedClaudeTurn(t);
+  const save = t.mock.method(c, 'saveMetadata', () => { throw new Error('Temporary write failure'); });
+  reply(f.children[0], 'First reply');
+  const gate = deferred();
+  t.mock.method(peer, 'readMetadata', () => { throw new Error('Temporary read failure'); }, { times: 2 });
+  t.mock.method(peer, 'readSavedTurn', async () => { await gate.promise; throw new Error('Read failed'); });
+  t.mock.timers.tick(2000);
+  const poll = peer.pollPeer(threadId, peer.peerChecks.get(threadId));
+  save.mock.restore();
+  c.flushSaves();
+  const next = await f.start(thread, 'Next');
+  reply(f.children[1], 'Second reply');
+  gate.resolve();
+  await poll;
+  assert.equal(events.length, 0);
+  t.mock.timers.tick(1000);
+  assert.equal(events[1].params.turn.id, next.id);
+  assert.equal(events[1].params.turn.status, 'completed');
+});
+
+test('a local Claude start retires the peer observer and reads fresh metadata once', async t => {
+  const { f, peer, threadId, events } = await observedClaudeTurn(t);
+  reply(f.children[0], 'First reply');
+  const read = t.mock.method(peer, 'readMetadata');
+  const { turn } = await peer.call('turn/start', { threadId, input: [{ type: 'text', text: 'Second' }] });
+  assert.equal(read.mock.callCount(), 1);
+  reply(f.children[1], 'Second reply');
+  t.mock.timers.tick(1000);
+  assert.deepEqual(events.filter(event => event.method === 'turn/completed').map(event => event.params.turn.id), [turn.id]);
+  assert.equal(peer.peerChecks.size, 0);
+});
+
+test('a Claude observer retries transient reads without interrupting a completed turn', async t => {
+  const { f, peer, events } = await observedClaudeTurn(t);
+  reply(f.children[0], 'First reply');
+  t.mock.method(peer, 'readMetadata', () => { throw new Error('Temporary read failure'); }, { times: 1 });
+  t.mock.timers.tick(1000);
+  assert.equal(events.length, 0);
+  t.mock.timers.tick(1000);
+  assert.equal(events[0].params.turn.status, 'completed');
+  assert.equal(peer.peerChecks.size, 0);
+});
+
+test('a Claude observer verifies the saved turn when the metadata write failed', { timeout: 5000 }, async t => {
+  const { f, c, peer, first, events } = await observedClaudeTurn(t);
+  const save = t.mock.method(c, 'saveMetadata', () => { throw new Error('Temporary write failure'); });
+  reply(f.children[0], 'First reply');
+  const read = t.mock.method(peer, 'readSavedTurn');
+  const notified = new Promise(resolve => peer.once('notification', resolve));
+  t.mock.timers.tick(1000);
+  const event = await notified;
+  assert.equal(event.params.turn.id, first.id);
+  assert.equal(event.params.turn.status, 'completed');
+  assert.equal(read.mock.callCount(), 1);
+  save.mock.restore();
+  c.flushSaves();
+  t.mock.timers.tick(1000);
+  assert.equal(events.length, 2);
+});
+
+test('a Claude observer waits for a pending turn write and never assumes a failed lock check means idle', async t => {
+  const { f, c, peer, threadId, events } = await observedClaudeTurn(t);
+  const lock = t.mock.method(peer, 'sessionLock', () => { throw new Error('Lock unavailable'); });
+  t.mock.timers.tick(4000);
+  assert.equal(events.length, 0);
+  lock.mock.restore();
+  const save = t.mock.method(c, 'saveTurn', () => { throw new Error('Temporary write failure'); });
+  reply(f.children[0], 'First reply');
+  await peer.pollPeer(threadId, peer.peerChecks.get(threadId));
+  assert.equal(events.length, 0);
+  save.mock.restore();
+  c.flushSaves();
+  t.mock.timers.tick(1000);
+  assert.equal(events[0].params.turn.status, 'completed');
+});
+
+test('Claude keeps the session locked until the disconnected CLI closes', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const peer = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  await peer.connect(f.options);
+  try {
+    await f.start(thread);
+    const child = f.children[0];
+    child.kill = () => true;
+    const closed = c.disconnect();
+    const start = () => peer.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Next' }] });
+    assert.equal((await peer.call('thread/list')).data[0].status.type, 'active');
+    await assert.rejects(start(), /already running/);
+    child.close(null);
+    await closed;
+    assert.equal((await peer.call('thread/list')).data[0].status.type, 'idle');
+    await start();
+  } finally { peer.disconnect(); }
+});
+
+test('Claude idle retries preserve a newer peer turn and workspace', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const peer = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  await peer.connect(f.options);
+  try {
+    const first = await f.start(thread), save = c.saveTurn;
+    nativePrompt(f, thread, first.id, 'Hello', 'First reply');
+    c.saveTurn = () => { throw new Error('Temporary storage failure'); };
+    reply(f.children[0], 'First reply');
+    const cwd = path.join(f.directory, 'moved');
+    fs.mkdirSync(cwd);
+    const { turn } = await peer.call('turn/start', { threadId: thread.id, cwd, input: [{ type: 'text', text: 'Next' }] });
+    reply(f.children[1], 'Second reply');
+    c.saveTurn = save;
+    c.flushSaves();
+    const saved = c.readMetadata(thread.id);
+    assert.equal(saved.cwd, fs.realpathSync(cwd));
+    assert.deepEqual(saved.turnIndex.map(entry => [entry.id, entry.status]), [[first.id, 'completed'], [turn.id, 'completed']]);
+    assert.equal(c.pendingSaves.size, 0);
+  } finally { peer.disconnect(); }
+});
+
+test('Claude restart requires every acknowledged steering prompt in order', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const turn = await f.start(thread), child = f.children[0];
+  const params = { threadId: thread.id, expectedTurnId: turn.id };
+  nativePrompt(f, thread, turn.id, 'Hello');
+  const prompts = [];
+  for (const text of ['Change scope', 'Wait for approval']) {
+    const steering = c.call('turn/steer', { ...params, input: [{ type: 'text', text }] });
+    const sent = child.messages.at(-1);
+    child.send({ ...sent, isReplay: true });
+    await steering;
+    prompts.push([sent.uuid, text]);
+  }
+  await c.connect(f.options);
+  const resume = () => c.call('turn/start', { ...params, input: [{ type: 'text', text: 'Continue' }] });
+  for (const prompt of prompts) {
+    await assert.rejects(resume(), /did not confirm/);
+    nativePrompt(f, thread, ...prompt);
+  }
+  await resume();
+  assert.equal(f.children.length, 2);
+});
+
+test('Claude restart needs the interrupted prompt in the current native history', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const turn = await f.start(thread);
+  await c.connect(f.options);
+  const resume = () => c.call('turn/start', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Continue' }] });
+  await assert.rejects(resume(), /did not confirm the interrupted prompt/);
+  nativePrompt(f, thread, randomUUID(), 'Older task');
+  await assert.rejects(resume(), /did not confirm the interrupted prompt/);
+  assert.equal(f.children.length, 1);
+  nativePrompt(f, thread, turn.id, 'Hello');
+  await resume();
+  assert.equal(f.children.length, 2);
+  assert.ok(f.children[1].args.includes('--resume'));
+});
+
+test('Claude discovery bounds parallel metadata reads even on a filtered search', async t => {
+  const f = await fixture(t), c = f.connection;
+  for (let i = 0; i < 40; i++) nativePrompt(f, { id: randomUUID(), cwd: f.directory }, randomUUID(), 'Hello');
+  await c.discover();
+  let active = 0, peak = 0;
+  const stat = fs.promises.stat;
+  t.mock.method(fs.promises, 'stat', async file => {
+    peak = Math.max(peak, ++active);
+    try { return await stat(file); } finally { active--; }
+  });
+  await c.call('thread/list', { searchTerm: 'missing', limit: 1 });
+  assert.ok(peak > 1 && peak <= 32);
 });

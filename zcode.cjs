@@ -12,6 +12,7 @@ const { rawThreadTitle, matchesTitleText } = require('./title-icons.js');
 const { tokenTotals } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
 
+const unconfirmedEdit = error => Object.assign(new Error(`Edit may have been submitted; check conversation history before retrying. ${error.message || error}`), { uncertain: true });
 const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/items/read', 'thread/tokenUsage/read', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'queue/delete', 'queue/resume', 'queue/sendNow', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read'];
 const MAX_FRAME = 32 * 1024 * 1024;
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -41,6 +42,10 @@ const streamFields = {
   commandExecution: { field: 'aggregatedOutput', method: 'item/commandExecution/outputDelta' },
   reasoning: { field: 'summary', method: 'item/reasoning/summaryTextDelta' }
 };
+// renameSession stores both OpenRouter titles and manual renames as custom.
+const savedTitle = meta => meta?.titleSource && meta.titleSource !== 'custom' ? '' : meta?.title || '';
+const firstPromptRow = rows => rows.find(row => row.kind === 'userInput' && row.origin === 'realUser');
+const titlePrompt = row => parseSkillLinks(row?.text || '').plain.slice(0, 4000);
 const activePhase = phase => ['prewarming', 'running'].includes(phase);
 const turnStatus = state => ({ running: 'inProgress', completedSuccess: 'completed', completedInterrupted: 'interrupted', failed: 'failed' })[state] || 'inProgress';
 const terminalTurn = state => ['completedSuccess', 'completedInterrupted', 'failed'].includes(state);
@@ -452,10 +457,24 @@ class ZCodeConnection extends EventEmitter {
       folders.set(folder, cwd);
     }
     const id = canonicalThreadId(cwd, session.sessionId);
-    const current = this.runtimes.get(cwd)?.runtime.topics.get('conversation/' + session.sessionId)?.state;
+    const slot = this.runtimes.get(cwd)?.runtime.topics.get('conversation/' + session.sessionId);
+    const current = slot?.state;
     this.targets.set(id, { cwd, sessionId: session.sessionId });
     const model = session.model?.modelId ? modelId(session.model.providerId, session.model.modelId) : undefined;
-    return { id, name: current?.meta.title || session.title || session.meta?.title || '', preview: session.lastAssistantPreview || '', cwd, model, createdAt: Math.floor((session.createdAt || Date.now()) / 1000), updatedAt: Math.floor((session.updatedAt || session.lastActivityAt || Date.now()) / 1000), status: { type: activePhase(current?.control.phase || session.phase || session.status) ? 'active' : 'idle' }, source: 'zcode' };
+    const meta = current?.meta?.title ? current.meta : session.meta || session;
+    const name = savedTitle(meta);
+    const rows = current?.rows || session.rows;
+    let preview = '', needsTitlePrompt = false;
+    if (!name) {
+      if (!rows) preview = meta.title || '';
+      else if (rows.window[0]?.rowId === rows.firstRowId) preview = titlePrompt(firstPromptRow(rows.window));
+      else if (slot?.opening && slot.opening.epoch === current.logEpoch && slot.opening.firstRowId === rows.firstRowId) preview = slot.opening.text;
+      else if (Number.isSafeInteger(rows.firstRowId)) {
+        preview = meta.title || '';
+        needsTitlePrompt = true;
+      }
+    }
+    return { id, name, preview, ...(needsTitlePrompt && { needsTitlePrompt }), cwd, model, createdAt: Math.floor((session.createdAt || Date.now()) / 1000), updatedAt: Math.floor((session.updatedAt || session.lastActivityAt || Date.now()) / 1000), status: { type: activePhase(current?.control.phase || session.phase || session.status) ? 'active' : 'idle' }, source: 'zcode' };
   }
   async list(params) {
     const session = this.session, current = () => this.ready && this.session === session;
@@ -498,6 +517,9 @@ class ZCodeConnection extends EventEmitter {
       const key = turnId(id, rowTurnKey(row));
       if (row.kind === 'turnHeader') {
         if (row.sourceCommandId && runtime.reviews.get(state.sessionId)?.commandId === row.sourceCommandId && terminalTurn(row.state)) runtime.reviews.delete(state.sessionId);
+        if (before?.state === 'running' && row.sourceCommandId && row.sourceCommandId !== before.sourceCommandId) {
+          this.notify('turn/commandUpdated', { threadId: id, turn: { id: key, historyEpoch, sourceCommandId: row.sourceCommandId } });
+        }
         if ((!before || before.state !== row.state) && (previous || row.state === 'running')) {
           const status = turnStatus(row.state);
           const stopped = status === 'interrupted' || status === 'failed';
@@ -507,8 +529,6 @@ class ZCodeConnection extends EventEmitter {
           const prompt = stopped && prompts.byCommand.get(sourceCommandId);
           this.notify(row.state === 'running' ? 'turn/started' : 'turn/completed', { threadId: id, turn: { id: key, status, historyEpoch, ...(sourceCommandId && { sourceCommandId }),
             ...(prompt && { items: [mapItem(id, prompt)] }), ...(row.state === 'failed' && state.control.lastError ? { error: { message: state.control.lastError.message } } : {}) } });
-        } else if (row.state === 'running' && row.sourceCommandId && row.sourceCommandId !== before.sourceCommandId) {
-          this.notify('turn/commandUpdated', { threadId: id, turn: { id: key, historyEpoch, sourceCommandId: row.sourceCommandId } });
         }
         continue;
       }
@@ -535,9 +555,12 @@ class ZCodeConnection extends EventEmitter {
         }
       }
       this.notify((item.type === 'contextCompaction' ? item.status === 'inProgress' : !before) ? 'item/started' : 'item/completed', { threadId: id, turnId: key,
+        ...(!before && row.kind === 'userInput' && !savedTitle(state.meta) && state.rows.window[0]?.rowId === state.rows.firstRowId &&
+          firstPromptRow(state.rows.window) === row && { firstPrompt: true }),
         ...(row.kind === 'userInput' && row.sourceCommandId && { sourceCommandId: row.sourceCommandId }), item: { ...item, historySequence, historyEpoch } });
     }
-    if (state.meta?.title && previous?.meta?.title !== state.meta.title) this.notify('thread/name/updated', { threadId: id, threadName: state.meta.title });
+    const name = savedTitle(state.meta);
+    if (name && savedTitle(previous?.meta) !== name) this.notify('thread/name/updated', { threadId: id, threadName: name });
     const phase = state.control.phase;
     if (previous && previous.control.phase !== phase) this.notify('thread/status/changed', { threadId: id, status: { type: activePhase(phase) ? 'active' : 'idle' } });
     const usage = state.usage?.contextWindow, cumulative = state.usage?.cumulative;
@@ -634,7 +657,22 @@ class ZCodeConnection extends EventEmitter {
       return { dataBase64: (await fs.promises.readFile(params.path)).toString('base64') };
     }
     const target = await this.target(params.threadId), runtime = await this.runtime(target.cwd), slot = await runtime.subscribe('conversation/' + target.sessionId);
-    if (method === 'thread/read' || method === 'thread/resume') return { thread: this.thread(runtime, slot.state), queuedMessageCount: slot.state.queue?.items?.length || 0 };
+    if (method === 'thread/read' || method === 'thread/resume') {
+      const { rows, meta, logEpoch } = slot.state, { firstRowId } = rows;
+      // Long snapshots contain only the tail. Never title a chat from a follow-up.
+      if (method === 'thread/read' && params.loadTitlePrompt && !savedTitle(meta) && Number.isSafeInteger(firstRowId) && rows.window[0]?.rowId !== firstRowId &&
+          (slot.opening?.epoch !== logEpoch || slot.opening?.firstRowId !== firstRowId)) {
+        const page = await runtime.request('v4/conversation/rowsRange', { workspace: runtime.workspace, sessionId: target.sessionId,
+          clientMode: 'desktop-continuous', beforeRowId: firstRowId + 8, limit: 8 }, 1500).catch(() => null);
+        if (page?.atLogEpoch === logEpoch && page?.rows?.[0]?.rowId === firstRowId) {
+          const row = firstPromptRow(page.rows);
+          if (row) slot.opening = { epoch: logEpoch, firstRowId, text: titlePrompt(row) };
+        }
+      }
+      const thread = this.thread(runtime, slot.state);
+      // Sync may replace the display preview after this read.
+      return { thread, titlePrompt: thread.needsTitlePrompt ? '' : thread.preview, queuedMessageCount: slot.state.queue?.items?.length || 0 };
+    }
     if (method === 'thread/tokenUsage/read') {
       const usage = slot.state.usage?.cumulative;
       return { total: usage ? tokenTotals(usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.totalTokens) : null };
@@ -726,7 +764,6 @@ class ZCodeConnection extends EventEmitter {
         await runtime.reconcileReview(target.sessionId, slot);
         if (runtime.reviews.has(target.sessionId)) throw new Error('Wait for the read-only review to finish before sending another message.');
       }
-      const unconfirmedEdit = error => Object.assign(new Error(`Edit may have been submitted; check conversation history before retrying. ${error.message || error}`), { uncertain: true });
       const requireIdle = () => {
         if (activePhase(slot.state.control.phase) || slot.state.control.activeWorks?.length || slot.state.pendingInteractions?.length || slot.state.pendingCommands?.length) throw new Error('Wait for the running task to finish.');
         if (slot.state.queue?.items?.length) throw new Error('Send or remove native queued messages first.');
@@ -850,6 +887,7 @@ class ZCodeConnection extends EventEmitter {
       const row = slot.state.rows.window.find(row => row.sourceCommandId === ack.commandId);
       const key = row.turnId ?? row.productTurnId ?? row.rowId;
       const header = slot.state.rows.window.find(row => row.kind === 'turnHeader' && String(row.turnId ?? row.productTurnId ?? row.rowId) === String(key));
+      if (workflowStep && header?.sourceCommandId && header.sourceCommandId !== ack.commandId) throw new Error('ZCode switched to another task. Check the conversation.');
       const turn = { id: turnId(params.threadId, key), status: header ? turnStatus(header.state) : 'inProgress', historyEpoch: slot.state.logEpoch, sourceCommandId: header?.sourceCommandId || ack.commandId };
       const user = method === 'turn/start' && slot.state.rows.window.find(row => row.kind === 'userInput' && row.sourceCommandId === ack.commandId);
       if (user) turn.items = [mapItem(params.threadId, user)];
@@ -904,4 +942,4 @@ class ZCodeConnection extends EventEmitter {
   }
 }
 
-module.exports = { ZCodeConnection, connectionOptions, zcodeMethods, localLaunch, threadId, modelId };
+module.exports = { unconfirmedEdit, ZCodeConnection, connectionOptions, zcodeMethods, localLaunch, threadId, modelId };

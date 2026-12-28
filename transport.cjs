@@ -10,6 +10,10 @@ const { version } = require('./package.json');
 const { stderrDiagnostic } = require('./diagnostics.cjs');
 const { tokenTotals, sumTokenTotals, readCodexTokenUsage } = require('./token-usage.cjs');
 
+// Reconnect creates a new adapter, even when the remote daemon stays alive.
+const disconnectedReviews = new Map();
+const reviewKey = (options, id) => JSON.stringify([options.mode, options.host, options.port, id]);
+
 function localLaunch(options) {
   const directories = executableDirectories([path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']);
   const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex'];
@@ -140,6 +144,14 @@ class CodexConnection extends EventEmitter {
             this.tiers.set(threadId, tier);
           }
         }
+        if (this.socket && disconnectedReviews.size && !message.error && request.method === 'thread/resume' && tier !== undefined) {
+          const key = reviewKey(options, threadId), review = disconnectedReviews.get(key);
+          if (review && !this.reviewTiers.has(threadId)) {
+            disconnectedReviews.delete(key);
+            this.reviewTiers.set(threadId, review);
+            this.restoreReviewTier(threadId, review);
+          }
+        }
         clearTimeout(request.timer);
         this.emit('diagnostic', { event: message.error ? 'rpc.failed' : 'rpc.completed', details: { ...request.diagnostic, durationMs: Date.now() - request.startedAt, status: message.result?.turn?.status || message.result?.thread?.status?.type, error: message.error?.message } });
         this.emit('rpc', { phase: 'finished', requestId: message.id, method: request.method, threadId: request.threadId, result: message.result });
@@ -230,7 +242,8 @@ class CodexConnection extends EventEmitter {
       if (this.tiers.get(threadId) !== tier) throw new Error('Review speed changed before the review started. Try again.');
       const result = await this.call('review/start', params, timeout);
       review.turnId = result.turn?.id;
-      if (result.turn?.status !== 'inProgress' || review.completed === review.turnId) this.restoreReviewTier(threadId, review);
+      // A shared daemon can outlive this client. Restore its defaults as soon as the review has started.
+      if (this.socket || result.turn?.status !== 'inProgress' || review.completed === review.turnId) this.restoreReviewTier(threadId, review);
       return result;
     } catch (error) {
       this.restoreReviewTier(threadId, review);
@@ -305,6 +318,9 @@ class CodexConnection extends EventEmitter {
     }
     this.pending.clear();
     this.requests.clear();
+    if (socket) for (const [id, { tier, previous }] of this.reviewTiers) {
+      disconnectedReviews.set(reviewKey(this.options, id), { tier, previous });
+    }
     this.tiers.clear();
     this.reviewTiers.clear();
     this.emit('disconnected');
