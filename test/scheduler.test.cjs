@@ -186,6 +186,23 @@ test('disconnected, other-machine, active, and queued chats defer scheduled deli
   assert.equal(f.store.list()[0].status, 'sent');
 });
 
+test('an idle provider with a native queue defers scheduled delivery until the queue drains', async t => {
+  const f = fixture(t), task = f.add();
+  let queuedMessageCount = 1;
+  const call = f.connection.call;
+  f.connection.call = async (method, params) => {
+    const result = await call(method, params);
+    return { ...result, queuedMessageCount };
+  };
+  await f.scheduler.tick(f.now + 2000);
+  assert.equal(f.store.get(task.id).status, 'pending');
+  assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
+  queuedMessageCount = 0;
+  await f.scheduler.tick(f.now + 2000);
+  assert.equal(f.store.get(task.id).status, 'sent');
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+});
+
 test('cancellation or a connection switch during preflight cannot send a task', async t => {
   const f = fixture(t); const task = f.add();
   let finish;

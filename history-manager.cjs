@@ -2,11 +2,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { exportCodexHistory, importCodexHistory, extendsCodexHistory, matchesCodexHistory, CodexAttachmentStore } = require('./codex-history.cjs');
+const { exportCodexHistory, importCodexHistory, extendsCodexHistory, matchesCodexHistory, CodexAttachmentStore, maxHistoryBytes } = require('./codex-history.cjs');
 const { stateKey, hash } = require('./sync-state.cjs');
 const exportCacheLimit = 24;
 const exportBatchSize = 5;
 const historyPageSize = 50;
+const maxExportRetryDelay = 15 * 60 * 1000;
 const syncUnavailable = error => /^(?:ssh: connect to host .*: (?:Operation timed out|Connection timed out|Connection refused|No route to host|Network is unreachable)|Schedule server (?:is offline|disconnected|request timed out \([\w-]+\)))\.?$/i.test(error.message);
 
 class HistoryManager {
@@ -21,7 +22,7 @@ class HistoryManager {
     const { threadId, turnId, item } = message.params || {};
     if (threadId && ['item/started', 'item/completed'].includes(message.method) && ['imageView', 'ImageView'].includes(item?.type)) this.attachmentStore.capture({ threadId: this.record(threadId)?.nativeId || threadId, turnId, item, home: this.home });
   }
-  get enabled() { return this.state.shared.enabled && this.state.connection.ready && (!this.state.connection.describe || this.state.connection.describe('codex').connected) && this.state.options().mode === 'local' && this.state.connection.supports('thread/list', 'codex'); }
+  get enabled() { return !this.closed && this.state.shared.enabled && this.state.connection.ready && (!this.state.connection.describe || this.state.connection.describe('codex').connected) && this.state.options().mode === 'local' && this.state.connection.supports('thread/list', 'codex'); }
   get home() { return path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex')); }
   get nativeSession() { return this.state.connection.connections?.get('codex')?.session || this.state.connection.session; }
   get syncTargetKey() { return JSON.stringify([this.state.shared.key, this.state.machine()]); }
@@ -102,7 +103,7 @@ class HistoryManager {
     check();
     if (!stopped(native) || native.ephemeral || !native.path) throw new Error('Stop this conversation’s task before repairing its history.');
     const stamp = this.stamp(native.path);
-    const options = { thread: { ...native, id: nativeId }, logicalId: id, home: this.home, attachmentRoots: [path.join(sync.directory, 'histories', hash(hint.key), 'attachments')], attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), missingImageBase: this.manifest(id), readBlob: id => fs.promises.readFile(sync.blobFile(id)) };
+    const options = { thread: { ...native, id: nativeId }, logicalId: id, home: this.home, attachmentRoots: [path.join(sync.directory, 'histories', hash(hint.key), 'attachments')], attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), missingImageBase: this.manifest(id), readBlob: id => fs.promises.readFile(sync.blobFile(id)), ...this.baseRecovery(hint, id) };
     const original = await exportCodexHistory(options); check();
     let repaired;
     try { repaired = await exportCodexHistory({ ...options, repairReasoningId: hint.itemId }); }
@@ -161,7 +162,7 @@ class HistoryManager {
   manifest(id) { return this.state.catalog('history', id); }
   archived(id) { return this.state.sync.state?.entries[stateKey('thread', this.state.machine(), id)]?.value === null; }
   observe(thread) {
-    if (!this.enabled || !thread?.id || thread.remoteOnly || thread.provider && thread.provider !== 'codex' || thread.id.startsWith('agent:') || thread.ephemeral) return;
+    if (!this.enabled || !thread?.id || thread.remoteOnly || thread.catalogOnly || thread.provider && thread.provider !== 'codex' || thread.id.startsWith('agent:') || thread.ephemeral) return;
     this.context();
     if (this.archived(thread.id)) return;
     const failure = this.errors.get(thread.id);
@@ -171,7 +172,36 @@ class HistoryManager {
   }
   historyRevision(id) { return this.state.sync.state.entries[stateKey('history', this.state.machine(), id)]?.revision; }
   exportRetryReady(id, failure, file = failure.path) {
-    return failure.retryAt <= Date.now() || file !== failure.path || this.stamp(file) !== failure.stamp || this.historyRevision(id) !== failure.revision;
+    return failure.retryAt <= Date.now() || file !== failure.path || this.stamp(file) !== failure.stamp || this.historyRevision(id) !== failure.revision ||
+      failure.baseId && (this.historyRevision(failure.baseId) !== failure.baseRevision || this.stamp(path.dirname(failure.path)) !== failure.directoryStamp || this.stamp(path.join(this.state.sync.directory, 'history-recovery')) !== failure.recoveryStamp);
+  }
+  baseRecovery(context, id) {
+    return {
+      recoveryRoot: path.join(this.state.sync.directory, 'history-recovery'),
+      baseHistory: baseId => {
+        if (!this.current(context)) throw new Error('Conversation sync connection changed.');
+        const { state } = this.state.sync;
+        const related = snapshot => snapshot && (snapshot.id === baseId || snapshot.sourceBoundary?.threadId === baseId || snapshot.sourceBoundary?.segmentId === baseId);
+        return [
+          this.manifest(id),
+          ...Object.values(state.entries).filter(entry => entry.kind === 'history' && entry.machine === context.machine && related(entry.value)).map(entry => entry.value),
+          ...state.pending.filter(op => op.kind === 'history' && op.machine === context.machine && related(op.value)).map(op => op.value),
+          ...Object.values(state.localHistory).flatMap(record => (record.preservedSnapshots || []).map(saved => saved.manifest).filter(related))
+        ];
+      },
+      readBaseBlob: key => this.readHistoryBlob(context, key)
+    };
+  }
+  async readHistoryBlob(context, key) {
+    const { sync, shared } = this.state;
+    if (!this.current(context)) throw new Error('Conversation sync connection changed.');
+    try { return await fs.promises.readFile(sync.blobFile(key)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const result = await shared.bridge.call('blob-get', { hash: key });
+    if (!this.current(context)) throw new Error('Conversation sync connection changed.');
+    const data = Buffer.from(result.data, 'base64');
+    if (data.length > 20 * 1024 * 1024 || hash(data) !== key) throw new Error('Shared conversation attachment checksum does not match.');
+    sync.keepBlob(data); return data;
   }
   recoverySource(id) {
     const owner = this.owners.get(id), record = this.record(id);
@@ -261,13 +291,17 @@ class HistoryManager {
       record.preservedSnapshots = snapshots;
     }
     root.base = entry.revision;
-    if (conflict || !exact) { sync.state.entries[key] = entry; delete sync.state.conflicts[key]; sync.save(); }
+    if (conflict || !exact) {
+      sync.state.entries[key] = entry; delete sync.state.conflicts[key];
+      await sync.saveAsync();
+      if (!this.current(context)) return false;
+    }
     else sync.savePending();
     this.state.sync.log('conversation.history.recovered', { threadId: id, phase: 'pending-history-base' });
     return true;
   }
-  hasAuthority(id, owner = this.owners.get(id)) {
-    const record = this.record(id), authority = record?.authority;
+  hasAuthority(id, owner = this.owners.get(id), record = this.record(id)) {
+    const authority = record?.authority;
     return Boolean(owner?.owner === this.state.shared.state.device && authority?.device === owner.owner && authority.epoch === owner.epoch && authority.nativeId === (record.nativeId || id) && authority.home === this.home);
   }
   offlineOwner(id) {
@@ -295,7 +329,7 @@ class HistoryManager {
       let metadata;
       try {
         const stat = fs.fstatSync(descriptor);
-        if (!stat.isFile() || stat.size > 512 * 1024 * 1024) throw new Error('Invalid cached conversation history.');
+        if (!stat.isFile() || stat.size > maxHistoryBytes) throw new Error('Invalid cached conversation history.');
         const parts = []; let bytes = 0;
         while (bytes <= 32 * 1024 * 1024) {
           const data = Buffer.alloc(64 * 1024), length = fs.readSync(descriptor, data, 0, data.length, null), end = data.subarray(0, length).indexOf(10);
@@ -322,7 +356,10 @@ class HistoryManager {
       const result = await connection.call('thread/resume', { threadId: id, path: record.path, cwd, runtimeWorkspaceRoots: [cwd], excludeTurns: true, approvalPolicy: 'never', sandbox: 'read-only', config: { 'features.goals': false } });
       if (!this.current(context) || this.record(id) !== record || (record.nativeId || id) !== nativeId || (project ? this.state.binding(project)?.root : record.workspace || this.state.options().localCwd) !== cwd) throw new Error('Conversation changed while loading cached history.');
       if (![id, nativeId].includes(result.thread?.id) || result.thread.path && fs.realpathSync(result.thread.path) !== real) throw new Error('Cached conversation identity does not match.');
-      if (typeof goalsEnabled === 'boolean' && record.goalsEnabled !== goalsEnabled) { record.goalsEnabled = goalsEnabled; this.state.sync.save(); }
+      if (typeof goalsEnabled === 'boolean' && record.goalsEnabled !== goalsEnabled) {
+        record.goalsEnabled = goalsEnabled; await this.state.sync.saveAsync();
+        if (!this.current(context) || this.record(id) !== record) throw new Error('Conversation changed while loading cached history.');
+      }
       return result.thread;
     })().finally(() => { if (this.cachedLoads.get(id) === operation) this.cachedLoads.delete(id); });
     this.cachedLoads.set(id, operation); return operation;
@@ -335,7 +372,10 @@ class HistoryManager {
     if (!this.current(context)) throw new Error('Conversation sync connection changed.');
     if (entry) {
       if (entry.key !== stateKey('history', context.machine, id) || entry.kind !== 'history' || entry.id !== id || entry.machine !== context.machine) throw new Error('Shared conversation identity does not match.');
-      await sync.applyEntry(entry); sync.save();
+      await sync.applyEntry(entry);
+      if (!this.current(context)) throw new Error('Conversation sync connection changed.');
+      await sync.saveAsync();
+      if (!this.current(context)) throw new Error('Conversation sync connection changed.');
     }
     return entry?.value || null;
   }
@@ -371,7 +411,7 @@ class HistoryManager {
     if ((record?.nativeId || id) !== nativeId) throw new Error('The local conversation copy changed. Reopen it before sending.');
     const stamp = native?.path && this.stamp(native.path);
     if (manifest && record?.digest === manifest.digest && record.path === native?.path && stamp && stamp !== record.stamp) {
-      const local = await exportCodexHistory({ thread: { ...native, id: nativeId }, logicalId: id, home: this.home, attachmentStore: this.attachmentStore, attachmentRoots: [path.join(sync.directory, 'histories', hash(context.key), 'attachments')], keepBlob: data => sync.keepBlob(data), missingImageBase: manifest, readBlob: id => fs.promises.readFile(sync.blobFile(id)) });
+      const local = await exportCodexHistory({ thread: { ...native, id: nativeId }, logicalId: id, home: this.home, attachmentStore: this.attachmentStore, attachmentRoots: [path.join(sync.directory, 'histories', hash(context.key), 'attachments')], keepBlob: data => sync.keepBlob(data), missingImageBase: manifest, readBlob: id => fs.promises.readFile(sync.blobFile(id)), ...this.baseRecovery(context, id) });
       const matches = await matchesCodexHistory({ manifest: local, base: manifest, readBlob: id => fs.promises.readFile(sync.blobFile(id)) });
       if (!this.current(context) || this.record(id) !== record || (record.nativeId || id) !== nativeId || this.stamp(native.path) !== stamp || this.manifest(id)?.digest !== manifest.digest) throw new Error('Conversation changed while verifying its loaded history.');
       if (matches) { record.stamp = stamp; sync.save(); }
@@ -601,13 +641,16 @@ class HistoryManager {
     if (!this.forced.has(thread.id) && stamp && stamp === previous?.stamp && this.manifest(thread.id)?.epoch === owner.epoch) return;
     const cache = { snapshot: this.forced.has(thread.id) ? null : this.exportCache.get(thread.id) };
     let value;
-    try { value = await exportCodexHistory({ thread: { ...native, id: previous?.nativeId || native.id }, logicalId: thread.id, home: this.home, attachmentRoots: [path.join(sync.directory, 'histories', hash(context.key), 'attachments')], attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), missingImageBase: this.manifest(thread.id), readBlob: id => fs.promises.readFile(sync.blobFile(id)), cache }); }
+    try { value = await exportCodexHistory({ thread: { ...native, id: previous?.nativeId || native.id }, logicalId: thread.id, home: this.home, attachmentRoots: [path.join(sync.directory, 'histories', hash(context.key), 'attachments')], attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), missingImageBase: this.manifest(thread.id), readBlob: id => fs.promises.readFile(sync.blobFile(id)), cache, ...this.baseRecovery(context, thread.id) }); }
     catch (error) {
       if (this.current(context)) {
         const failure = this.errors.get(thread.id), revision = this.historyRevision(thread.id);
         const sameSource = failure?.path === native.path && failure?.stamp === stamp && failure?.revision === revision && failure?.message === error.message;
-        const delay = sameSource ? Math.min((failure.delay || 60000) * 2, 900000) : 60000;
-        this.errors.set(thread.id, { message: error.message, path: native.path, stamp, revision, delay, retryAt: Date.now() + delay });
+        const baseId = error.code === 'HISTORY_BASE_UNAVAILABLE' && error.baseId;
+        const delay = baseId ? maxExportRetryDelay : sameSource ? Math.min((failure.delay || 60000) * 2, maxExportRetryDelay) : 60000;
+        this.errors.set(thread.id, { message: error.message, path: native.path, stamp, revision, delay, retryAt: Date.now() + delay,
+          ...(baseId && { baseId, baseRevision: this.historyRevision(baseId), directoryStamp: this.stamp(path.dirname(native.path)), recoveryStamp: this.stamp(path.join(sync.directory, 'history-recovery')) })
+        });
         this.state.sync.log('conversation.history.failed', { threadId: thread.id, error: error.message });
         if (failure?.message !== error.message) this.state.changed();
       }
@@ -621,17 +664,22 @@ class HistoryManager {
     this.forced.delete(thread.id);
     if (this.errors.delete(thread.id)) this.state.changed();
     const entry = sync.state.entries[stateKey('history', context.machine, thread.id)];
-    sync.state.localHistory[thread.id] = { ...previous, path: native.path, stamp, digest: value.digest, revision: previous?.revision || 0 };
+    const record = { ...previous, path: native.path, stamp, digest: value.digest, revision: previous?.revision || 0 };
+    // Publishing replaces the snapshot needed to read the next append.
+    const { recoveredBase } = cache.snapshot;
+    if (recoveredBase && !record.preservedSnapshots?.some(saved => saved.manifest.digest === recoveredBase.digest)) {
+      record.preservedSnapshots = [...record.preservedSnapshots || [], { manifest: recoveredBase }];
+    }
+    sync.state.localHistory[thread.id] = record;
     const queued = sync.state.pending.some(op => op.key === stateKey('history', context.machine, thread.id));
     sync.capture('history', context.machine, thread.id, { ...value, epoch: owner.epoch });
     const pending = sync.state.pending.findLast(op => op.key === stateKey('history', context.machine, thread.id));
     if (!queued && pending && !pending.parent && previous?.digest && entry?.value?.digest !== previous.digest) { pending.base = previous.revision || 0; sync.savePending(); }
-    sync.save();
+    await sync.saveAsync();
   }
   async tick() {
     if (!this.enabled || this.running) return;
     clearTimeout(this.timer); this.timer = null;
-    this.running = true;
     const context = this.context(); let progress = 0, refreshed = false;
     const { device } = this.state.shared.state;
     const localOwner = id => {
@@ -646,6 +694,7 @@ class HistoryManager {
       const failure = this.errors.get(id);
       return !failure || this.exportRetryReady(id, failure, thread.path || failure.path);
     };
+    this.running = true;
     try {
       await this.refresh();
       if (!this.current(context)) return;
@@ -733,10 +782,12 @@ class HistoryManager {
       let entries = [...this.queue].filter(isPending);
       const scan = this.syncIntervalMs ? this.exportBatch && !this.scanned : !this.scanned || !handoffs.length && !entries.length;
       if (scan) {
+        const observed = this.state.threadObservation();
         const page = await this.state.connection.call('thread/list', { provider: 'codex', limit: historyPageSize, cursor: this.cursor, sortKey: 'updated_at' });
         if (!this.current(context)) return;
+        const archived = new Set(this.state.preferences.read().archivedThreads?.[context.machine] || []);
         for (const thread of page.data) {
-          this.state.captureThread(thread);
+          this.state.captureThread(thread, archived, observed);
           if (this.queue.has(thread.id)) this.exportBatch?.add(thread.id);
         }
         this.cursor = page.nextCursor; this.scanned = !this.cursor;
@@ -775,7 +826,10 @@ class HistoryManager {
         changedRevision = true;
       }
     }
-    if (changedRevision) sync.save();
+    if (changedRevision) {
+      await sync.saveAsync();
+      if (!this.current(context)) return;
+    }
     for (const { id, thread, owner, key } of exported) {
       const record = this.record(id), manifest = this.manifest(id);
       const eligible = () => !this.archived(id) && !this.queue.has(id) && !this.starting.has(id) && !this.runs.get(id)?.offline && !this.state.historyBlocked?.(id) &&
@@ -845,7 +899,7 @@ class HistoryManager {
     if (native?.status?.type === 'active') { if (preserveLocal) throw new Error('Stop this conversation’s task before using another history version.'); return; }
     const nativeStamp = native?.path && this.stamp(native.path);
     if (!preserveLocal && !previous?.digest && nativeStamp) {
-      const local = await exportCodexHistory({ thread: native, logicalId: id, home: this.home, attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data) });
+      const local = await exportCodexHistory({ thread: native, logicalId: id, home: this.home, attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), ...this.baseRecovery(context, id) });
       if (!this.current(context)) throw new Error('Conversation sync connection changed.');
       if (local.digest !== manifest.digest) throw new Error('This computer has unsynced conversation messages. Its local history was kept; sync or preserve it before loading another version.');
     }
@@ -855,14 +909,7 @@ class HistoryManager {
     const project = this.state.catalog('thread', id)?.project, binding = project && this.state.binding(project);
     const cwd = binding?.root || previous?.workspace || this.state.options().localCwd;
     const directory = path.join(sync.directory, 'histories', hash(context.key));
-    const imported = await importCodexHistory({ manifest, nativeId: connection.setThreadAliases ? randomUUID() : manifest.id, home: this.home, cwd, directory, readBlob: async key => {
-      const file = sync.blobFile(key);
-      if (fs.existsSync(file)) return fs.promises.readFile(file);
-      const result = await this.state.shared.bridge.call('blob-get', { hash: key });
-      const data = Buffer.from(result.data, 'base64');
-      if (data.length > 20 * 1024 * 1024 || hash(data) !== key) throw new Error('Shared conversation attachment checksum does not match.');
-      sync.keepBlob(data); return data;
-    } });
+    const imported = await importCodexHistory({ manifest, nativeId: connection.setThreadAliases ? randomUUID() : manifest.id, home: this.home, cwd, directory, readBlob: key => this.readHistoryBlob(context, key) });
     if (!this.current(context)) throw new Error('Conversation sync connection changed.');
     const currentBinding = project && this.state.binding(project);
     if ((currentBinding?.root || this.record(id)?.workspace || this.state.options().localCwd) !== cwd || currentBinding?.nativeId !== binding?.nativeId) throw new Error('Project folder changed while loading conversation history.');
@@ -893,11 +940,12 @@ class HistoryManager {
   }
   status() {
     if (!this.state.shared.enabled || this.state.options().mode !== 'local') return [];
-    this.context();
+    const { machine } = this.context(), sync = this.state.sync;
+    const pendingIds = new Set(sync.state.pending.filter(op => op.kind === 'history' && op.machine === machine).map(op => op.id));
     return [...this.owners.values()].map(owner => {
-      const record = this.record(owner.id), manifest = this.manifest(owner.id), owned = owner.owner === this.state.shared.state.device;
-      const local = owned && (this.hasAuthority(owner.id, owner) || owner.epoch === 1 && !record?.nativeId);
-      const pending = this.state.sync.state.pending.some(op => op.kind === 'history' && op.machine === this.state.machine() && op.id === owner.id);
+      const record = sync.state.localHistory[owner.id] || null, manifest = sync.receivedEntry(stateKey('history', machine, owner.id))?.value, owned = owner.owner === this.state.shared.state.device;
+      const local = owned && (this.hasAuthority(owner.id, owner, record) || owner.epoch === 1 && !record?.nativeId);
+      const pending = pendingIds.has(owner.id);
       return { id: owner.id, name: owner.name, owned, requested: Boolean(owner.requested), waiting: owner.requested === this.state.shared.state.device, busy: Boolean(owner.busy), localAvailable: local, syncPending: owned && pending, needsHistory: owned && !local, updatesAvailable: Boolean(manifest && !local && (owned || manifest.digest !== record?.digest)) };
     });
   }
@@ -907,6 +955,6 @@ class HistoryManager {
     const local = this.record(thread.id);
     return { ...thread, name: thread.name || saved?.name, cwd: binding?.root || local.workspace || (!local.nativeId ? thread.cwd : null) || this.state.options().localCwd, projectId: !local.nativeId && Object.hasOwn(thread, 'projectId') ? thread.projectId : binding?.nativeId || (saved?.project ? 'sync-project:' + saved.project : null), needsFolder: Boolean(saved?.project && !binding) };
   }
-  close() { clearTimeout(this.timer); }
+  close() { this.closed = true; clearTimeout(this.timer); }
 }
 module.exports = { HistoryManager };

@@ -128,20 +128,26 @@
   };
   const preferences = async () => ({ theme: 'system', startupProjects: {}, ...localPreferences(), ...(await refreshMetadata()).preferences });
   const draftKey = target => JSON.stringify([target.machine, target.kind, target.threadId || [target.cwd, target.projectId], target.itemId ?? null]);
-  const draft = target => {
-    const saved = read('android-draft:' + draftKey(target), null)?.draft;
-    if (saved) saved.revision ??= 'legacy';
-    return saved;
+  const draftRecord = target => {
+    const record = read('android-draft:' + draftKey(target), { target });
+    if (record.draft) record.draft.revision ??= 'legacy';
+    return record;
+  };
+  const draft = target => draftRecord(target).draft;
+  const storeDraft = (target, record) => {
+    const key = 'android-draft:' + draftKey(target);
+    if (record.draft || record.pending?.length) write(key, record);
+    else localStorage.removeItem(key);
   };
   const saveDraft = (target, patch) => {
-    const previous = draft(target);
+    const record = draftRecord(target);
     const revision = crypto.randomUUID();
-    write('android-draft:' + draftKey(target), { target, draft: { images: [], ...previous, ...patch, revision } });
+    storeDraft(target, { ...record, target, draft: { images: [], ...record.draft, ...patch, revision, recovery: undefined } });
     write('android-last-draft:' + target.machine, target);
     return revision;
   };
   const clearDraft = target => {
-    localStorage.removeItem('android-draft:' + draftKey(target));
+    storeDraft(target, { target, pending: draftRecord(target).pending });
     const last = read('android-last-draft:' + target.machine, null);
     if (last && draftKey(last) === draftKey(target)) {
       write('android-last-draft:' + target.machine, { ...target, kind: 'composer', itemId: null });
@@ -239,12 +245,27 @@
     saveDraftIfEmpty: (target, patch) => draft(target) ? null : saveDraft(target, patch),
     autosaveDraft: async (target, patch) => saveDraft(target, patch),
     clearDraft,
-    consumeDraft: (target, revision) => {
-      const saved = draft(target);
-      if (!saved) return true;
+    composerDraft: target => {
+      write('android-last-draft:' + target.machine, target);
+      const record = draftRecord(target);
+      return { draft: record.draft, turns: (record.pending || []).map(({ turnId, saved }) => ({ turnId, previousTurnId: saved.recovery?.previousTurnId })) };
+    },
+    consumeDraft: (target, revision, turnId, recovery) => {
+      const { draft: saved, pending = [] } = draftRecord(target);
+      if (!saved) return !turnId;
       if (saved.revision !== revision) return false;
-      clearDraft(target);
+      if (turnId) storeDraft(target, { target, pending: [...pending, { turnId, saved: { ...saved, recovery } }] });
+      else clearDraft(target);
       return true;
+    },
+    settleDraft: (target, turnId, action) => {
+      const record = draftRecord(target);
+      const entry = record.pending?.find(item => item.turnId === turnId);
+      if (!entry) return;
+      if (action === 'queue' || action === 'restore' && (record.draft?.text || record.draft?.images?.length)) return entry.saved;
+      if (action === 'restore') record.draft = entry.saved;
+      record.pending = record.pending.filter(item => item !== entry);
+      storeDraft(target, record);
     },
     moveDraft: (source, target, revision) => {
       if (draftKey(source) === draftKey(target)) return null;

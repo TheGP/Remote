@@ -21,7 +21,7 @@ app.whenReady().then(async () => {
   const project = { id: 'remote-project', name: 'Remote project', roots: [{ path: '/remote' }] };
   const pinned = { id: 'remote-pinned', name: 'Pinned remote chat', cwd: '/remote', projectId: project.id, status: { type: 'active' } };
   let remoteThreads, connectionGate, catalogGate, historyGate, failProjectList, failThreadRead, holdThreadRead, imageReads = 0;
-  let failLocalProvider = true;
+  let failLocalProvider = true, recordedTurn, olderHistory = false;
   let remotePins = [];
   const remoteHistory = Array.from({ length: 8 }, (_, index) => ({
     id: `remote-turn-${index}`, status: 'completed',
@@ -85,7 +85,11 @@ app.whenReady().then(async () => {
           return { data: remoteHistory.slice(start, end).reverse(), nextCursor: start ? String(start) : null };
         });
       }
-      return { data: [{ id: 'desktop-edit-turn', status: 'completed', items: [{ id: 'desktop-edit-prompt', type: 'userMessage', content: [{ type: 'text', text: 'Original message' }] }] }], nextCursor: null };
+      if (olderHistory && !params.cursor) {
+        const data = Array.from({ length: 8 }, (_, i) => ({ id: i === 0 && !recordedTurn ? 'desktop-edit-turn' : 'new-' + i, status: 'completed', items: [] }));
+        return { data, nextCursor: 'older' };
+      }
+      return { data: [...(recordedTurn ? [recordedTurn] : []), { id: 'desktop-edit-turn', status: 'completed', items: [{ id: 'desktop-edit-prompt', type: 'userMessage', content: [{ type: 'text', text: 'Original message' }] }] }], nextCursor: null };
     }
     if (method === 'account/rateLimits/read') return { rateLimits: null };
     return { data: [], nextCursor: null };
@@ -241,6 +245,41 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate("document.getElementById('prompt').value"), 'Keep until send is acknowledged');
     assert.equal(calls.filter(method => method === 'turn/start').length, 1);
     console.log('PASS closing during an unconfirmed send preserves its prompt without automatically retrying it');
+    finishSend = null;
+    await evaluate("send(); undefined;");
+    await waitFor(() => finishSend);
+    finishSend({ turn: { id: 'accepted-before-history', status: 'inProgress', items: [] } });
+    await waitFor("!composerSending() && !$('prompt').value");
+    await close();
+    const restarted = new DraftStore(store.directory);
+    const pendingTarget = restarted.last('access:local').target;
+    assert.deepEqual(restarted.pendingTurns(pendingTarget), [{ turnId: 'accepted-before-history', previousTurnId: 'desktop-edit-turn' }]);
+    olderHistory = true;
+    thread.status.type = 'notLoaded';
+    const beforeRecovery = calls.length;
+    await open();
+    assert.equal(await evaluate("$('prompt').value"), 'Keep until send is acknowledged');
+    assert.equal(calls.filter(method => method === 'turn/start').length, 2);
+    assert.equal(calls.slice(beforeRecovery).filter(method => method === 'thread/turns/list').length, 1);
+    console.log('PASS a notLoaded chat recovers an interrupted draft from the first page without scrolling or resending');
+    finishSend = null;
+    await evaluate("send(); undefined;");
+    await waitFor(() => finishSend);
+    finishSend({ turn: { id: 'recorded-after-close', status: 'inProgress', items: [] } });
+    await waitFor("!composerSending() && !$('prompt').value");
+    await close();
+    recordedTurn = { id: 'recorded-after-close', status: 'interrupted', items: [
+      { id: 'recorded-prompt', type: 'userMessage', content: [{ type: 'text', text: 'Keep until send is acknowledged' }] }
+    ] };
+    await open();
+    await waitFor(() => !store.pendingTurns(pendingTarget).length);
+    assert.equal(await evaluate("$('prompt').value"), '');
+    assert.deepEqual(store.pendingTurns(pendingTarget), []);
+    olderHistory = false;
+    thread.status.type = 'idle';
+    assert.equal(calls.filter(method => method === 'turn/start').length, 3);
+    recordedTurn = null;
+    console.log('PASS reopening reconciles a recorded send without duplicating it in the composer');
     await close();
 
     options = { ...options, mode: 'ssh', host: 'test@sidebar.example', cwd: '/remote' };
@@ -366,7 +405,7 @@ app.whenReady().then(async () => {
     assert.match(await evaluate(`$('messages').textContent`), /Reply read again from the remote server/);
     assert.equal(await evaluate(`state.offlineHistory`), null);
     assert.equal(await evaluate(`$('prompt').value`), 'Draft typed without the remote server');
-    assert.equal(calls.filter(method => method === 'turn/start').length, 1, 'Reconnecting sent an offline draft automatically');
+    assert.ok(!calls.slice(beforeOffline).includes('turn/start'), 'Reconnecting sent an offline draft automatically');
     await waitFor(`readOfflineHistory([accessKey(), 'remote-grouped']).then(snapshot => snapshot?.turns.at(-1)?.items[0].text === 'Reply read again from the remote server')`);
 
     await evaluate(`$('prompt').value = 'Draft being restored'; saveComposerDraft();`);

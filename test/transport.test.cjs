@@ -350,3 +350,188 @@ test('real transport notifications produce quiet and resumed diagnostics without
     assert.match(text, /"idleMs":60000/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); f.connection.disconnect(); }
 });
+
+test('Codex review speed stays scoped to its turn, including early completion and rejected starts', async t => {
+  for (const outcome of ['completed', 'early', 'rejected', 'changed', 'restoreFailed', 'restorePending']) await t.test(outcome, async t => {
+    const { child, connection, writes } = fixture();
+    t.after(() => connection.disconnect());
+    await connection.connect();
+    const threadId = 'review-chat';
+    const send = message => child.stdout.write(JSON.stringify(message) + '\n');
+    const reply = result => send({ id: writes.at(-1).id, result });
+    const finish = id => send({ method: 'turn/completed', params: { threadId, turn: { id, status: 'completed' } } });
+    const prior = outcome === 'early' ? 'priority' : null;
+    const resume = connection.call('thread/resume', { threadId });
+    reply({ thread: { id: threadId }, serviceTier: prior });
+    await resume;
+    const review = connection.call('review/start', { threadId, delivery: 'inline', serviceTierForTurn: prior ? 'default' : 'priority' });
+    assert.equal(writes.at(-1).method, 'thread/settings/update');
+    assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: prior ? null : 'priority' });
+    reply({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(writes.at(-1).method, 'review/start');
+    assert.deepEqual(writes.at(-1).params, { threadId, delivery: 'inline' });
+    if (outcome === 'rejected') {
+      send({ id: writes.at(-1).id, error: { message: 'Review rejected' } });
+      await assert.rejects(review, /Review rejected/);
+    } else {
+      if (outcome === 'early') finish('review');
+      reply({ turn: { id: 'review', status: 'inProgress' } });
+      await review;
+      if (outcome !== 'early') {
+        finish('unrelated');
+        assert.equal(writes.at(-1).method, 'review/start');
+        if (outcome === 'changed') send({ method: 'thread/settings/updated', params: { threadId, threadSettings: { serviceTier: 'other' } } });
+        finish('review');
+      }
+    }
+    if (outcome === 'changed') {
+      assert.equal(writes.at(-1).method, 'review/start');
+    } else {
+      assert.equal(writes.at(-1).method, 'thread/settings/update');
+      assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: prior });
+      if (outcome === 'restoreFailed' || outcome === 'restorePending') {
+        const restore = writes.at(-1);
+        const normal = connection.call('review/start', { threadId, serviceTierForTurn: 'default' });
+        assert.equal(writes.at(-1), restore);
+        if (outcome === 'restoreFailed') {
+          send({ id: restore.id, error: { message: 'Reset failed' } });
+          await new Promise(resolve => setImmediate(resolve));
+          assert.notEqual(writes.at(-1).id, restore.id);
+          assert.equal(writes.at(-1).method, 'thread/settings/update');
+          assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: null });
+        }
+        reply({});
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(writes.at(-1).method, 'review/start');
+        reply({ turn: { id: 'normal', status: 'completed' } });
+        await normal;
+        assert.equal(writes.at(-1).method, 'review/start');
+        assert.equal(connection.tiers.get(threadId), null);
+      } else reply({});
+    }
+    const next = connection.call('turn/start', { threadId, input: [] });
+    assert.deepEqual(writes.at(-1).params, { threadId, input: [] });
+    reply({ turn: { id: 'next' } });
+    await next;
+  });
+});
+
+test('speed notifications supersede only older requests for the same conversation', async t => {
+  const { child, connection, writes } = fixture();
+  t.after(() => connection.disconnect());
+  await connection.connect();
+  const resume = connection.call('thread/resume', { threadId: 'a' });
+  const resumeId = writes.at(-1).id;
+  const other = connection.call('thread/settings/update', { threadId: 'b', serviceTier: null });
+  const send = message => child.stdout.write(JSON.stringify(message) + '\n');
+  send({ method: 'thread/settings/updated', params: { threadId: 'a', threadSettings: { serviceTier: 'priority' } } });
+  send({ id: resumeId, result: { thread: { id: 'a' }, serviceTier: null } });
+  send({ id: writes.at(-1).id, result: {} });
+  await Promise.all([resume, other]);
+  assert.equal(connection.tiers.get('a'), 'priority');
+  assert.equal(connection.tiers.get('b'), null);
+  const newer = connection.call('thread/settings/update', { threadId: 'a', serviceTier: null });
+  send({ id: writes.at(-1).id, result: {} });
+  await newer;
+  assert.equal(connection.tiers.get('a'), null);
+});
+
+test('late resumes cannot undo a confirmed review speed restore without a notification', async t => {
+  const { child, connection, writes } = fixture();
+  t.after(() => connection.disconnect());
+  await connection.connect();
+  const threadId = 'late-resume';
+  const send = message => child.stdout.write(JSON.stringify(message) + '\n');
+  const reply = (result, id = writes.at(-1).id) => send({ id, result });
+  const startFast = () => connection.call('review/start', { threadId, serviceTierForTurn: 'priority' });
+  const fast = startFast();
+  reply({});
+  await new Promise(resolve => setImmediate(resolve));
+  reply({ turn: { id: 'fast', status: 'inProgress' } });
+  await fast;
+  const before = connection.call('thread/resume', { threadId });
+  const beforeId = writes.at(-1).id;
+  send({ method: 'turn/completed', params: { threadId, turn: { id: 'fast', status: 'completed' } } });
+  const restore = writes.at(-1);
+  assert.deepEqual(restore.params, { threadId, serviceTier: null });
+  const during = connection.call('thread/resume', { threadId });
+  reply({}, restore.id);
+  reply({ thread: { id: threadId }, serviceTier: 'priority' }, beforeId);
+  reply({ thread: { id: threadId }, serviceTier: 'priority' });
+  await Promise.all([before, during]);
+  assert.equal(connection.tiers.get(threadId), null);
+  const next = startFast();
+  assert.equal(writes.at(-1).method, 'thread/settings/update');
+  assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: 'priority' });
+  reply({});
+  await new Promise(resolve => setImmediate(resolve));
+  reply({ turn: { id: 'next', status: 'completed' } });
+  await next;
+  reply({});
+});
+
+test('overlapping speed writes keep the latest successful choice in either reply order', async t => {
+  const { child, connection, writes } = fixture();
+  t.after(() => connection.disconnect());
+  await connection.connect();
+  for (const reversed of [false, true]) {
+    const threadId = String(reversed);
+    const update = serviceTier => connection.call('thread/settings/update', { threadId, serviceTier });
+    const pending = [update('priority'), update(null)];
+    const requests = writes.slice(-2);
+    for (const { id } of reversed ? requests.reverse() : requests) child.stdout.write(JSON.stringify({ id, result: {} }) + '\n');
+    await Promise.all(pending);
+    assert.equal(connection.tiers.get(threadId), null);
+    const fresh = connection.call('thread/resume', { threadId });
+    child.stdout.write(JSON.stringify({ id: writes.at(-1).id, result: { thread: { id: threadId }, serviceTier: 'priority' } }) + '\n');
+    await fresh;
+    assert.equal(connection.tiers.get(threadId), 'priority');
+  }
+});
+
+for (const order of ['before', 'after']) test(`a speed notification ${order} a restore reply wins for the next review`, async t => {
+  const { child, connection, writes } = fixture();
+  t.after(() => connection.disconnect());
+  await connection.connect();
+  const threadId = 'batch';
+  const send = (...messages) => child.stdout.write(messages.map(message => JSON.stringify(message) + '\n').join(''));
+  const reply = result => ({ id: writes.at(-1).id, result });
+  const change = serviceTier => ({ method: 'thread/settings/updated', params: { threadId, threadSettings: { serviceTier } } });
+  const fast = connection.call('review/start', { threadId, serviceTierForTurn: 'priority' });
+  send(reply({}));
+  await new Promise(resolve => setImmediate(resolve));
+  send(reply({ turn: { id: 'fast', status: 'completed' } }));
+  await fast;
+  assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: null });
+  if (order === 'before') send(change(null), change('priority'), reply({}));
+  else send(change(null), reply({}), change('priority'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(connection.tiers.get(threadId), 'priority');
+  const normal = connection.call('review/start', { threadId, serviceTierForTurn: 'default' });
+  assert.equal(writes.at(-1).method, 'thread/settings/update');
+  assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: null });
+  send(reply({}));
+  await new Promise(resolve => setImmediate(resolve));
+  send(reply({ turn: { id: 'normal', status: 'completed' } }));
+  await normal;
+  assert.deepEqual(writes.at(-1).params, { threadId, serviceTier: 'priority' });
+  send(reply({}));
+});
+
+test('a conflicting speed update before review start does not run or undo the newer setting', async t => {
+  const { child, connection, writes } = fixture();
+  t.after(() => connection.disconnect());
+  await connection.connect();
+  const threadId = 'changed-before-start';
+  const review = connection.call('review/start', { threadId, serviceTierForTurn: 'priority' });
+  const update = writes.at(-1);
+  child.stdout.write([
+    JSON.stringify({ id: update.id, result: {} }),
+    JSON.stringify({ method: 'thread/settings/updated', params: { threadId, threadSettings: { serviceTier: null } } })
+  ].join('\n') + '\n');
+  await assert.rejects(review, /speed changed/);
+  assert.equal(writes.at(-1), update);
+  assert.equal(connection.tiers.get(threadId), null);
+  assert.equal(connection.reviewTiers.has(threadId), false);
+});

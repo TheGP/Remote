@@ -51,6 +51,23 @@ test('failed queue writes preserve the previous draft and temporary files do not
   assert.equal(new QueueStore(saved.directory).list()[0].messages[0].text, 'Keep my draft');
 });
 
+test('checking a queue repeatedly reads its contents only when the saved file changes', t => {
+  const saved = store(t), draft = queue();
+  saved.save(draft);
+  const restarted = new QueueStore(saved.directory);
+  const read = t.mock.method(fs, 'readFileSync');
+  for (let i = 0; i < 10; i++) assert.equal(saved.hasMessages(draft.key), true);
+  assert.equal(read.mock.callCount(), 0);
+  for (let i = 0; i < 10; i++) assert.equal(restarted.hasMessages(draft.key), true);
+  assert.equal(read.mock.callCount(), 1);
+  fs.writeFileSync(saved.file(draft.key), '{broken');
+  assert.throws(() => restarted.hasMessages(draft.key));
+  saved.save(draft);
+  assert.equal(restarted.hasMessages(draft.key), true);
+  saved.save({ ...draft, messages: [] });
+  assert.equal(restarted.hasMessages(draft.key), false);
+});
+
 test('invalid queue identities and malformed saved files fail without changing saved drafts', t => {
   const saved = store(t); const draft = queue(); saved.save(draft);
   assert.throws(() => saved.save({ ...draft, key: '../outside' }), /Invalid saved message queue/);

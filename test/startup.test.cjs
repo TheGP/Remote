@@ -64,17 +64,43 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
     dialog: { showErrorBox: (title, message) => menuErrors.push({ title, message }) }
   };
   const main = path.resolve(__dirname, '../main.cjs'), realRequire = createRequire(main);
-  t.after(() => { app.emit('before-quit'); fs.rmSync(directory, { recursive: true, force: true }); });
+  app.quit = () => app.emit('before-quit', { preventDefault() {} });
+  t.after(() => { app.quit(); fs.rmSync(directory, { recursive: true, force: true }); });
   vm.runInNewContext(fs.readFileSync(main, 'utf8'), {
     require: name => name === 'electron' ? electron : name === './agent-pool.cjs' ? { ...pool, AgentPool: Connection } : name === './conversation-state.cjs' ? { ...conversationModule, ConversationState } : name === './links.cjs' ? { ...links, openFileLink: (value, options) => links.openFileLink(value, { ...options, sshHost: async settings => settings.host }) } : realRequire(name),
     __dirname: path.dirname(main), process: { platform: process.platform, argv: [] },
-    console: { error: error => errors.push(String(error)) }, Buffer, setInterval: (...args) => { intervals.push(args[0]); return setInterval(...args); }, clearInterval, setImmediate
+    console: { error: error => errors.push(String(error)) }, Buffer, setInterval: (...args) => { intervals.push(args[0]); return setInterval(...args); }, clearInterval, setImmediate, setTimeout, clearTimeout
   }, { filename: main });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(errors, []); assert.deepEqual(exits, []); assert.equal(windows.length, 1);
   const event = { sender: windows[0].webContents, senderFrame: { url: pathToFileURL(windows[0].file).href } };
-  return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, quit: () => app.emit('before-quit'), send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
+  return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, quit: app.quit, send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
 }
+
+test('rejected AI titles and results overtaken by a synced rename never write a provider name', async t => {
+  const titles = require('../titles.cjs');
+  let generate = () => null;
+  t.mock.method(titles, 'titleKey', () => 'test');
+  t.mock.method(titles, 'generateTitle', async () => generate());
+  const f = await fixture(t);
+  f.conversations.tick = async () => {};
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const { shared, sync } = f.conversations, id = 'title-race', machine = 'access:local';
+  Object.defineProperty(shared, 'enabled', { value: true });
+  sync.load();
+  const writes = [];
+  f.adapters.get('codex').call = async (method, params) => {
+    if (method === 'thread/name/set') writes.push(params);
+    return { thread: { id, name: null } };
+  };
+  assert.equal((await f.request('title', id, 'A prompt with logs')).rejected, true);
+  generate = () => {
+    sync.state.entries[stateKey('thread', machine, id)] = { kind: 'thread', machine, id, manualName: true, value: { id, name: 'My title' }, revision: 2 };
+    return 'AI title';
+  };
+  assert.equal(await f.request('title', id, 'A prompt with logs', true), null);
+  assert.deepEqual(writes, []);
+});
 
 test('manual unpins log the saved conversation and message identities once after removal', async t => {
   const f = await fixture(t);
@@ -134,6 +160,62 @@ test('file-link menu reveals existing local files and retains copy-only behavior
   assert.match(f.menuErrors.at(-1).message, /machine changed/);
   await f.request('link-menu', pathToFileURL(file).href, { machine: 'access:user@fixture-host:22', cwd: '/remote/project' });
   assert.deepEqual(f.menus.at(-1).map(item => item.label), ['Copy link']);
+});
+
+test('clicking a mapped local folder opens the file manager through the normal link IPC', async t => {
+  const f = await fixture(t, undefined, ['codex'], { theme: 'system', startupProjects: {}, fileOpener: 'gitferry' });
+  const folder = path.join(f.directory, 'folder with spaces'); fs.mkdirSync(folder);
+  const context = { machine: 'access:local', cwd: '/peer/project', threadId: 'folder-chat' };
+  f.conversations.fileMapping = id => id === context.threadId ? { root: f.directory, roots: ['/peer/project'] } : null;
+  await f.request('open-link', '/peer/project/folder%20with%20spaces', context);
+  assert.deepEqual(f.revealed, [folder]);
+  assert.deepEqual(f.openedURLs, []);
+  await assert.rejects(async () => f.request('open-link', '/peer/project/folder%20with%20spaces', { ...context, machine: 'access:other:22' }), /machine changed/);
+  await f.request('connect', { mode: 'ssh', host: 'user@fixture-host', port: 22, cwd: '/peer/project' });
+  await f.request('open-link', pathToFileURL(folder).href, { machine: 'access:user@fixture-host:22', cwd: '/peer/project' });
+  assert.deepEqual(f.revealed, [folder]);
+  assert.equal(f.openedURLs.length, 1);
+});
+
+test('only explicit workflow removal survives shortcut saves and reorders', async t => {
+  const flow = { id: 'a', label: 'Review', prompt: 'Check', mode: 'fill', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  const simple = { id: 'b', label: 'B', prompt: 'Prompt B' };
+  const f = await fixture(t, undefined, ['codex'], { theme: 'system', startupProjects: {}, shortcuts: [flow, simple] });
+  const { sync, shared } = f.conversations;
+  Object.defineProperty(shared, 'enabled', { value: true });
+  sync.soon = () => {};
+  const save = patch => f.request('save-preferences', patch, f.request('preferences').shortcuts);
+  const pending = () => sync.state.pending.find(op => op.kind === 'shortcuts');
+  assert.throws(() => save({ shortcuts: [], removeWorkflowId: simple.id }), /workflow changed/);
+  save({ shortcuts: [simple], removeWorkflowId: flow.id });
+  assert.deepEqual(pending().removedWorkflowIds, [flow.id]);
+  save({ shortcuts: [simple, flow] });
+  save({ shortcutMove: { id: flow.id, targetId: simple.id, after: false } });
+  assert.equal(pending().removedWorkflowIds, undefined);
+});
+
+test('desktop workflow edits reject stale snapshots and can retry a failed outbox save', async t => {
+  const flow = { id: 'review', label: 'Review', prompt: 'Check', mode: 'fill', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  const f = await fixture(t, undefined, ['codex'], { theme: 'system', startupProjects: {}, shortcuts: [flow] });
+  const { sync, shared } = f.conversations;
+  Object.defineProperty(shared, 'enabled', { value: true });
+  sync.soon = () => {};
+  const original = f.request('preferences').shortcuts;
+  const updated = [{ ...flow, workflow: { ...flow.workflow, steps: ['Fix', 'Test'] } }];
+  const key = stateKey('shortcuts', 'access:local', 'shortcuts');
+  await sync.applyEntry({ key, kind: 'shortcuts', machine: 'access:local', id: 'shortcuts', value: updated, revision: 2 });
+  const remove = base => f.request('save-preferences', { shortcuts: [], removeWorkflowId: flow.id }, base);
+  assert.throws(() => remove(original), /Shortcuts changed/);
+  assert.throws(() => f.request('save-preferences', { shortcuts: [flow] }, original), /Shortcuts changed/);
+  assert.deepEqual(f.request('preferences').shortcuts, updated);
+  const failed = t.mock.method(sync, 'savePending', () => { throw new Error('Outbox full'); });
+  assert.throws(() => remove(updated), /Outbox full/);
+  failed.mock.restore();
+  assert.deepEqual(f.request('preferences').shortcuts, updated);
+  assert.equal(sync.state.pending.length, 0);
+  assert.deepEqual(remove(updated).shortcuts, []);
+  assert.deepEqual(sync.state.pending[0].removedWorkflowIds, [flow.id]);
+  assert.equal(sync.state.pending[0].base, 2);
 });
 
 test('a shortcut move keeps the old order until the outbox saves, including on a full disk', async t => {
@@ -491,6 +573,386 @@ test('app restart recovers interrupted run markers per machine and provider with
   assert.equal(restarted.request('preferences').conversationStates['access:local'].completions['agent:sample:thread:sample-chat'], 'interrupted');
 });
 
+test('quit retains confirmed turns after uncertain starts and failed or queued follow-ups', async t => {
+  const f = await fixture(t);
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const adapter = f.adapters.get('codex'), stops = [];
+  const resumeOnQuit = { cwd: f.directory, sandbox: 'workspace-write', model: 'first' };
+  const start = (threadId, model = 'first') => f.request('rpc', 'turn/start', { threadId, input: [] }, { resumeOnQuit: { ...resumeOnQuit, model } });
+  const started = new Set();
+  adapter.call = async (method, { threadId, turnId }) => {
+    if (method === 'turn/interrupt') {
+      stops.push(turnId);
+      adapter.emit('notification', { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } });
+      return {};
+    }
+    if (method !== 'turn/start') return {};
+    if (['late', 'superseded', 'scheduled'].includes(threadId)) throw new Error('RPC timed out');
+    if (started.has(threadId)) {
+      if (threadId === 'busy') throw new Error('Already running');
+      return { turn: { status: 'queued' } };
+    }
+    started.add(threadId);
+    const turn = { id: threadId + '-turn', status: 'inProgress' };
+    adapter.emit('notification', { method: 'turn/started', params: { threadId, turn } });
+    if (threadId === 'timeout') throw new Error('RPC timed out');
+    return { turn };
+  };
+  await assert.rejects(start('timeout'), /timed out/);
+  await assert.rejects(start('late'), /timed out/);
+  adapter.emit('notification', { method: 'turn/started', params: { threadId: 'late', turn: { id: 'late-turn' } } });
+  await assert.rejects(start('superseded'), /timed out/);
+  await f.request('rpc', 'review/start', { threadId: 'superseded' });
+  adapter.emit('notification', { method: 'turn/started', params: { threadId: 'superseded', turn: { id: 'review' } } });
+  await assert.rejects(start('scheduled'), /timed out/);
+  f.conversations.shared.dispatching.add('scheduled');
+  adapter.emit('rpc', { phase: 'started', method: 'turn/start', threadId: 'scheduled', requestId: 1 });
+  f.conversations.shared.dispatching.delete('scheduled');
+  adapter.emit('notification', { method: 'turn/started', params: { threadId: 'scheduled', turn: { id: 'scheduled-turn' } } });
+  await start('busy');
+  await start('queued');
+  await assert.rejects(start('busy', 'second'), /Already running/);
+  await start('queued', 'second');
+  f.quit();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(stops.sort(), ['busy-turn', 'late-turn', 'queued-turn', 'timeout-turn']);
+  const runs = f.request('preferences').activeRuns['access:local'];
+  for (const id of ['busy', 'late', 'queued', 'timeout']) assert.deepEqual(structuredClone(runs[id].continuation), resumeOnQuit);
+});
+
+async function timedOutZCode(t) {
+  const f = await fixture(t, undefined, ['codex', 'zcode']);
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const adapter = f.adapters.get('zcode'), stops = [], commands = new Map();
+  adapter.call = async (method, { threadId, commandId, turnId }) => {
+    if (method === 'turn/start') {
+      commands.set(threadId, commandId);
+      throw new Error('RPC timed out');
+    }
+    if (method === 'turn/interrupt') {
+      stops.push(turnId);
+      adapter.emit('notification', { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } });
+    }
+    return {};
+  };
+  const resumeOnQuit = { cwd: f.directory, sandbox: 'workspace-write' };
+  const start = async threadId => {
+    await assert.rejects(f.request('rpc', 'turn/start', { threadId: pool.agentId('zcode', 'thread', threadId), input: [] }, { resumeOnQuit }), /timed out/);
+    assert.ok(commands.get(threadId));
+    return commands.get(threadId);
+  };
+  return { f, adapter, stops, commands, resumeOnQuit, start };
+}
+
+test('a timed-out ZCode send only claims its own late command, never an unrelated queued turn', async t => {
+  const { f, adapter, stops, commands, resumeOnQuit, start } = await timedOutZCode(t);
+  for (const threadId of ['matching', 'other', 'delayed', 'guided']) {
+    await start(threadId);
+    const sourceCommandId = threadId === 'matching' ? commands.get(threadId) : threadId === 'other' ? 'native-queue' : undefined;
+    adapter.emit('notification', { method: 'turn/started', params: { threadId, turn: { id: threadId, sourceCommandId, historyEpoch: 'log' } } });
+  }
+  const prompt = (threadId, turnId = threadId, historyEpoch = 'log', sourceCommandId = commands.get(threadId)) =>
+    adapter.emit('notification', { method: 'item/started', params: { threadId, turnId, sourceCommandId, item: { id: sourceCommandId, type: 'userMessage', historyEpoch } } });
+  prompt('other');
+  prompt('guided', 'guided', 'log', 'native-queue');
+  prompt('guided');
+  prompt('delayed', 'unrelated');
+  prompt('delayed', 'delayed', 'old-log');
+  f.quit();
+  assert.deepEqual(stops, ['matching']);
+  prompt('delayed');
+  assert.deepEqual(stops, ['matching', 'delayed']);
+  const runs = f.request('preferences').activeRuns['access:local'];
+  assert.equal(runs['agent:zcode:thread:other'].continuation, undefined);
+  assert.equal(runs['agent:zcode:thread:guided'].continuation, undefined);
+  assert.deepEqual(structuredClone(runs['agent:zcode:thread:delayed'].continuation),
+    { ...resumeOnQuit, sourceCommandId: 'agent:zcode:turn:' + commands.get('delayed'), historyEpoch: 'log' });
+  assert.equal(runs['agent:zcode:thread:matching'].continuation.sourceCommandId, 'agent:zcode:turn:' + commands.get('matching'));
+});
+
+for (const scenario of ['matching header', 'corrected command', 'conflicting header', 'header corrected after prompt', 'completion with first prompt']) {
+  test('quit after a timed-out ZCode send and late ' + scenario, async t => {
+    const { ZCodeConnection, threadId } = require('../zcode.cjs');
+    const { f, adapter, stops, start } = await timedOutZCode(t);
+    const zcode = new ZCodeConnection();
+    zcode.on('notification', message => adapter.emit('notification', message));
+    const runtime = { cwd: fs.realpathSync(f.directory), reviews: new Map() };
+    const nativeId = threadId(runtime.cwd, 'chat'), id = pool.agentId('zcode', 'thread', nativeId);
+    const commandId = await start(nativeId);
+    const header = { kind: 'turnHeader', rowId: 1, turnId: 1, state: 'running' };
+    const prompt = { kind: 'userInput', rowId: 2, turnId: 1, text: 'Ask', sourceCommandId: commandId };
+    let previous;
+    const project = (...rows) => {
+      const state = { sessionId: 'chat', seq: (previous?.seq || 0) + 1, logEpoch: 'log', rows: { window: rows }, control: { phase: 'running' } };
+      zcode.project(runtime, state, previous);
+      previous = state;
+    };
+    const matches = scenario === 'matching header' || scenario === 'corrected command';
+    project(scenario === 'corrected command' ? { ...header, sourceCommandId: 'native-queue' } : header);
+    if (scenario === 'header corrected after prompt') project(header, prompt);
+    if (matches) project({ ...header, sourceCommandId: commandId });
+    else if (scenario === 'completion with first prompt') project({ ...header, state: 'completedSuccess' }, prompt);
+    else project({ ...header, sourceCommandId: 'native-queue' }, prompt);
+    f.quit();
+    await new Promise(resolve => setImmediate(resolve));
+    const run = f.request('preferences').activeRuns?.['access:local']?.[id];
+    assert.equal(stops.length, matches ? 1 : 0);
+    if (matches) assert.equal(run.continuation.sourceCommandId, pool.agentId('zcode', 'turn', commandId));
+    else assert.equal(run?.continuation, undefined);
+    if (scenario === 'completion with first prompt') {
+      assert.equal(run, undefined);
+      assert.equal(adapter.disconnects, 1);
+    }
+  });
+}
+
+test('a successful ZCode send cannot override a conflicting turn header on quit', async t => {
+  const { f, adapter, stops, resumeOnQuit } = await timedOutZCode(t);
+  const call = adapter.call;
+  adapter.call = async (method, params) => {
+    if (method !== 'turn/start') return call(method, params);
+    const { threadId, commandId } = params;
+    const turn = { id: 'running', status: 'inProgress', historyEpoch: 'log' };
+    adapter.emit('notification', { method: 'turn/started', params: { threadId, turn } });
+    adapter.emit('notification', { method: 'turn/commandUpdated', params: { threadId, turn: { ...turn, sourceCommandId: 'native-queue' } } });
+    return { turn: { ...turn, sourceCommandId: commandId } };
+  };
+  const threadId = 'agent:zcode:thread:chat';
+  await f.request('rpc', 'turn/start', { threadId, input: [] }, { resumeOnQuit });
+  f.quit();
+  assert.deepEqual(stops, []);
+  assert.equal(adapter.disconnects, 1);
+  assert.equal(f.request('preferences').activeRuns['access:local'][threadId].continuation, undefined);
+});
+
+test('a ZCode ownership correction during quit revokes the saved continuation', async t => {
+  const { f, adapter, start } = await timedOutZCode(t);
+  const emit = (method, threadId, sourceCommandId, status) => adapter.emit('notification', {
+    method, params: { threadId, turn: { id: threadId, historyEpoch: 'log', sourceCommandId, status } }
+  });
+  for (const id of ['updated', 'terminal']) emit('turn/started', id, await start(id), 'inProgress');
+  adapter.call = async method => { assert.equal(method, 'turn/interrupt'); return {}; };
+  f.quit();
+  const saved = id => f.request('preferences').activeRuns?.['access:local']?.['agent:zcode:thread:' + id]?.continuation;
+  assert.ok(saved('updated'));
+  emit('turn/commandUpdated', 'updated', 'native-queue');
+  assert.equal(saved('updated'), undefined);
+  assert.ok(saved('terminal'));
+  for (const id of ['updated', 'terminal']) emit('turn/completed', id, 'native-queue', 'interrupted');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved('updated'), undefined);
+  assert.equal(saved('terminal'), undefined);
+  assert.equal(adapter.disconnects, 1);
+});
+
+for (const order of ['before', 'after']) test('manual ZCode stop ' + order + ' interruption releases an unanswered quit request', async t => {
+  const { f, adapter, start } = await timedOutZCode(t);
+  const sourceCommandId = await start('chat');
+  adapter.emit('notification', { method: 'turn/started', params: { threadId: 'chat', turn: { id: 'run', historyEpoch: 'log', sourceCommandId } } });
+  const complete = () => adapter.emit('notification', { method: 'turn/completed', params: { threadId: 'chat', turn: { id: 'run', status: 'interrupted' } } });
+  adapter.call = async (method, params) => {
+    assert.equal(method, 'turn/interrupt');
+    if (params.expectedRun) return new Promise(() => {});
+    return {};
+  };
+  f.quit();
+  if (order === 'after') complete();
+  await f.request('rpc', 'turn/interrupt', { threadId: 'agent:zcode:thread:chat', turnId: 'agent:zcode:turn:run' });
+  if (order === 'before') {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(adapter.disconnects, 0);
+    complete();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter.disconnects, 1);
+  assert.equal(f.request('preferences').activeRuns, undefined);
+});
+
+test('quit waits for ZCode stop replies when interruption arrives first', async t => {
+  const { f, adapter, start } = await timedOutZCode(t);
+  const replies = new Map();
+  for (const threadId of ['accepted', 'refused']) {
+    const sourceCommandId = await start(threadId);
+    adapter.emit('notification', { method: 'turn/started', params: { threadId, turn: { id: threadId, historyEpoch: 'log', sourceCommandId } } });
+    replies.set(threadId, Promise.withResolvers());
+  }
+  adapter.call = (method, { threadId, turnId }) => {
+    assert.equal(method, 'turn/interrupt');
+    adapter.emit('notification', { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } });
+    return replies.get(threadId).promise;
+  };
+  f.quit();
+  replies.get('accepted').resolve({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter.disconnects, 0);
+  replies.get('refused').resolve({ skipped: true });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter.disconnects, 1);
+  const restarted = await fixture(t, undefined, ['codex', 'zcode'], f.request('preferences'));
+  const result = await restarted.request('connect', { mode: 'local', localCwd: f.directory });
+  assert.deepEqual(Array.from(result.continuations, run => run.threadId), ['agent:zcode:thread:accepted']);
+});
+
+for (const scenario of [
+  'changed command', 'reset history', 'replacement execution', 'unknown execution owner', 'missing execution', 'missing execution ID',
+  'matching owner', 'matching prompt', 'matching second execution', 'noop', 'stale', 'rejected'
+]) {
+  test('ZCode rechecks ownership before stopping on quit with ' + scenario, async t => {
+    const { ZCodeConnection, threadId } = require('../zcode.cjs');
+    const { f, adapter, start } = await timedOutZCode(t);
+    const zcode = new ZCodeConnection(), stops = [];
+    const cwd = fs.realpathSync(f.directory), nativeId = threadId(cwd, 'chat');
+    const sourceCommandId = await start(nativeId);
+    const header = { kind: 'turnHeader', rowId: 1, turnId: 1, state: 'running', sourceCommandId };
+    const work = { foregroundExecutionId: 'original', sourceCommandId };
+    const state = { sessionId: 'chat', seq: 1, logEpoch: 'log', rows: { window: [header] }, control: { phase: 'running', activeWorks: [work] } };
+    const subscribed = Promise.withResolvers(), resume = Promise.withResolvers();
+    const runtime = {
+      cwd, reviews: new Map(),
+      async subscribe() { subscribed.resolve(); await resume.promise; return { state }; },
+      async command(session, type, payload) {
+        stops.push([type, payload.expectedForegroundExecutionId]);
+        if (['stale', 'rejected'].includes(scenario)) throw Object.assign(new Error(scenario), { nativeStatus: scenario });
+        return { status: scenario === 'noop' ? 'noop' : 'accepted' };
+      }
+    };
+    zcode.ready = true;
+    zcode.target = async () => ({ cwd, sessionId: 'chat' });
+    zcode.runtime = async () => runtime;
+    zcode.on('notification', message => adapter.emit('notification', message));
+    adapter.call = (method, params) => zcode.call(method, params);
+    zcode.project(runtime, state, null);
+    if (scenario === 'reset history') state.logEpoch = 'new-log';
+    f.quit();
+    await subscribed.promise;
+    if (scenario === 'changed command') header.sourceCommandId = 'replacement';
+    if (scenario === 'replacement execution') state.control.activeWorks = [{ foregroundExecutionId: 'other', sourceCommandId: 'replacement' }];
+    if (scenario === 'unknown execution owner') state.control.activeWorks = [{ foregroundExecutionId: 'other' }];
+    if (scenario === 'missing execution') state.control.activeWorks = [];
+    if (scenario === 'missing execution ID') state.control.activeWorks = [{ sourceCommandId }];
+    if (scenario === 'matching second execution') state.control.activeWorks.unshift({ foregroundExecutionId: 'other', sourceCommandId: 'other' });
+    if (scenario === 'matching prompt') {
+      delete header.sourceCommandId;
+      state.rows.window.push({ kind: 'userInput', rowId: 2, turnId: 1, sourceCommandId, text: 'Ask' });
+    }
+    resume.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    const matching = scenario.startsWith('matching');
+    const refused = ['noop', 'stale', 'rejected'].includes(scenario);
+    assert.deepEqual(stops, matching || refused ? [['stop', 'original']] : []);
+    const id = pool.agentId('zcode', 'thread', nativeId);
+    assert.equal(Boolean(f.request('preferences').activeRuns?.['access:local']?.[id]?.continuation), matching);
+    if (matching) adapter.emit('notification', { method: 'turn/completed', params: { threadId: nativeId, turn: { id: zcode.turns(nativeId, [header])[0].id, status: 'interrupted' } } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(adapter.disconnects, 1);
+  });
+}
+
+test('quit waits for dispatched starts, interrupts late confirmations once and blocks native queue sends', async t => {
+  const f = await fixture(t);
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const adapter = f.adapters.get('codex'), stops = [];
+  let release;
+  adapter.call = async (method, { threadId, turnId }) => {
+    if (method === 'turn/start') {
+      await new Promise(resolve => { release = resolve; });
+      const turn = { id: 'late-turn', status: 'inProgress' };
+      adapter.emit('notification', { method: 'turn/started', params: { threadId, turn } });
+      return { turn: { ...turn, sourceCommandId: 'original', historyEpoch: 'log' } };
+    }
+    if (method === 'turn/interrupt') {
+      stops.push(turnId);
+      adapter.emit('notification', { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } });
+    }
+    return {};
+  };
+  const resumeOnQuit = { cwd: f.directory, sandbox: 'workspace-write' };
+  const sent = f.request('rpc', 'turn/start', { threadId: 'late', input: [] }, { resumeOnQuit });
+  await new Promise(resolve => setImmediate(resolve));
+  f.quit();
+  for (const method of ['queue/sendNow', 'queue/resume']) {
+    await assert.rejects(f.request('rpc', method, { threadId: 'late' }), /application is closing/);
+  }
+  assert.equal(adapter.disconnects, 0);
+  release();
+  await sent;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(stops, ['late-turn']);
+  assert.equal(adapter.disconnects, 1);
+  assert.deepEqual(structuredClone(f.request('preferences').activeRuns['access:local'].late.continuation),
+    { ...resumeOnQuit, sourceCommandId: 'original', historyEpoch: 'log' });
+});
+
+test('quit releases a pending history reservation without dispatching a late send', async t => {
+  const f = await fixture(t);
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const adapter = f.adapters.get('codex'), calls = [];
+  adapter.call = async (method, { threadId }) => {
+    calls.push([method, threadId]);
+    const turn = { id: 'running-turn', status: 'inProgress' };
+    if (method === 'turn/start') adapter.emit('notification', { method: 'turn/started', params: { threadId, turn } });
+    return { turn };
+  };
+  const start = threadId => f.request('rpc', 'turn/start', { threadId, input: [] }, { resumeOnQuit: { cwd: f.directory, sandbox: 'workspace-write' } });
+  await start('running');
+  const reservation = {}, released = [];
+  let release;
+  f.conversations.history.begin = () => new Promise(resolve => { release = resolve; });
+  f.conversations.history.end = async (id, value) => released.push([id, value]);
+  const late = start('late');
+  f.quit();
+  release(reservation);
+  await assert.rejects(late, /application is closing/);
+  adapter.emit('notification', { method: 'turn/completed', params: { threadId: 'running', turn: { id: 'running-turn', status: 'interrupted' } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(released, [['late', reservation]]);
+  assert.deepEqual(calls, [['turn/start', 'running'], ['turn/interrupt', 'running']]);
+});
+
+test('clean quit interrupts only running local sends and offers each continuation once', async t => {
+  const f = await fixture(t);
+  const options = { mode: 'local', localCwd: f.directory };
+  await f.request('connect', options);
+  const adapter = f.adapters.get('codex'), stops = [];
+  const complete = (threadId, status) => adapter.emit('notification', {
+    method: 'turn/completed', params: { threadId, turn: { id: threadId + '-turn', status } }
+  });
+  adapter.call = async (method, { threadId, turnId }) => {
+    if (method === 'turn/start') {
+      const turn = { id: threadId + '-turn', status: 'inProgress' };
+      adapter.emit('notification', { method: 'turn/started', params: { threadId, turn } });
+      return { turn };
+    }
+    if (method === 'turn/interrupt') {
+      stops.push(turnId);
+      if (!['manual', 'stopping'].includes(threadId)) complete(threadId, threadId === 'race' ? 'completed' : 'interrupted');
+      if (threadId === 'running') complete(threadId, 'interrupted');
+    }
+    return {};
+  };
+  const resumeOnQuit = { cwd: f.directory, sandbox: 'workspace-write', model: 'saved-model', effort: 'high' };
+  for (const threadId of ['running', 'manual', 'done', 'race', 'workflow', 'stopping']) {
+    await f.request('rpc', 'turn/start', { threadId, input: [{ type: 'text', text: 'private input' }] }, threadId === 'workflow' ? {} : { resumeOnQuit });
+  }
+  complete('done', 'completed');
+  await f.request('rpc', 'turn/interrupt', { threadId: 'manual', turnId: 'manual-turn' });
+  const saved = () => JSON.parse(fs.readFileSync(path.join(f.directory, 'preferences.json'), 'utf8'));
+  assert.equal(saved().activeRuns['access:local'].running.continuation, undefined);
+  f.quit();
+  assert.deepEqual(stops, ['manual-turn', 'running-turn', 'race-turn', 'stopping-turn']);
+  await f.request('rpc', 'turn/interrupt', { threadId: 'stopping', turnId: 'stopping-turn' });
+  complete('stopping', 'interrupted');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter.disconnects, 1);
+  assert.ok(!JSON.stringify(saved()).includes('private input'));
+  const restarted = await fixture(t, undefined, ['codex'], saved());
+  const result = await restarted.request('connect', options);
+  assert.deepEqual(structuredClone(result.continuations), [{ machine: 'access:local', threadId: 'running', turnId: 'running-turn', provider: 'codex', continuation: resumeOnQuit }]);
+  assert.equal(restarted.request('preferences').activeRuns, undefined);
+  assert.equal((await restarted.request('connect', options)).continuations?.length || 0, 0);
+});
+
 test('accepted RPC run results are durable while early completions and shared servers cannot create restart false positives', async t => {
   const f = await fixture(t);
   await f.request('connect', { mode: 'local', localCwd: f.directory });
@@ -666,6 +1128,80 @@ test('providers without native archive support use a durable app archive and kee
   f.connection.session = {}; releaseRefresh();
   await assert.rejects(stale, /Conversation connection changed/);
   assert.equal(calls.length, beforeStale);
+});
+
+for (const known of [true, false]) test(`a move with sync off resumes in a ${known ? 'known' : 'newly listed'} project after re-enabling sync`, async t => {
+  const f = await fixture(t);
+  f.conversations.tick = async () => {};
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const { shared, sync } = f.conversations, machine = 'access:local', id = 'moved-chat';
+  f.conversations.history.verify = async () => {};
+  sync.soon = () => {};
+  sync.load();
+  const root = path.join(f.directory, 'new');
+  for (const [project, folder] of [['old', f.directory], ['new', root]]) {
+    if (!known && project === 'new') continue;
+    sync.state.bindings[JSON.stringify([machine, project])] = { id: project, nativeId: project, root: folder, provider: 'codex' };
+  }
+  sync.state.entries[stateKey('thread', machine, id)] = { kind: 'thread', machine, id, value: { id, project: 'old', provider: 'codex' }, revision: 1 };
+  sync.save();
+  let resumed;
+  f.adapters.get('codex').call = async (method, params) => {
+    if (method === 'project/list') return { data: [{ id: 'new', name: 'New', roots: [{ path: root }] }], nextCursor: null };
+    if (method === 'thread/resume') resumed = params;
+    return {};
+  };
+  assert.equal(shared.enabled, false);
+  await f.request('rpc', 'project/list', {});
+  assert.equal(sync.state.pending.length, 0);
+  await f.request('rpc', 'thread/metadata/update', { threadId: id, projectId: 'new' });
+  shared.state.options.enabled = true;
+  await f.request('rpc', 'thread/resume', { threadId: id, cwd: f.directory });
+  assert.equal(resumed.cwd, root);
+  assert.deepEqual([...resumed.runtimeWorkspaceRoots], [root]);
+});
+
+test('shared list RPC honors combined cursors for native and unmapped project conversations', async t => {
+  const f = await fixture(t);
+  f.conversations.tick = async () => {};
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const { shared, sync } = f.conversations, machine = 'access:local';
+  Object.defineProperty(shared, 'enabled', { value: true });
+  sync.load();
+  const rows = Array.from({ length: 5 }, (_, index) => {
+    const id = `chat-${index}`, value = { id, name: id, preview: '', createdAt: 100 - index, updatedAt: 100 - index, provider: 'codex', project: null };
+    sync.state.entries[stateKey('thread', machine, id)] = { kind: 'thread', machine, id, value, revision: 1 };
+    return { ...value, projectId: null, cwd: f.directory, status: { type: 'idle' } };
+  });
+  const unmapped = 'unmapped-project';
+  sync.state.entries[stateKey('project', machine, unmapped)] = { kind: 'project', machine, id: unmapped, value: { name: 'Unmapped project', provider: 'codex' }, revision: 1 };
+  for (let index = 0; index < 3; index++) {
+    const id = `unmapped-chat-${index}`, value = { id, name: id, preview: '', createdAt: 100 - index, updatedAt: 100 - index, provider: 'codex', project: unmapped };
+    sync.state.entries[stateKey('thread', machine, id)] = { kind: 'thread', machine, id, value, revision: 1 };
+  }
+  let nativeCalls = 0;
+  f.adapters.get('codex').call = async (method, params) => {
+    assert.equal(method, 'thread/list'); nativeCalls++;
+    const offset = Number(params.cursor || 0), end = offset + params.limit;
+    return { data: rows.slice(offset, end), nextCursor: end < rows.length ? String(end) : null };
+  };
+  const query = { projectId: null, limit: 2, sortKey: 'updated_at' };
+  const first = await f.request('rpc', 'thread/list', query);
+  const second = await f.request('rpc', 'thread/list', { ...query, cursor: first.nextCursor });
+  assert.deepEqual(first.data.map(thread => thread.id), ['chat-0', 'chat-1']);
+  assert.deepEqual(second.data.map(thread => thread.id), ['chat-2', 'chat-3']);
+  assert.equal(nativeCalls, 2); assert.ok(second.data.every(thread => thread.status.type === 'idle'));
+  const projectQuery = { ...query, projectId: `sync-project:${unmapped}` };
+  const unknownFirst = await f.request('rpc', 'thread/list', projectQuery);
+  const unknownSecond = await f.request('rpc', 'thread/list', { ...projectQuery, cursor: unknownFirst.nextCursor });
+  assert.deepEqual(unknownFirst.data.map(thread => thread.id), ['unmapped-chat-0', 'unmapped-chat-1']);
+  assert.deepEqual(unknownSecond.data.map(thread => thread.id), ['unmapped-chat-2']);
+  assert.ok(unknownFirst.data.every(thread => thread.needsFolder && thread.catalogOnly));
+  assert.equal(unknownSecond.nextCursor, null); assert.equal(nativeCalls, 2);
+  f.adapters.get('codex').call = async () => {
+    throw Object.assign(new Error('Conversation list expired. Refresh the list.'), { code: 'CONVERSATION_LIST_EXPIRED' });
+  };
+  await assert.rejects(f.request('rpc', 'thread/list', query), { code: 'CONVERSATION_LIST_EXPIRED' });
 });
 
 test('archiving a missing local chat saves its shared tombstone without loading history or hiding native permission failures', async t => {

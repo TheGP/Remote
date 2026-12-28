@@ -3,6 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { stateKey, hash, blobGraceMs } = require('./sync-state.cjs');
+const { normalizeShortcuts } = require('./preferences.cjs');
 const { writePrivate } = require('./shared-schedules.cjs');
 
 const sharedValue = (kind, value) => kind === 'draft' && value?.inheritEffort === true && value.effort !== ''
@@ -10,29 +11,108 @@ const sharedValue = (kind, value) => kind === 'draft' && value?.inheritEffort ==
   : value;
 const sameSharedValue = (kind, left, right) => isDeepStrictEqual(sharedValue(kind, left), sharedValue(kind, right));
 
+function sameThreadContent(left, right) {
+  return left && right && left.updatedAt === right.updatedAt && left.preview === right.preview
+    && isDeepStrictEqual({ ...left, project: right.project, name: right.name }, right);
+}
+
+function canAdvanceThread(op, previous, entry) {
+  return previous && entry?.value && previous.revision < entry.revision && op.observedThreadRevision === previous.revision
+    && (op.value?.updatedAt > entry.value.updatedAt || sameThreadContent(previous.value, entry.value));
+}
+
+function advanceThread(op, previous, entry) {
+  op.observedThreadRevision = entry.revision;
+  if (!op.localThread?.moved) op.value.project = entry.value.project;
+  if (entry.previousName === (op.value.name ?? '') && op.value.name !== entry.value.name) op.staleThreadName = entry.previousName;
+  if (entry.manualName || previous.name !== entry.value.name || op.staleThreadName !== undefined || !op.value.name) {
+    op.value.name = entry.value.name;
+  }
+}
+
+function legacyCursor(state, cursor) {
+  for (const failure of Object.values(state.applyErrors || {})) {
+    if (Number.isSafeInteger(failure.revision)) cursor = Math.min(cursor, Math.max(0, failure.revision - 1));
+  }
+  return cursor;
+}
+
+function diskState(state) {
+  const pullCursor = Math.max(state.cursor, state.pullCursor || 0), cursor = legacyCursor(state, pullCursor);
+  // Older builds must pull failed records again; newer builds retry them separately.
+  if (cursor < pullCursor) return { ...state, cursor, pullCursor };
+  if (state.pullCursor === undefined) return state;
+  const saved = { ...state, cursor };
+  delete saved.pullCursor;
+  return saved;
+}
+
 class ConversationSync {
-  constructor({ directory, shared, apply, applyShortcutMove, changed = () => {}, log = () => {} }) {
-    Object.assign(this, { directory, shared, apply, applyShortcutMove, changed, log });
+  constructor({ directory, shared, apply, replay, applyShortcutMove, legacyDraftApplied, changed = () => {}, log = () => {} }) {
+    Object.assign(this, { directory, shared, apply, replay, applyShortcutMove, legacyDraftApplied, changed, log });
     this.namespace = null; this.running = false; this.error = null;
+    this.snapshotWrites = new Map(); this.syncWrites = new Map(); this.writeSequence = 0;
+    this.resolutions = new Set();
+    this.applyRetries = new Map();
+    this.applyErrorsDirty = false;
+    this.applySuccesses = new WeakMap(); this.applySequence = 0;
+    this.threadMetadataClock = 0;
+    this.threadMetadataFloor = 0;
+    this.threadMetadataVersions = new Map();
   }
   load() {
     if (this.namespace === this.shared.key) return;
-    if (this.state?.pending.length) throw new Error('Finish syncing conversation changes before choosing another server or folder.');
+    if (this.state?.pending.some(op => !this.awaitingThreadCatalog(op))) throw new Error('Finish syncing conversation changes before choosing another server or folder.');
+    if (this.state && (this.dirty || this.applyErrorsDirty || this.snapshotWrites.has(this.file))) this.save();
+    const file = path.join(this.directory, hash(this.shared.key) + '.json');
+    const state = this.readState(file);
+    const savedCursor = state.cursor;
+    state.cursor = Math.max(state.cursor, state.pullCursor || 0);
+    delete state.pullCursor;
     this.namespace = this.shared.key;
-    this.file = path.join(this.directory, hash(this.namespace) + '.json');
-    this.state = { version: 1, cursor: 0, entries: {}, pending: [], conflicts: {}, bindings: {}, seeded: false };
-    try {
-      const value = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      if (value.version !== 1 || !Array.isArray(value.pending) || !value.entries || !value.conflicts || !value.bindings) throw new Error('Invalid saved conversation sync state.');
-      this.state = value;
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    delete this.state.blobs;
-    try {
-      const outbox = JSON.parse(fs.readFileSync(this.file + '.outbox', 'utf8'));
-      if (!Number.isSafeInteger(outbox.sequence) || !Array.isArray(outbox.pending) || !outbox.conflicts) throw new Error('Invalid saved conversation outbox.');
-      if (outbox.sequence > (this.state.sequence || 0)) Object.assign(this.state, outbox);
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    this.file = file;
+    this.state = state;
+    this.applyRetries.clear();
+    this.threadMetadataVersions.clear();
+    this.threadMetadataFloor = ++this.threadMetadataClock;
+    // Migrate failed records that older builds stored as observed revisions.
+    let migrated = false;
+    for (const [key, failure] of Object.entries(state.applyErrors || {})) {
+      const entry = state.entries[key];
+      if (entry?.revision === failure.revision) {
+        const replayed = savedCursor >= entry.revision && failure.entry && isDeepStrictEqual(entry, failure.entry)
+          && !state.conflicts[key] && !state.pending.some(op => op.key === key)
+          && (entry.kind !== 'draft' || !entry.value || this.legacyDraftApplied?.(entry));
+        if (replayed) delete state.applyErrors[key];
+        else { failure.entry ||= entry; delete state.entries[key]; }
+        migrated = true;
+      } else if (entry?.revision > failure.revision || !failure.entry) {
+        delete state.applyErrors[key];
+        migrated = true;
+      }
+    }
+    for (const key of Object.keys(state.bindings)) {
+      const [machine, id] = JSON.parse(key);
+      const project = this.receivedEntry(stateKey('project', machine, id));
+      if (project?.mergedInto && this.moveMergedBinding(project)) migrated = true;
+    }
+    if (migrated || savedCursor !== legacyCursor(state, state.cursor)) { this.markApplyErrorsDirty(); this.save(); }
     if (this.normalizeQueue()) this.savePending();
+  }
+  readState(file) {
+    let state = { version: 1, cursor: 0, entries: {}, pending: [], conflicts: {}, bindings: {}, seeded: false };
+    try {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (value.version !== 1 || !Array.isArray(value.pending) || !value.entries || !value.conflicts || !value.bindings) throw new Error('Invalid saved conversation sync state.');
+      state = value;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    delete state.blobs;
+    try {
+      const outbox = JSON.parse(fs.readFileSync(file + '.outbox', 'utf8'));
+      if (!Number.isSafeInteger(outbox.sequence) || !Array.isArray(outbox.pending) || !outbox.conflicts) throw new Error('Invalid saved conversation outbox.');
+      if (outbox.sequence > (state.sequence || 0)) Object.assign(state, outbox);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return state;
   }
   normalizeQueue() {
     const before = JSON.stringify(this.state.pending), ids = new Map(), roots = new Map();
@@ -77,7 +157,7 @@ class ConversationSync {
       delete op.invalid;
       if (op.kind !== 'draft' || op.value?.inheritEffort !== true || op.sent) return true;
       const base = this.state.entries[op.key];
-      if (!op.parent && !parents.has(op.opId) && !op.stale && !this.state.conflicts[op.key]
+      if (!op.parent && !parents.has(op.opId) && !op.stale && !this.state.conflicts[op.key] && !this.state.applyErrors?.[op.key]
           && base?.revision === op.base && sameSharedValue(op.kind, op.value, base?.value)) return false;
       op.value = sharedValue(op.kind, op.value);
       return true;
@@ -85,21 +165,83 @@ class ConversationSync {
     return before !== JSON.stringify(this.state.pending);
   }
   queueErrors() {
-    this.load(); return this.state.pending.filter(op => op.invalid || op.error).map(op => ({ key: op.key, kind: op.kind, machine: op.machine, id: op.id, message: op.invalid || op.error }));
+    this.load();
+    const pending = this.state.pending.filter(op => op.invalid || op.error).map(op => ({ key: op.key, kind: op.kind, machine: op.machine, id: op.id, message: op.invalid || op.error }));
+    const incoming = Object.entries(this.state.applyErrors || {}).flatMap(([key, failure]) => {
+      const entry = failure.entry;
+      return entry ? [{ key, kind: entry.kind, machine: entry.machine, id: entry.id, message: failure.message }] : [];
+    });
+    return [...pending, ...incoming];
   }
   retry(key) {
+    this.checkOpen();
     this.load();
-    for (const op of this.state.pending) if (op.key === key) { delete op.error; delete op.retryable; delete op.retryAt; }
-    this.normalizeQueue(); this.savePending(); this.changed(); this.soon(); return this.queueErrors();
+    const pending = this.state.pending.filter(op => op.key === key);
+    for (const op of pending) { delete op.error; delete op.retryable; delete op.retryAt; }
+    this.applyRetries.delete(key);
+    if (this.normalizeQueue() || pending.length) this.savePending();
+    this.changed(); this.soon(); return this.queueErrors();
   }
-  save(state = this.state, file = this.file) {
+  startSave(state, file) {
     if (state === this.state) this.dirty = true;
     state.sequence = (state.sequence || 0) + 1;
-    writePrivate(file, state);
-    if (state === this.state) this.dirty = false;
-    try { fs.unlinkSync(file + '.outbox'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const write = { id: ++this.writeSequence, state, file, sequence: state.sequence };
+    if (state === this.state) this.latestSave = write;
+    return write;
+  }
+  finishSave(write) {
+    // An edit captured during the write may have persisted a newer outbox.
+    if (write.state.sequence !== write.sequence || write.file === this.file && write.state !== this.state) return;
+    if (this.latestSave === write && write.state === this.state) {
+      this.dirty = false; this.applyErrorsDirty = false;
+    }
+    try { fs.unlinkSync(write.file + '.outbox'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  save(state = this.state, file = this.file) {
+    this.checkOpen();
+    const write = this.startSave(state, file);
+    const marker = { id: write.id };
+    this.syncWrites.set(file, marker);
+    try { writePrivate(file, diskState(state)); }
+    catch (error) { marker.error = error; throw error; }
+    this.finishSave(write);
+  }
+  saveAsync() {
+    const { state, file } = this;
+    this.checkState(state, this.namespace);
+    const write = this.startSave(state, file), json = JSON.stringify(diskState(state));
+    const superseded = () => {
+      const newer = this.syncWrites.get(file);
+      if (!newer || newer.id < write.id) { this.checkOpen(); return false; }
+      if (newer.error) throw newer.error;
+      return true;
+    };
+    const persist = async () => {
+      if (superseded()) return;
+      const temp = `${file}.${randomUUID()}.tmp`;
+      try {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        const handle = await fs.promises.open(temp, 'wx', 0o600);
+        try { await handle.writeFile(json); await handle.sync(); } finally { await handle.close(); }
+        if (superseded()) return;
+        fs.renameSync(temp, file);
+        if (process.platform !== 'win32') {
+          const directory = await fs.promises.open(path.dirname(file), 'r');
+          try { await directory.sync(); } finally { await directory.close(); }
+        }
+        if (!superseded()) this.finishSave(write);
+      } finally { await fs.promises.rm(temp, { force: true }); }
+    };
+    const previous = this.snapshotWrites.get(file);
+    const queued = {};
+    queued.promise = (previous ? previous.promise.catch(() => {}).then(persist) : persist()).finally(() => {
+      if (this.snapshotWrites.get(file) === queued) this.snapshotWrites.delete(file);
+    });
+    this.snapshotWrites.set(file, queued);
+    return queued.promise;
   }
   savePending(pending = this.state.pending) {
+    this.checkOpen();
     const dirty = this.dirty;
     this.dirty = true; this.state.sequence = (this.state.sequence || 0) + 1;
     const outbox = this.file + '.outbox';
@@ -115,29 +257,147 @@ class ConversationSync {
     }
     this.dirty = dirty;
   }
-  pending() { this.load(); return this.state.pending.length > 0; }
+  pending({ excludeWaitingTitles = false } = {}) {
+    this.load();
+    return this.state.pending.some(op => !excludeWaitingTitles || !this.awaitingThreadCatalog(op));
+  }
+  awaitingThreadCatalog(op) {
+    return op.kind === 'threadName' && !op.value?.id && !this.receivedEntry(op.key)?.value;
+  }
+  receivedEntry(key) {
+    const entry = this.state?.entries[key], failed = this.state?.applyErrors?.[key]?.entry;
+    return failed && (!entry || failed.revision >= entry.revision) ? failed : entry;
+  }
+  mergedProject(machine, id, revision = 0) {
+    for (;;) {
+      const project = this.receivedEntry(stateKey('project', machine, id));
+      if (!project?.mergedInto || project.revision <= revision) return id;
+      id = project.mergedInto;
+      revision = project.revision;
+    }
+  }
+  moveMergedBinding({ machine, id, mergedInto, revision }) {
+    const { bindings } = this.state, key = JSON.stringify([machine, id]);
+    const binding = bindings[key];
+    if (!binding) return false;
+    const target = this.mergedProject(machine, mergedInto), destination = JSON.stringify([machine, target]);
+    const current = bindings[destination];
+    // Flattened redirects can arrive together. Prefer an explicit folder, then the latest source.
+    const inherited = binding.inherited || { id, revision };
+    if (current) {
+      if (!current.inherited || current.inherited.revision >= inherited.revision) return false;
+      const { inherited: displaced, ...folder } = current;
+      bindings[JSON.stringify([machine, displaced.id])] = { ...folder, id: displaced.id };
+    }
+    bindings[destination] = { ...binding, id: target, inherited };
+    delete bindings[key];
+    return true;
+  }
+  finishProjectMerge(op, entry) {
+    const { bindings } = this.state;
+    const key = id => JSON.stringify([op.machine, id]);
+    const binding = bindings[key(op.value.target)] || Object.values(bindings).find(item =>
+      item.mergeSource === op.id && item.mergeSteps?.[0]?.id === op.value.target && bindings[key(item.id)] === item);
+    if (binding?.mergeSource !== op.id) return;
+    const { mergeSource, replaced, mergeSteps = [], ...folder } = binding;
+    if (binding.id === entry.mergedInto) {
+      bindings[key(binding.id)] = folder;
+      return;
+    }
+    const index = mergeSteps.findIndex(step => step.id === entry.mergedInto);
+    if (index >= 0) {
+      binding.mergeSource = entry.mergedInto;
+      binding.mergeSteps = mergeSteps.slice(index + 1);
+      return;
+    }
+    // A competing merge won. Restore the displaced folders before following it.
+    if (replaced) bindings[key(binding.id)] = replaced;
+    else delete bindings[key(binding.id)];
+    for (const step of mergeSteps) if (step.replaced) bindings[key(step.id)] = step.replaced;
+    bindings[key(mergeSource)] = { ...folder, id: mergeSource };
+  }
+  receivedEntries() {
+    const entries = Object.values(this.state.entries);
+    const failures = this.state.applyErrors;
+    if (!failures || !Object.keys(failures).length) return entries;
+    return entries.map(entry => this.receivedEntry(entry.key)).concat(Object.values(failures).map(failure => failure.entry).filter(entry => entry && !this.state.entries[entry.key]));
+  }
+  otherMessagePinSources(keys) {
+    const sources = new Map();
+    let names;
+    try { names = fs.readdirSync(this.directory); } catch (error) { if (error.code === 'ENOENT') return sources; throw error; }
+    const files = new Set(names.filter(name => /^[a-f0-9]{64}\.json(?:\.outbox)?$/.test(name)).map(name => name.replace(/\.outbox$/, '')));
+    for (const name of files) {
+      const file = path.join(this.directory, name);
+      if (file === this.file) continue;
+      const state = this.readState(file);
+      const pending = new Map(state.pending.filter(op => keys.has(op.key)).map(op => [op.key, op]));
+      for (const key of keys) {
+        const entry = state.entries[key], failed = state.applyErrors?.[key]?.entry;
+        const latest = failed && (!entry || failed.revision >= entry.revision) ? failed : entry;
+        const value = (pending.get(key) || latest)?.value;
+        if (!value) continue;
+        if (!sources.has(key)) sources.set(key, []);
+        sources.get(key).push({ namespace: name.slice(0, 64), value });
+      }
+    }
+    return sources;
+  }
+  pinSourceLookup(entries) {
+    const keys = new Set(entries.filter(entry => entry?.kind === 'messagePin').map(entry => entry.key));
+    let sources, failure;
+    return () => {
+      if (failure) throw failure;
+      try { return sources ??= this.otherMessagePinSources(keys); }
+      catch (error) { failure = error; throw error; }
+    };
+  }
   entries(kind, machine) {
-    this.load(); return Object.values(this.state.entries).filter(entry => entry.kind === kind && (!machine || entry.machine === machine) && entry.value !== null);
+    this.load(); return this.receivedEntries().filter(entry => entry.kind === kind && (!machine || entry.machine === machine) && entry.value !== null);
   }
   canCapture() {
     this.load();
     return this.shared.enabled || fs.existsSync(this.file) || fs.existsSync(this.file + '.outbox');
   }
-  capture(kind, machine, id, value, seed = false, observedTurn, stale = false, { localShortcutMove = false } = {}) {
+  markThreadMetadata(key) {
+    this.threadMetadataVersions.set(key, ++this.threadMetadataClock);
+  }
+  threadValue(key, pending) {
+    const received = this.receivedEntry(key)?.value;
+    if (!pending || received === null) return received;
+    if (pending.kind !== 'threadName') return pending.value;
+    const writes = this.state.pending.findLast(op => op.kind === 'thread' && op.key === key);
+    const value = writes ? writes.value : received ?? (pending.value.id ? pending.value : undefined);
+    return value && { ...value, name: pending.value.name };
+  }
+  capture(kind, machine, id, value, seed = false, observedTurn, stale = false, { localShortcutMove = false, removedWorkflowIds = [], operationId, observedThread = false, localThread } = {}) {
+    this.checkOpen();
     if (!this.canCapture()) return;
     this.load();
     const key = stateKey(kind, machine, id), current = this.state.entries[key];
-    const pending = localShortcutMove ? this.state.pending.slice() : this.state.pending;
+    const pending = localShortcutMove || operationId ? this.state.pending.slice() : this.state.pending;
+    if (operationId && pending.some(op => op.opId === operationId && op.key === key)) return true;
     const previous = pending.findLast(op => op.key === key);
-    if (seed && (current || previous) || !previous && sameSharedValue(kind, current?.value ?? null, value) && !(kind === 'thread' && value === null && !current)) return;
+    const known = this.receivedEntry(key);
+    if (seed && (known || previous) || !previous && sameSharedValue(kind, known?.value ?? null, value) && !(kind === 'thread' && value === null && !known)) return;
     if (previous && !stale && kind === 'draft' && value?.inheritEffort === true && sameSharedValue(kind, previous.value, value)) return;
-    const op = { kind, machine, id, key, opId: randomUUID(), base: previous ? null : current?.revision || 0, value: structuredClone(sharedValue(kind, value)), seed, ...(observedTurn ? { observedTurn } : {}) };
+    const op = { kind, machine, id, key, opId: operationId || randomUUID(), base: previous ? null : current?.revision || 0, value: structuredClone(sharedValue(kind, value)), seed, ...(observedTurn ? { observedTurn } : {}) };
+    if (kind === 'threadName') localThread ||= previous?.localThread;
+    if (localThread) op.localThread = localThread;
+    if (observedThread) op.observedThreadRevision = known?.revision || 0;
+    if (observedThread && previous?.staleThreadName !== undefined && previous.value.name === value.name) op.staleThreadName = previous.staleThreadName;
     if (stale || previous?.stale) op.stale = true;
+    if (kind === 'shortcuts') {
+      const removed = new Set([...previous?.removedWorkflowIds || [], ...removedWorkflowIds]);
+      for (const item of value) if (item.workflow) removed.delete(item.id);
+      if (removed.size) op.removedWorkflowIds = [...removed];
+    }
     if (localShortcutMove) op.localShortcutMove = true;
-    if (previous && (!previous.sent || previous.error)) {
+    if (previous && (!previous.sent || previous.error) && (previous.kind === kind || kind === 'thread' && value === null)) {
       op.base = previous.base; if (previous.parent) op.parent = previous.parent;
       pending[pending.indexOf(previous)] = op;
     } else { if (previous) op.parent = previous.opId; pending.push(op); }
+    if (kind === 'thread' || kind === 'threadName') this.markThreadMetadata(key);
     this.savePending(pending);
     this.state.pending = pending; this.soon();
     return true;
@@ -155,11 +415,16 @@ class ConversationSync {
     return true;
   }
   soon() {
+    if (this.closed) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.tick().catch(error => this.failed(error)), 500); this.timer.unref();
   }
   failed(error) { if (error.code === 'SYNC_DESTINATION_CHANGED') return; this.error = error.message; this.log('conversation.sync.failed', { error: error.message }); this.changed(); }
+  checkOpen() {
+    if (this.closed) throw Object.assign(new Error('Conversation sync destination changed.'), { code: 'SYNC_DESTINATION_CHANGED' });
+  }
   checkState(state, namespace) {
+    this.checkOpen();
     if (state !== this.state || namespace !== this.namespace || namespace !== this.shared.key) throw Object.assign(new Error('Conversation sync destination changed.'), { code: 'SYNC_DESTINATION_CHANGED' });
   }
   blobFile(id) {
@@ -167,6 +432,7 @@ class ConversationSync {
     return path.join(this.directory, 'blobs', id);
   }
   keepBlob(data) {
+    this.checkOpen();
     const id = hash(data), file = this.blobFile(id);
     if (!fs.existsSync(file) || hash(fs.readFileSync(file)) !== id) {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -181,17 +447,22 @@ class ConversationSync {
     return id;
   }
   pruneBlobs(now = Date.now()) {
-    if (this.nextBlobGc && now < this.nextBlobGc) return;
+    if (this.closed || this.nextBlobGc && now < this.nextBlobGc) return;
     if (!fs.existsSync(this.directory)) { this.nextBlobGc = now + blobGraceMs; return; }
     const refs = new Set();
     const remember = value => { for (const image of [...value?.images || [], ...value?.blobs || []]) refs.add(image.hash); };
     const rememberState = state => {
       for (const entry of Object.values(state.entries || {})) remember(entry.value);
+      for (const failure of Object.values(state.applyErrors || {})) remember(failure.entry?.value);
       for (const op of state.pending || []) remember(op.value);
       for (const conflict of Object.values(state.conflicts || {})) remember(conflict.remote?.value);
       for (const record of Object.values(state.localHistory || {})) for (const snapshot of record.preservedSnapshots || []) remember(snapshot.manifest);
     };
     rememberState(this.state);
+    for (const { pending, saved } of this.resolutions) {
+      for (const op of pending) remember(op.value);
+      remember(saved.remote?.value);
+    }
     for (const file of fs.readdirSync(this.directory)) if (/^[a-f0-9]{64}\.json(?:\.outbox)?$/.test(file)) rememberState(JSON.parse(fs.readFileSync(path.join(this.directory, file), 'utf8')));
     const directory = path.join(this.directory, 'blobs');
     if (fs.existsSync(directory)) for (const file of fs.readdirSync(directory)) {
@@ -222,35 +493,137 @@ class ConversationSync {
     }
     return result;
   }
-  async applyEntry(entry) {
+  applyEntry(entry, context) {
     const state = this.state, namespace = this.namespace;
     this.checkState(state, namespace);
-    if ((state.entries[entry.key]?.revision || 0) > entry.revision) return false;
+    const latestRevision = () => Math.max(state.entries[entry.key]?.revision || 0, state.applyErrors?.[entry.key]?.revision || 0);
+    if (latestRevision() > entry.revision) return false;
+    if (entry.kind === 'project' && entry.mergedInto) {
+      const merge = context?.projectMerge || state.pending.find(op => op.kind === 'projectMerge' && op.key === entry.key);
+      if (merge) this.finishProjectMerge(merge, entry);
+      this.moveMergedBinding(entry);
+    }
+    if (entry.kind === 'thread') {
+      const previous = this.receivedEntry(entry.key);
+      if (previous && entry.revision > previous.revision) {
+        for (const op of state.pending) {
+          if (op.key === entry.key && canAdvanceThread(op, previous, entry)) advanceThread(op, previous.value, entry);
+        }
+      }
+      if (context?.acknowledgedThread !== true && (previous?.revision !== entry.revision || !isDeepStrictEqual(previous?.value, entry.value))) {
+        this.markThreadMetadata(entry.key);
+      }
+    }
     if (entry.kind === 'thread' && entry.value === null) {
       state.pending = state.pending.filter(op => op.key !== entry.key);
       delete state.conflicts[entry.key];
     }
     const pending = state.pending.some(op => op.key === entry.key);
     if (state.conflicts[entry.key]) state.conflicts[entry.key] = { remote: entry };
-    if (pending || state.conflicts[entry.key]) { state.entries[entry.key] = entry; return false; }
-    const applied = await this.apply(entry, this);
+    if (pending || state.conflicts[entry.key]) {
+      const failure = state.applyErrors?.[entry.key];
+      if (failure) {
+        if (failure.revision < entry.revision) this.recordApplyError(entry, failure.message, state, namespace);
+      } else if (state.entries[entry.key]?.revision !== entry.revision) state.entries[entry.key] = entry;
+      return false;
+    }
+    const finish = applied => {
+      this.checkState(state, namespace);
+      if (latestRevision() <= entry.revision) {
+        const failure = state.applyErrors?.[entry.key];
+        if (applied === false && failure) this.recordApplyError(entry, failure.message, state, namespace);
+        else {
+          if (applied !== false || state.entries[entry.key]?.revision !== entry.revision) state.entries[entry.key] = entry;
+          if (applied !== false) this.applySuccesses.set(entry, ++this.applySequence);
+          this.clearApplyError(entry.key);
+        }
+      }
+      return applied;
+    };
+    const finalize = applied => {
+      if (!context?.commits) return finish(applied);
+      context.commits.push({ commit: () => finish(applied), fail: error => this.recordApplyError(entry, error, state, namespace) });
+      return applied;
+    };
+    const applied = this.apply(entry, this, context);
+    return applied?.then ? applied.then(finalize) : finalize(applied);
+  }
+  markApplyErrorsDirty() {
+    this.state.sequence = (this.state.sequence || 0) + 1;
+    this.dirty = true; this.applyErrorsDirty = true;
+  }
+  clearApplyError(key) {
+    if (!this.state.applyErrors?.[key]) return;
+    delete this.state.applyErrors[key]; this.applyRetries.delete(key); this.markApplyErrorsDirty();
+  }
+  recordApplyError(entry, error, state, namespace) {
     this.checkState(state, namespace);
-    if ((state.entries[entry.key]?.revision || 0) <= entry.revision) state.entries[entry.key] = entry;
-    return applied;
+    if (error?.code === 'SYNC_DESTINATION_CHANGED') throw error;
+    if (Math.max(state.entries[entry.key]?.revision || 0, state.applyErrors?.[entry.key]?.revision || 0) > entry.revision) return false;
+    const removed = state.entries[entry.key]?.revision === entry.revision;
+    if (removed) delete state.entries[entry.key];
+    const failure = { revision: entry.revision, message: error?.message || String(error), entry };
+    if (removed || !isDeepStrictEqual(state.applyErrors?.[entry.key], failure)) {
+      (state.applyErrors ||= {})[entry.key] = failure;
+      this.markApplyErrorsDirty();
+      this.log('conversation.sync.apply-failed', { key: entry.key, error: failure.message });
+    }
+    this.applyRetries.set(entry.key, Date.now() + 60000);
+    return false;
+  }
+  applyIncoming(entry, context) {
+    const state = this.state, namespace = this.namespace;
+    const started = this.applySequence;
+    const failed = error => {
+      this.checkState(state, namespace);
+      const current = state.entries[entry.key];
+      if (error?.code !== 'SYNC_DESTINATION_CHANGED' && current?.revision >= entry.revision && this.applySuccesses.get(current) > started) return false;
+      return this.recordApplyError(entry, error, state, namespace);
+    };
+    try {
+      const applied = this.applyEntry(entry, context);
+      return applied?.then ? applied.catch(failed) : applied;
+    } catch (error) { return failed(error); }
   }
   async tick() {
-    if (!this.shared.enabled || this.running) return;
+    if (this.closed || !this.shared.enabled || this.running) return;
     this.load(); this.running = true;
     const namespace = this.namespace, state = this.state;
     const current = () => this.checkState(state, namespace);
+    const checkpoint = async () => { await this.saveAsync(); current(); };
+    const persistSent = () => {
+      if (this.dirty || !fs.existsSync(this.file)) return checkpoint();
+      this.savePending();
+    };
     try {
       let shortcutMoveReady = this.retryShortcutMove();
-      if (this.dirty) this.save();
+      if (this.dirty) await checkpoint();
       await this.shared.online();
       current();
       let changed = false;
       if (this.normalizeQueue()) this.savePending();
-      const ready = () => this.state.pending.filter(op => !op.parent && !op.invalid && !op.error && Number.isSafeInteger(op.base) && !this.state.conflicts[op.key] && (shortcutMoveReady || op.kind !== 'shortcuts'));
+      const ready = () => {
+        const merges = new Set();
+        for (const op of state.pending) if (op.kind === 'projectMerge' && !op.error && !op.invalid) merges.add(op.key);
+        return state.pending.filter((op, index) => {
+          if (op.parent || op.invalid || op.error || !Number.isSafeInteger(op.base) || state.conflicts[op.key] || this.resolving(op.key)) return false;
+          if (!shortcutMoveReady && op.kind === 'shortcuts' || this.awaitingThreadCatalog(op)) return false;
+          // Existing edits precede a merge. New chats wait for the confirmed destination.
+          if (op.kind === 'projectMerge') return !state.pending.some((write, position) => {
+            if (write.machine !== op.machine) return false;
+            if (write.kind === 'projectMerge') return position < index && write.value?.target === op.id;
+            if (write.kind !== 'thread' && write.kind !== 'threadName') return false;
+            if (write.sent && write.value?.project === op.id) return true;
+            const current = write.kind === 'thread' && !write.localThread?.moved && this.receivedEntry(write.key)?.value;
+            return current && (write.value?.project === op.id || current.project === op.id);
+          });
+          if (merges.size && !op.sent && (op.kind === 'thread' || op.kind === 'threadName') && op.value?.project && (op.localThread?.moved || !this.receivedEntry(op.key))) {
+            const project = this.mergedProject(op.machine, op.value.project);
+            return !merges.has(stateKey('project', op.machine, project));
+          }
+          return true;
+        });
+      };
       const attachments = op => [...op.value?.images || [], ...op.value?.blobs || []];
       const reject = (op, result) => {
         op.error = result.error;
@@ -265,32 +638,67 @@ class ConversationSync {
           operations = operations.filter(op => op.kind !== 'shortcuts');
         }
         if (!operations.length) return;
-        for (const op of operations) op.sent = true;
-        this.save();
-        const results = await this.shared.bridge.call('state-push', { operations, isolateErrors: true });
+        for (const op of operations) {
+          if (!op.sent && op.localThread?.moved && op.value?.project) op.value.project = this.mergedProject(op.machine, op.value.project);
+          op.sent = true;
+        }
+        await persistSent(); current();
+        const outgoing = operations.map(({ localThread, ...op }) => {
+          if (op.kind === 'thread' && localThread?.moved) op.moveProject = true;
+          return op;
+        });
+        const results = await this.shared.bridge.call('state-push', { operations: outgoing, isolateErrors: true });
         current();
+        const context = { pinSourceLookup: this.pinSourceLookup(results.map(result => result.current)) };
         for (const result of results) {
           const op = this.state.pending.find(op => op.opId === result.opId);
           if (!op) continue;
           if (result.error) { reject(op, result); continue; }
+          if (result.seeded && op.kind === 'thread' && canAdvanceThread(op, this.receivedEntry(op.key), result.current)) {
+            await this.applyIncoming(result.current, context);
+            changed = true;
+            continue;
+          }
           if (result.conflict || result.seeded && ['draft', 'shortcuts', 'history', 'note'].includes(op.kind) && !sameSharedValue(op.kind, op.value, result.current?.value)) {
             if (['unread', 'completion'].includes(op.kind)) {
               this.state.pending = this.state.pending.filter(item => item !== op);
               for (const next of this.state.pending) if (next.parent === op.opId) { next.base = result.current?.revision || 0; delete next.parent; }
-              if (result.current) await this.applyEntry(result.current);
+              if (result.current) await this.applyIncoming(result.current, context);
             } else {
               this.state.conflicts[op.key] = { remote: result.current };
               if (result.current?.value?.images?.length) await this.images(result.current.value, true);
             }
           } else {
             this.state.pending = this.state.pending.filter(item => item !== op);
-            for (const next of this.state.pending) if (next.parent === op.opId) { next.base = result.revision; delete next.parent; }
-            if (result.current) await this.applyEntry(result.current);
+            const thread = result.current?.kind === 'thread' && result.current.value;
+            const acknowledgedThread = thread && result.current.revision === result.revision && sameSharedValue('thread', op.value, thread);
+            // A retry can return a newer title or project for the same message.
+            const canAdvance = acknowledgedThread || !result.seeded && sameThreadContent(op.value, thread);
+            const move = op.kind === 'thread' && op.localThread?.moved;
+            for (const next of this.state.pending) {
+              if (next.key !== op.key) continue;
+              // Retire inherited move intent without clearing a second explicit move.
+              if (move && next.localThread?.moved === move && (move !== true || next.value.project === op.value.project)) delete next.localThread;
+              if (next.observedThreadRevision !== undefined && next.observedThreadRevision === (op.observedThreadRevision ?? op.base)
+                  && (canAdvance || thread && next.value?.updatedAt > thread.updatedAt)) {
+                advanceThread(next, op.value, result.current);
+              }
+              if (next.parent !== op.opId) continue;
+              if (op.kind === 'threadName' && next.kind === 'thread' && next.value) {
+                if (canAdvance) next.value.name = thread.name;
+                next.observedThreadRevision ??= canAdvance ? result.current.revision : op.base;
+              }
+              next.base = result.revision;
+              delete next.parent;
+            }
+            if (result.current) await this.applyIncoming(result.current, {
+              ...context, acknowledgedThread, projectMerge: op.kind === 'projectMerge' ? op : undefined
+            });
           }
           current();
           changed = true;
         }
-        this.save();
+        await checkpoint();
       };
       const pull = async () => {
         let more;
@@ -298,15 +706,31 @@ class ConversationSync {
           current();
           const page = await this.shared.bridge.call('state-pull', { cursor: this.state.cursor });
           current();
-          for (const entry of page.entries) { await this.applyEntry(entry); current(); changed = true; }
-          if (page.cursor !== this.state.cursor) { this.state.cursor = page.cursor; this.save(); }
+          const context = { pinSourceLookup: this.pinSourceLookup(page.entries) };
+          for (const entry of page.entries) { await this.applyIncoming(entry, context); current(); changed = true; }
+          if (page.cursor !== state.cursor || !page.more && state.partialPullStart !== undefined) {
+            if (page.more) state.partialPullStart ??= state.cursor;
+            else delete state.partialPullStart;
+            state.cursor = page.cursor;
+            await checkpoint();
+          }
           more = page.more;
         } while (more);
       };
       await push(small()); await pull();
+      const retryAt = key => this.applyRetries.get(key) || 0;
+      const due = Object.entries(this.state.applyErrors || {}).filter(([key]) => retryAt(key) <= Date.now()).sort(([a], [b]) => retryAt(a) - retryAt(b));
+      const retryBatch = due.slice(0, 20), retryContext = { pinSourceLookup: this.pinSourceLookup(retryBatch.map(([, failure]) => failure.entry)) };
+      for (const [key, failure] of retryBatch) {
+        if (this.state.applyErrors?.[key] !== failure || retryAt(key) > Date.now()) continue;
+        const entry = failure.entry;
+        if (!entry || (this.state.entries[key]?.revision || 0) > failure.revision) { this.clearApplyError(key); changed = true; continue; }
+        if (this.state.pending.some(op => op.key === key) || this.state.conflicts[key] || this.resolving(key)) { this.applyRetries.set(key, Date.now() + 60000); continue; }
+        await this.applyIncoming(entry, retryContext); current(); changed ||= this.state.applyErrors?.[key] !== failure;
+      }
       let uploaded = 0, recoveryPending = false;
       const upload = async op => {
-        op.sent = true; delete op.error; delete op.blobError; this.save();
+        op.sent = true; delete op.error; delete op.blobError; await persistSent(); current();
         const hashes = [...new Set(attachments(op).map(image => image.hash))];
         let unavailable = false, yielded = false;
         for (let offset = 0; offset < hashes.length; offset += 500) {
@@ -321,7 +745,7 @@ class ConversationSync {
             } catch (error) {
               op.error = error.message; op.blobError = id; changed = unavailable = true;
               if (op.kind === 'draft' && this.state.pending.some(next => next.parent === op.opId && !next.error)) recoveryPending = true;
-              this.save(); break;
+              await checkpoint(); break;
             }
             await this.shared.bridge.call('blob-put', { hash: id, data: data.toString('base64') });
             current();
@@ -348,10 +772,10 @@ class ConversationSync {
         else {
           this.state.pending = this.state.pending.filter(op => !chain.includes(op));
           for (const next of this.state.pending) if (next.parent === latest.opId) { next.base = result.revision; delete next.parent; }
-          if (result.current) await this.applyEntry(result.current);
+          if (result.current) await this.applyIncoming(result.current);
           current();
         }
-        changed = true; this.save(); await push(small()); await pull();
+        changed = true; await checkpoint(); await push(small()); await pull();
       }
       for (const op of ready().filter(op => op.kind === 'history' || attachments(op).length).slice(0, 5)) {
         if (!this.state.pending.includes(op) || this.state.conflicts[op.key]) continue;
@@ -360,7 +784,7 @@ class ConversationSync {
         await push(small()); await pull();
         if (yielded) break;
       }
-      if (this.dirty) this.save();
+      if (this.dirty) await checkpoint();
       const recovered = Boolean(this.error); this.error = null;
       try { this.pruneBlobs(); } catch (error) { this.log('conversation.blob-cleanup.failed', { error: error.message }); }
       if (changed || recovered) this.changed();
@@ -372,29 +796,66 @@ class ConversationSync {
     } finally { this.running = false; }
   }
   async resolve(key, choice, version, afterRemote) {
+    this.checkOpen();
     this.load(); const state = this.state, namespace = this.namespace, file = this.file, saved = state.conflicts[key];
-    const current = () => this.checkState(state, namespace);
     if (!saved || !['local', 'remote'].includes(choice)) throw new Error('This draft conflict is no longer available.');
+    if (this.resolving(key)) throw new Error('This conflict is already being resolved.');
     const conflict = saved.remote;
     const pending = this.state.pending.filter(op => op.key === key), latest = pending.at(-1);
     if (!latest) throw new Error('Local draft was not found.');
     if (version && version !== JSON.stringify([conflict?.revision || 0, latest.opId])) throw new Error('The versions changed. Review the updated conflict before choosing.');
+    let { value, removedWorkflowIds } = latest;
+    if (choice === 'local' && latest.kind === 'shortcuts' && Array.isArray(conflict?.value)) {
+      const merged = value.slice();
+      for (const remote of conflict.value) {
+        if (!remote.workflow || removedWorkflowIds?.includes(remote.id)) continue;
+        const index = merged.findIndex(item => item.id === remote.id);
+        const local = merged[index];
+        if (!local) merged.push(remote);
+        else if (!local.workflow) {
+          if (local.mode === 'fill' && local.label === remote.label && local.prompt === remote.prompt) merged[index] = remote;
+          else removedWorkflowIds = [...removedWorkflowIds || [], remote.id];
+        }
+      }
+      value = normalizeShortcuts(merged);
+      if (isDeepStrictEqual(value, conflict.value)) choice = 'remote';
+    }
+    const resolution = { key, file, saved, pending };
+    const current = () => {
+      if (resolution.cancelled) throw new Error('Conversation sync closed before resolving the conflict.');
+      this.checkState(state, namespace);
+    };
+    if (choice === 'remote') this.resolutions.add(resolution);
     this.state.pending = this.state.pending.filter(op => op.key !== key); delete this.state.conflicts[key];
     if (conflict) this.state.entries[key] = conflict; else delete this.state.entries[key];
     try {
-      if (choice === 'local') this.capture(latest.kind, latest.machine, latest.id, latest.value, false, undefined, false, { localShortcutMove: latest.localShortcutMove === true });
+      if (choice === 'local') {
+        this.clearApplyError(key);
+        this.capture(latest.kind, latest.machine, latest.id, value, false, undefined, false, { localShortcutMove: latest.localShortcutMove === true, removedWorkflowIds });
+      }
       else {
-        this.save();
+        await this.saveAsync(); current();
         await this.applyEntry(conflict || { key, kind: latest.kind, machine: latest.machine, id: latest.id, value: null, revision: 0 });
         current();
         if (afterRemote) await afterRemote();
         current();
       }
     } catch (error) {
-      state.pending = [...pending, ...state.pending.filter(op => op.key !== key || !pending.some(previous => previous.opId === op.opId))];
-      state.conflicts[key] = saved; this.save(state, file); throw error;
-    }
-    this.save(); this.changed(); this.soon();
+      if (!resolution.cancelled) this.restoreResolution(resolution);
+      throw error;
+    } finally { this.resolutions.delete(resolution); }
+    await this.saveAsync(); current(); this.changed(); this.soon();
+  }
+  resolving(key) { return [...this.resolutions].some(resolution => resolution.file === this.file && resolution.key === key); }
+  restoreResolution({ key, file, saved, pending }) {
+    const state = file === this.file ? this.state : this.readState(file);
+    const retained = state.pending.filter(op => op.key !== key || !pending.some(previous => previous.opId === op.opId));
+    const newer = retained.find(op => op.key === key && !op.parent);
+    if (newer) { newer.base = null; newer.parent = pending.at(-1).opId; }
+    state.pending = [...pending, ...retained];
+    const remote = state.entries[key];
+    state.conflicts[key] = remote && remote.revision > (saved.remote?.revision || 0) ? { remote } : saved;
+    this.save(state, file);
   }
   conflicts() {
     this.load(); return Object.entries(this.state.conflicts).map(([key, conflict]) => {
@@ -404,9 +865,33 @@ class ConversationSync {
   }
   async hydrate() {
     this.load(); const state = this.state, namespace = this.namespace;
-    for (const entry of Object.values(state.entries)) { await this.applyEntry(entry); this.checkState(state, namespace); }
+    const entries = this.receivedEntries();
+    const pinSourceLookup = this.pinSourceLookup(entries);
+    const apply = (entry, context) => {
+      this.checkState(state, namespace);
+      return this.applyIncoming(entry, { ...context, pinSourceLookup });
+    };
+    if (this.replay) await this.replay(entries, apply, pinSourceLookup);
+    else for (const entry of entries) await apply(entry);
+    this.checkState(state, namespace);
+    if (this.dirty) { await this.saveAsync(); this.checkState(state, namespace); }
     this.changed();
   }
-  close() { clearTimeout(this.timer); }
+  close() {
+    if (this.closed) return;
+    clearTimeout(this.timer);
+    let failure;
+    try {
+      for (const resolution of this.resolutions) {
+        resolution.cancelled = true;
+        try { this.restoreResolution(resolution); } catch (error) { failure ||= error; }
+      }
+      try { if (this.state && (this.applyErrorsDirty || this.snapshotWrites.has(this.file))) this.save(); } catch (error) { failure ||= error; }
+      if (failure) throw failure;
+    } finally {
+      this.resolutions.clear();
+      this.closed = true;
+    }
+  }
 }
 module.exports = { ConversationSync };

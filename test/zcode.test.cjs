@@ -45,6 +45,79 @@ async function history(f) {
   return thread;
 }
 const commands = f => f.requests.filter(request => request.method === 'v4/command');
+test('ZCode searches rendered emoji and shortcode titles in one catalog request', async t => {
+  const f = await fixture(t), thread = await history(f);
+  await f.connection.call('thread/name/set', { threadId: thread.id, name: ':red_circle: Regression :warning:' });
+  for (const searchTerm of ['🔴 Regression ⚠️', ':red_circle: Regression :warning:']) {
+    const before = f.requests.filter(request => request.method === 'session/list').length;
+    const result = await f.connection.call('thread/list', { searchTerm });
+    assert.deepEqual(result.data.map(row => row.id), [thread.id]);
+    assert.equal(f.requests.filter(request => request.method === 'session/list').length, before + 1);
+  }
+});
+
+test('ZCode shares concurrent catalog loads and keeps pagination stable across a fresh list', async t => {
+  const f = await fixture(t), c = f.connection;
+  for (let i = 0; i < 3; i++) await c.call('thread/start', { cwd: f.directory });
+  const requests = () => f.requests.filter(request => request.method === 'session/list').length;
+  const baseline = requests();
+  const [first, other] = await Promise.all([c.call('thread/list', { limit: 1 }), c.call('thread/list', { limit: 2 })]);
+  assert.equal(requests(), baseline + 1);
+  assert.equal(first.data[0].id, other.data[0].id);
+  const { thread: created } = await c.call('thread/start', { cwd: f.directory });
+  const fresh = await c.call('thread/list', { limit: 50 });
+  assert.equal(requests(), baseline + 2);
+  assert.equal(fresh.data.length, 5);
+  assert.ok(fresh.data.some(thread => thread.id === created.id));
+  const rest = await c.call('thread/list', { cursor: other.nextCursor, limit: 50 });
+  assert.equal(requests(), baseline + 2);
+  assert.equal(rest.nextCursor, null);
+  assert.equal(rest.data.length, 2);
+  assert.equal(new Set([...other.data, ...rest.data].map(thread => thread.id)).size, 4);
+  assert.ok(!rest.data.some(thread => thread.id === created.id));
+  await assert.rejects(c.call('thread/list', { cursor: first.nextCursor, limit: 1, searchTerm: 'different' }), /list expired/);
+});
+
+test('ZCode history distinguishes a partial user row from a terminal turn header', () => {
+  const c = new ZCodeConnection();
+  const user = { kind: 'userInput', rowId: 2, turnId: 'thread-turn', text: 'Scheduled prompt', sourceCommandId: 'scheduled-command' };
+  const header = { kind: 'turnHeader', rowId: 1, turnId: user.turnId, state: 'completedSuccess' };
+  const [partial] = c.turns('thread', [user]);
+  assert.equal(partial.sourceCommandId, user.sourceCommandId);
+  assert.equal(partial.statusKnown, false);
+  const [finished] = c.turns('thread', [header, user]);
+  assert.equal(finished.sourceCommandId, user.sourceCommandId);
+  assert.equal(finished.statusKnown, undefined);
+  assert.equal(finished.status, 'completed');
+  const [steered] = c.turns('thread', [{ ...header, sourceCommandId: 'primary-command' }, user]);
+  assert.equal(steered.sourceCommandId, 'primary-command');
+  assert.equal(steered.items[0].sourceCommandId, user.sourceCommandId);
+});
+
+test('ZCode reports cumulative conversation tokens from the native snapshot', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const total = { totalTokens: 1200, inputTokens: 1000, outputTokens: 200, cachedInputTokens: 0 };
+  assert.deepEqual(await f.connection.call('thread/tokenUsage/read', { threadId: thread.id }), { total });
+  const notification = f.notifications.find(event => event.method === 'thread/tokenUsage/updated' && event.params.threadId === thread.id);
+  assert.deepEqual(notification.params.tokenUsage.total, total);
+});
+
+test('ZCode preserves running status when a long turn header is outside the history page and promotes only the selected queue item', async t => {
+  const f = await fixture(t), thread = await history(f);
+  f.send({ action: 'long-turn' });
+  await until(() => f.notifications.some(event => event.method === 'provider/queue/updated' && event.params.queue.items.length === 2));
+  const page = await f.connection.call('thread/turns/list', { threadId: thread.id, limit: 1 });
+  assert.equal(page.data[0].status, 'inProgress');
+  assert.equal(page.data[0].items.length, 200);
+  assert.equal((await f.connection.call('thread/read', { threadId: thread.id })).thread.status.type, 'active');
+  await assert.rejects(f.connection.call('queue/sendNow', { threadId: thread.id, queueItemId: 'missing' }), /no longer available/);
+  await f.connection.call('queue/sendNow', { threadId: thread.id, queueItemId: 'two' });
+  assert.equal(commands(f).at(-1).params.type, 'sendQueuedNow');
+  assert.deepEqual(commands(f).at(-1).params.payload, { queueItemId: 'two' });
+  await until(() => f.notifications.some(event => event.method === 'provider/queue/updated' && event.params.queue.items.length === 1 && event.params.queue.items[0].queueItemId === 'one'));
+  assert.equal(commands(f).filter(request => request.params.type === 'sendText').length, 0);
+});
+
 test('ZCode lists and invokes skills using the native session catalog', async t => {
   const f = await fixture(t);
   assert.ok(zcodeMethods.includes('skills/list'));
@@ -292,6 +365,8 @@ test('ZCode limits the first history page and keeps older turns reachable', asyn
   const newest = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'A newer question' }] });
   await until(() => f.notifications.some(notification => notification.method === 'turn/completed' && notification.params.turn.id === newest.turn.id));
   const recent = await f.connection.call('thread/turns/list', { threadId: thread.id, limit: 1 });
+  assert.ok(newest.turn.historyEpoch);
+  assert.equal(newest.turn.historyEpoch, recent.historyEpoch);
   assert.deepEqual(recent.data.map(turn => turn.id), [newest.turn.id]);
   assert.ok(recent.nextCursor);
   const older = await f.connection.call('thread/turns/list', { threadId: thread.id, cursor: recent.nextCursor, limit: 25 });
@@ -305,7 +380,7 @@ test('ZCode identifies when the raw rows end partway through the oldest turn', a
   const runtime = f.connection.runtimes.get(fs.realpathSync(f.directory)).runtime;
   const request = runtime.request.bind(runtime);
   runtime.request = (method, params) => method !== 'v4/conversation/rowsRange' ? request(method, params) : Promise.resolve(params.beforeRowId
-    ? { rows: [{ rowId: 1, turnId: 'split', kind: 'turnHeader', state: 'completedSuccess' }, { rowId: 2, turnId: 'split', kind: 'userInput', text: 'Question' }], hasMore: false }
+    ? { atLogEpoch: 'split-epoch', rows: [{ rowId: 1, turnId: 'split', kind: 'turnHeader', state: 'completedSuccess' }, { rowId: 2, turnId: 'split', kind: 'userInput', text: 'Question' }], hasMore: false }
     : { rows: [{ rowId: 3, turnId: 'split', kind: 'assistantText', text: 'Answer' }], hasMore: true });
   const newer = await f.connection.call('thread/turns/list', { threadId: thread.id, limit: 8 });
   const older = await f.connection.call('thread/turns/list', { threadId: thread.id, cursor: newer.nextCursor, limit: 25 });
@@ -317,6 +392,10 @@ test('ZCode identifies when the raw rows end partway through the oldest turn', a
   assert.equal(older.data[0].historyStartRowId, undefined);
   assert.equal(older.data[0].historyEndRowId, 2);
   assert.equal(older.data[0].items[0].historyRowId, 2);
+  const header = await f.connection.call('thread/turns/list', { threadId: thread.id, cursor: newer.nextCursor, limit: 1, itemsView: 'notLoaded' });
+  assert.equal(header.historyEpoch, 'split-epoch');
+  assert.deepEqual(header.data[0], { ...older.data[0], items: [] });
+  assert.equal(header.nextCursor, older.nextCursor);
 });
 
 test('ZCode edits its latest user query once through the native atomic command', async t => {
@@ -424,8 +503,10 @@ test('ZCode creates chats and streams authoritative turns instead of completing 
   const created = await f.connection.call('thread/start', { cwd: f.directory, model: modelId('fixture', 'model-a') });
   assert.ok(created.thread.id);
   const before = f.notifications.length;
-  const result = await f.connection.call('turn/start', { threadId: created.thread.id, model: modelId('fixture', 'model-a'), input: [{ type: 'text', text: 'Say hello' }] });
+  const result = await f.connection.call('turn/start', { threadId: created.thread.id, commandId: 'original-command', model: modelId('fixture', 'model-a'), input: [{ type: 'text', text: 'Say hello' }] });
   assert.ok(result.turn.id);
+  const [prompt] = result.turn.items;
+  assert.ok(prompt.id && prompt.type === 'userMessage' && prompt.content[0].text === 'Say hello');
   await until(() => f.notifications.slice(before).some(notification => notification.method === 'turn/completed'));
   const events = f.notifications.slice(before);
   assert.equal(events.filter(notification => notification.method === 'turn/completed').length, 1);
@@ -435,7 +516,101 @@ test('ZCode creates chats and streams authoritative turns instead of completing 
   const send = await until(() => commands(f).find(request => request.params.type === 'sendText'));
   assert.equal(send.params.payload.text, 'Say hello');
   assert.equal(send.params.payload.requestedDelivery, undefined);
-  assert.ok(send.params.commandId && send.params.clientId);
+  assert.equal(send.params.commandId, 'original-command');
+  assert.ok(send.params.clientId);
+  assert.equal(events.find(event => event.method === 'turn/started').params.turn.historyEpoch, result.turn.historyEpoch);
+  const completed = events.find(notification => notification.method === 'turn/completed');
+  assert.equal(result.turn.sourceCommandId, send.params.commandId);
+  assert.equal(events.find(event => event.method === 'item/started' && event.params.item.type === 'userMessage').params.sourceCommandId, send.params.commandId);
+  assert.equal(completed.params.turn.sourceCommandId, send.params.commandId);
+  const stored = (await f.connection.call('thread/turns/list', { threadId: created.thread.id })).data[0];
+  assert.equal(stored.sourceCommandId, send.params.commandId);
+});
+
+test('ZCode retains the running turn owner when a different prompt is acknowledged', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const runtime = f.connection.runtimes.get(fs.realpathSync(f.directory)).runtime;
+  const { state } = runtime.topics.get('conversation/history-session');
+  state.rows.window = [
+    { kind: 'turnHeader', rowId: 1, turnId: 1, state: 'running', sourceCommandId: 'owner' },
+    { kind: 'userInput', rowId: 2, turnId: 1, text: 'Ask', sourceCommandId: 'follow-up' }
+  ];
+  runtime.command = async () => ({ status: 'accepted', commandId: 'follow-up', result: { delivery: 'startNow' } });
+  const { turn } = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Ask' }] });
+  assert.equal(turn.sourceCommandId, 'owner');
+});
+
+test('ZCode cancels only its workflow command when queue state arrives after acknowledgement', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const runtime = f.connection.runtimes.get(fs.realpathSync(f.directory)).runtime;
+  const state = runtime.topics.get('conversation/history-session').state;
+  const send = () => f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'queue this input' }], workflowStep: true });
+  const pending = assert.rejects(send(), /step was removed/);
+  await until(() => commands(f).some(r => r.params.type === 'sendText'));
+  const command = commands(f).at(-1).params;
+  await until(() => runtime.listenerCount('state') > 0);
+  state.queue.items = [{ queueItemId: 'other', sourceCommandId: 'someone-else' }, { queueItemId: 'target', sourceCommandId: command.commandId }];
+  runtime.emit('state');
+  await pending;
+  assert.deepEqual(commands(f).filter(r => r.params.type === 'deleteQueueItem').map(r => r.params.payload), [{ queueItemId: 'target' }]);
+  await assert.rejects(send(), /native queued messages/);
+  assert.equal(commands(f).filter(r => r.params.type === 'sendText').length, 1);
+});
+
+test('ZCode refreshes stale workflow cancellation and follows only the original command', async t => {
+  const f = await fixture(t);
+  await history(f);
+  const runtime = f.connection.runtimes.get(fs.realpathSync(f.directory)).runtime;
+  const slot = runtime.topics.get('conversation/history-session');
+  for (const outcome of ['queued', 'running', 'stale']) {
+    slot.state.queue.items = [{ sourceCommandId: 'target', queueItemId: 'first' }];
+    slot.state.control.activeWorks = [];
+    const calls = [];
+    runtime.command = async (session, type, payload) => {
+      calls.push([type, payload]);
+      if (calls.length === 1 || outcome === 'stale') throw Object.assign(new Error('stale revision'), { nativeStatus: 'stale' });
+      return { status: 'accepted' };
+    };
+    runtime.refreshConversation = async (topic, current) => {
+      assert.equal(topic, 'conversation/history-session');
+      assert.equal(current, slot);
+      calls.push(['refresh']);
+      slot.state.queue.items = [{ sourceCommandId: 'other', queueItemId: 'first' }];
+      slot.state.control.activeWorks = [{ sourceCommandId: 'other', foregroundExecutionId: 'unrelated' }];
+      if (outcome === 'running') slot.state.control.activeWorks.push({ sourceCommandId: 'target', foregroundExecutionId: 'started' });
+      else slot.state.queue.items.push({ sourceCommandId: 'target', queueItemId: 'second' });
+      return true;
+    };
+    const cancellation = runtime.cancelQueuedStep('history-session', slot, 'target');
+    if (outcome === 'stale') await assert.rejects(cancellation, /stale revision/);
+    else await cancellation;
+    assert.deepEqual(calls, [
+      ['deleteQueueItem', { queueItemId: 'first' }], ['refresh'],
+      outcome === 'running' ? ['stop', { expectedForegroundExecutionId: 'started' }] : ['deleteQueueItem', { queueItemId: 'second' }]
+    ]);
+  }
+});
+
+test('ZCode targets the matching execution when a workflow queue item starts before cancellation', async t => {
+  const f = await fixture(t);
+  await history(f);
+  const runtime = f.connection.runtimes.get(fs.realpathSync(f.directory)).runtime;
+  const slot = runtime.topics.get('conversation/history-session');
+  slot.state.queue.items = [{ sourceCommandId: 'target', queueItemId: 'queued' }];
+  const calls = [];
+  runtime.command = async (session, type, payload) => {
+    calls.push({ type, payload });
+    if (type === 'deleteQueueItem') {
+      slot.state.control.activeWorks = [{ sourceCommandId: 'other', foregroundExecutionId: 'unrelated' }, { sourceCommandId: 'target', foregroundExecutionId: 'correct' }];
+      return { status: 'noop' };
+    }
+    return { status: 'accepted' };
+  };
+  await runtime.cancelQueuedStep('history-session', slot, 'target');
+  assert.deepEqual(calls, [
+    { type: 'deleteQueueItem', payload: { queueItemId: 'queued' } },
+    { type: 'stop', payload: { expectedForegroundExecutionId: 'correct' } }
+  ]);
 });
 
 test('ZCode rejected inputs fail explicitly and accepted native queued inputs are not resubmitted', async t => {
@@ -488,6 +663,7 @@ test('ZCode stop targets the current foreground execution and waits for an inter
   await f.connection.call('turn/interrupt', { threadId: thread.id, turnId: started.params.turn.id });
   const stopped = await until(() => f.notifications.find(notification => notification.method === 'turn/completed' && notification.params.turn.status === 'interrupted'));
   assert.equal(stopped.params.turn.id, started.params.turn.id);
+  assert.equal(stopped.params.turn.items[0].content[0].text, 'hold this input');
   const command = await until(() => commands(f).find(request => request.params.type === 'stop'));
   assert.ok(command.params.payload.expectedForegroundExecutionId);
 });
@@ -599,12 +775,91 @@ test('ZCode local folder entries expose the app\'s fileName field and file reads
 
 test('ZCode accepts native tool-output and subagent-summary streaming paths without disconnecting', async t => {
   const f = await fixture(t), thread = await history(f);
+  const runtime = [...f.connection.runtimes.values()][0].runtime;
+  const slot = runtime.topics.get('conversation/history-session'), initialRow = slot.state.rows.window[0];
+  let originalTool;
+  f.connection.on('notification', notification => {
+    if (notification.params.item?.aggregatedOutput === 'First') originalTool = slot.state.rows.window.find(row => row.toolCallId === 'stream-fixture');
+  });
   f.send({ action: 'stream-paths' });
-  await until(() => f.notifications.some(notification => notification.params.item?.aggregatedOutput === 'First output'));
+  await until(() => f.notifications.some(notification => notification.method === 'item/commandExecution/outputDelta' && notification.params.delta === ' output'));
+  assert.equal(slot.state.rows.window[0], initialRow);
+  assert.equal(originalTool.output.text, 'First');
+  assert.equal(slot.state.rows.window.find(row => row.toolCallId === 'stream-fixture').output.text, 'First output');
   assert.equal(f.connection.ready, true);
   assert.equal(f.notifications.some(notification => notification.method === 'connection/closed'), false);
   const result = await f.connection.call('thread/turns/list', { threadId: thread.id });
-  assert.ok(result.data.flatMap(turn => turn.items).some(item => item.aggregatedOutput === 'First output'));
+  const turn = result.data.find(turn => turn.items.some(item => item.aggregatedOutput === 'First output'));
+  const item = turn.items.find(item => item.aggregatedOutput === 'First output');
+  const delta = f.notifications.find(notification => notification.method === 'item/commandExecution/outputDelta').params;
+  assert.equal(delta.offset, 'First'.length);
+  assert.equal(delta.historyEpoch, item.historyEpoch);
+  assert.equal(delta.historySequence, item.historySequence);
+  const read = await f.connection.call('thread/items/read', { threadId: thread.id, turnId: turn.id, itemIds: [item.id] });
+  assert.deepEqual(read.data, [{ turnId: turn.id, item }]);
+  const window = slot.state.rows;
+  slot.state.rows = { ...window, window: window.window.filter(row => row.rowId !== item.historyRowId) };
+  const older = await f.connection.call('thread/items/read', { threadId: thread.id, turnId: turn.id, itemIds: [item.id] });
+  slot.state.rows = window;
+  assert.deepEqual(older.data, read.data);
+  assert.equal(f.requests.filter(request => request.method === 'v4/conversation/rowsRange').at(-1).params.limit, 1);
+  assert.deepEqual((await f.connection.call('thread/items/read', { threadId: thread.id, turnId: 'other-turn', itemIds: [item.id] })).data, []);
+  await assert.rejects(f.connection.call('thread/items/read', { threadId: thread.id, turnId: turn.id, itemIds: ['r:other:2'] }), /Invalid ZCode message identity/);
+});
+
+test('ZCode matches interrupted prompts by command and falls back to the first input per turn', () => {
+  const connection = new ZCodeConnection(), completed = [];
+  connection.on('notification', ({ method, params }) => {
+    if (method === 'turn/completed') completed.push([params.turn.sourceCommandId, params.turn.items?.[0].content[0].text]);
+  });
+  const previous = { sessionId: 'fixture', seq: 1, rows: { window: [] }, control: { phase: 'idle' } };
+  const window = [
+    { rowId: 1, turnId: 1, kind: 'turnHeader', state: 'failed', sourceCommandId: 'a' },
+    { rowId: 2, turnId: 1, kind: 'userInput', sourceCommandId: 'other', text: 'Other input' },
+    { rowId: 3, turnId: 1, kind: 'userInput', sourceCommandId: 'a', text: 'First prompt' },
+    { rowId: 4, turnId: 2, kind: 'turnHeader', state: 'completedInterrupted' },
+    { rowId: 5, productTurnId: '2', kind: 'userInput', sourceCommandId: 'b', text: 'Second prompt' },
+    { rowId: 6, turnId: 2, kind: 'userInput', sourceCommandId: 'guide', text: 'Steer' }
+  ];
+  connection.project({ cwd: '/tmp', reviews: new Map() }, { ...previous, seq: 2, rows: { window } }, previous);
+  assert.deepEqual(completed, [['a', 'First prompt'], ['b', 'Second prompt']]);
+});
+
+test('ZCode streams appended command and reasoning text but replaces changed output and metadata', () => {
+  const connection = new ZCodeConnection(), notifications = [];
+  connection.on('notification', notification => notifications.push(notification));
+  const runtime = { cwd: '/tmp', reviews: new Map() };
+  let rows = [
+    { rowId: 1, turnId: 'turn', kind: 'toolCall', toolName: 'Bash', status: 'running', input: { command: 'echo fixture' }, output: { text: 'x'.repeat(1024 * 1024) } },
+    { rowId: 2, turnId: 'turn', kind: 'reasoning', state: 'running', text: 'First thought' }
+  ];
+  let previous = { sessionId: 'fixture', seq: 1, logEpoch: 'fixture-epoch', rows: { window: rows }, meta: {}, control: { phase: 'running' }, pendingInteractions: [], queue: { items: [] } };
+  const project = next => {
+    const state = { ...previous, seq: previous.seq + 1, rows: { window: next } };
+    connection.project(runtime, state, previous);
+    previous = state; rows = next;
+  };
+  project([{ ...rows[0], output: { text: rows[0].output.text + ' appended' } }, { ...rows[1], text: rows[1].text + ' continued' }]);
+  assert.deepEqual(notifications.map(({ method, params }) => [method, params.delta]), [
+    ['item/commandExecution/outputDelta', ' appended'], ['item/reasoning/summaryTextDelta', ' continued']
+  ]);
+  assert.deepEqual(notifications.map(({ params }) => [params.offset, params.baseSequence, params.previousSequence, params.historySequence]), [
+    [1024 * 1024, 1, 1, 2], ['First thought'.length, 1, 1, 2]
+  ]);
+  notifications.length = 0;
+  project([rows[0], { ...rows[1], text: rows[1].text + ' again' }]);
+  project([{ ...rows[0], output: { text: rows[0].output.text + ' again' } }, rows[1]]);
+  assert.equal(notifications[1].params.baseSequence, 2);
+  assert.equal(notifications[1].params.previousSequence, 3);
+  notifications.length = 0;
+  project([{ ...rows[0], output: { text: 'Replaced output' } }, { ...rows[1], text: 'Replaced thought' }]);
+  assert.equal(notifications[0].params.item.aggregatedOutput, 'Replaced output');
+  assert.deepEqual(notifications[1].params.item.summary, ['Replaced thought']);
+  notifications.length = 0;
+  project([{ ...rows[0], status: 'completed', output: { text: 'Replaced output plus final text' } }, { ...rows[1], state: 'complete', text: 'Replaced thought plus final text' }]);
+  assert.deepEqual(notifications.map(notification => notification.method), ['item/completed', 'item/completed']);
+  assert.equal(notifications[0].params.item.status, 'completed');
+  assert.deepEqual(notifications[1].params.item.summary, ['Replaced thought plus final text']);
 });
 
 test('ZCode ignores row updates outside the loaded window and keeps applying later state', async t => {

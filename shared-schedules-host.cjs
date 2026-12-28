@@ -7,6 +7,8 @@ const { ScheduleStore, checkScheduleRetry, scheduleDraftConflict, scheduleDraftS
 const { StateDatabase } = require('./sync-state.cjs');
 
 const leaseMs = 60000;
+const expiredDeliveryError = 'The delivery lock expired before confirming this run finished. Check its history before dismissing.';
+const unreviewedActiveReceipt = "status='sent' AND json_extract(payload,'$.active')=1 AND json_extract(payload,'$.needsReview') IS NOT 1";
 const schedulePageSize = 500;
 const schedulePageBytes = 4 * 1024 * 1024;
 const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 200;
@@ -60,6 +62,9 @@ class SharedScheduleDatabase {
       CREATE TABLE IF NOT EXISTS server_schedule_runners(machine TEXT PRIMARY KEY, owner TEXT NOT NULL);`);
     this.migrateScheduleDrafts();
     this.state = new StateDatabase(this.db);
+    // A full database still needs to open for cleanup. Retry this optional index on restart.
+    try { this.db.exec(`CREATE INDEX IF NOT EXISTS schedule_active_receipts ON tasks(machine,id) WHERE ${unreviewedActiveReceipt}`); }
+    catch (error) { if (error.errcode !== 13) throw error; }
   }
   migrateScheduleDrafts() {
     const migrated = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='park_schedule_duplicate'");
@@ -161,7 +166,7 @@ class SharedScheduleDatabase {
         task.error = task.status === 'unconfirmed' ? 'Delivery was not confirmed before the sending computer disconnected; check chat history before scheduling again.' : null;
         this.put(task, now);
       }
-      if (task?.delivery?.token === lease.token && task.status === 'sent' && task.active) this.put({ ...task, needsReview: true, error: 'The sending computer disconnected before confirming this run finished. Check its history before dismissing.' }, now);
+      if (task?.delivery?.token === lease.token && task.status === 'sent' && task.active) this.put({ ...task, needsReview: true, error: expiredDeliveryError }, now);
     }
     this.db.prepare('DELETE FROM leases WHERE expires_at<=?').run(now);
     const expired = this.db.prepare("SELECT payload FROM tasks WHERE status IN ('sent','cancelled') AND json_extract(payload,'$.active') IS NOT 1 AND updated_at<?").all(now - 7 * 86400000);
@@ -175,6 +180,18 @@ class SharedScheduleDatabase {
     const lease = this.db.prepare('SELECT * FROM leases WHERE resource=?').get(scope(task.machine, task.threadId));
     if (!lease || lease.kind !== kind || lease.token !== token || lease.owner !== owner || lease.expires_at <= now) throw new Error('This schedule lock expired. Reopen the editor or refresh schedules.');
     return lease;
+  }
+  hasDeliveryLease(task, now) {
+    return Boolean(this.db.prepare("SELECT 1 FROM leases WHERE resource=? AND token=? AND owner=? AND kind='delivery' AND task_id=? AND expires_at>?")
+      .get(scope(task.machine, task.threadId), task.delivery?.token ?? null, task.delivery?.owner ?? null, task.id, now));
+  }
+  repairExpiredReceipts(machine, now) {
+    const rows = this.db.prepare(`SELECT id FROM tasks WHERE ${unreviewedActiveReceipt}
+      ${machine === undefined ? '' : 'AND machine=?'}
+      AND NOT EXISTS (SELECT 1 FROM leases WHERE resource=json_array(tasks.machine,tasks.thread_id)
+        AND token=json_extract(tasks.payload,'$.delivery.token') AND owner=json_extract(tasks.payload,'$.delivery.owner')
+        AND kind='delivery' AND task_id=tasks.id AND expires_at>?)`).all(...(machine === undefined ? [] : [machine]), now);
+    for (const { id } of rows) this.put({ ...this.get(id), needsReview: true, error: expiredDeliveryError }, now);
   }
   request(method, args = {}, owner, now = Date.now()) {
     if (!validId(owner) || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid shared schedule request.');
@@ -318,15 +335,17 @@ class SharedScheduleDatabase {
     if (method === 'finish') {
       if (task.status === 'cancelled' && task.dismissed && task.delivery?.owner === owner && task.delivery.token === args.token) return task;
       if (!['sent', 'unconfirmed'].includes(args.status) || task.delivery?.owner !== owner || task.delivery.token !== args.token || !['sending', 'unconfirmed', 'sent'].includes(task.status)) throw new Error('This computer does not own the delivery receipt.');
+      const needsReview = args.status === 'sent' && !this.hasDeliveryLease(task, now);
       if (task.status === 'sent') {
         if (args.status !== 'sent' || task.turnId !== args.turnId) throw new Error('Receipt does not match the confirmed delivery.');
+        if (task.active && needsReview && !task.needsReview) return this.put({ ...task, needsReview: true, error: expiredDeliveryError }, now);
         return task;
       }
       if (args.status === 'sent' && !validId(args.turnId)) throw new Error('Missing confirmed turn.');
       Object.assign(task, { status: args.status, error: args.status === 'sent' ? null : 'Delivery was not confirmed; check chat history before scheduling again.' });
       if (args.status === 'sent') {
         retainScheduleIdentity(task);
-        Object.assign(task, { message: null, turnId: args.turnId, active: true, needsReview: false, sentAt: new Date(now).toISOString() });
+        Object.assign(task, { message: null, turnId: args.turnId, active: true, needsReview, sentAt: new Date(now).toISOString(), error: needsReview ? expiredDeliveryError : null });
       }
       this.put(task, now);
       if (args.status !== 'sent') this.db.prepare('DELETE FROM leases WHERE token=? AND owner=?').run(args.token, owner);
@@ -340,6 +359,7 @@ class SharedScheduleDatabase {
     }
     if (method === 'dismiss') {
       if (task.status === 'cancelled' && task.dismissed) return task;
+      if (task.status === 'sent' && task.active && !task.needsReview && !this.hasDeliveryLease(task, now)) task.needsReview = true;
       if (task.status !== 'duplicate' && task.status !== 'unconfirmed' && !(task.status === 'sent' && task.needsReview)) throw new Error('Only uncertain deliveries can be dismissed after checking history.');
       if (this.db.prepare('SELECT 1 FROM leases WHERE resource=?').get(resource)) throw new Error('A computer is still sending or editing this conversation.');
       return this.put({ ...retainScheduleIdentity(task), status: 'cancelled', active: false, needsReview: false, dismissed: true, message: null }, now);
@@ -351,6 +371,7 @@ class SharedScheduleDatabase {
     if (machine !== undefined || due) scope(machine, 'schedule-list');
     const paged = after !== undefined;
     if ((paged && after !== '' && !validId(after)) || (due !== undefined && (due !== true || !paged))) throw new Error('Invalid schedule page.');
+    if (!due) this.repairExpiredReceipts(machine, now);
     let listRevision;
     if (paged && !due) {
       listRevision = machine === undefined

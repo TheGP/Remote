@@ -2,6 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { AgentPool, agentId, agentTarget, poolOptions } = require('../agent-pool.cjs');
+const { ZCodeConnection } = require('../zcode.cjs');
+const { ClaudeCodeConnection } = require('../claude-code.cjs');
+const { randomUUID } = require('node:crypto');
 const { rendererMethods } = require('../providers.cjs');
 const { AgentWakeLock } = require('../wake-lock.cjs');
 const { ScheduleStore, Scheduler } = require('../scheduler.cjs');
@@ -66,6 +69,23 @@ test('parallel agents share a machine while models, chats, history and turns ret
   assert.equal(adapters.get('codex').calls.length + adapters.get('sample').calls.length, before);
 });
 
+test('queued command acknowledgements and the eventual turn use the same namespaced command identity', async t => {
+  const { pool, adapters } = fixture(t);
+  await pool.connect({ mode: 'local' });
+  const threadId = agentId('sample', 'thread', 'same-chat');
+  const adapter = adapters.get('sample');
+  adapter.call = async method => method === 'turn/start'
+    ? { turn: { id: 'queue-command', status: 'queued' } }
+    : { data: [{ id: 'native-turn', status: 'completed', sourceCommandId: 'queue-command',
+      items: [{ type: 'userMessage', id: 'prompt', sourceCommandId: 'queue-command' }] }], nextCursor: null };
+  const ack = await pool.call('turn/start', { threadId });
+  const history = await pool.call('thread/turns/list', { threadId });
+  assert.equal(history.data[0].sourceCommandId, ack.turn.id);
+  assert.equal(history.data[0].items[0].sourceCommandId, ack.turn.id);
+  assert.equal(pool.notification('sample', { method: 'item/started', params: { threadId: 'same-chat', turnId: 'native-turn', sourceCommandId: 'queue-command' } }).params.sourceCommandId, ack.turn.id);
+  assert.equal(pool.notification('sample', { method: 'turn/completed', params: { threadId: 'same-chat', turn: { id: 'native-turn', sourceCommandId: 'queue-command', status: 'completed' } } }).params.turn.sourceCommandId, ack.turn.id);
+});
+
 test('providers without projects inherit a unique matching workspace group without changing their owner', async t => {
   const { pool, registry, adapters } = fixture(t);
   registry.sample.methods = registry.sample.methods.filter(method => !method.startsWith('project/'));
@@ -116,6 +136,84 @@ test('project pages include workspace-only providers and keep unmatched chats in
   assert.deepEqual(other.data.map(thread => thread.id), [agentId('sample', 'thread', 'outside')]);
 });
 
+test('workspace providers share catalog loads and filter project membership before paging', async t => {
+  const pool = new AgentPool(), zcode = new ZCodeConnection(), claude = new ClaudeCodeConnection();
+  pool.session = {}; zcode.ready = true; zcode.session = {}; zcode.options = { localCwd: '/tmp' };
+  claude.ready = true; claude.session = {};
+  t.after(() => { zcode.disconnect(); claude.disconnect(); });
+  const folders = ['/work/a', '/work/b', '/work/ambiguous', '/unmatched'];
+  const rows = Array.from({ length: 300 }, (_, index) => ({ id: randomUUID(), cwd: folders[index % 4], name: 'Chat ' + index, preview: '', model: 'sonnet', createdAt: 400 - index, updatedAt: 400 - index }));
+  const sessions = rows.map(row => ({ sessionId: row.id, workspace: { workspacePath: row.cwd }, updatedAt: row.updatedAt * 1000 }));
+  for (const row of rows) claude.sessions.set(row.id, row);
+  let zcodeLoads = 0, claudeLoads = 0, zcodePages = 0, claudePages = 0;
+  zcode.runtime = async () => ({ cwd: '/tmp', request: async () => { zcodeLoads++; return { sessions }; } });
+  claude.discover = async () => { claudeLoads++; };
+  const connection = (id, methods, call) => ({ ready: true, provider: pool.catalog.registry[id], supports: method => methods.includes(method), call });
+  pool.connections.set('zcode', connection('zcode', ['thread/list'], (_method, params) => { zcodePages++; return zcode.list(params); }));
+  pool.connections.set('claude', connection('claude', ['thread/list'], (_method, params) => { claudePages++; return claude.call('thread/list', params); }));
+  pool.connections.set('codex', connection('codex', ['thread/list', 'project/list'], async () => ({ data: [], nextCursor: null })));
+  for (const [id, root] of [['a', folders[0] + '/'], ['b', folders[1]], ['duplicate-1', folders[2]], ['duplicate-2', folders[2]], ...Array.from({ length: 20 }, (_, i) => ['empty-' + i, '/empty/' + i])]) {
+    pool.project('codex', { id, roots: [{ path: root }] });
+  }
+  const groups = [null, ...pool.projects.keys()], query = { limit: 5, sortKey: 'updated_at' };
+  const pages = await Promise.all(groups.map(projectId => pool.call('thread/list', { ...query, projectId })));
+  assert.equal(zcodeLoads, 1); assert.equal(claudeLoads, 1);
+  assert.equal(zcodePages, groups.length); assert.equal(claudePages, groups.length);
+  for (const [index, projectId] of groups.entries()) {
+    const expected = projectId === 'a' ? [folders[0]] : projectId === 'b' ? [folders[1]] : projectId === null ? folders.slice(2) : [];
+    assert.equal(pages[index].data.length, expected.length ? 5 : 0);
+    assert.ok(pages[index].data.every(row => expected.includes(row.cwd) && (row.projectId || null) === projectId));
+    if (!expected.length) assert.equal(pages[index].nextCursor, null);
+  }
+  const first = pages[groups.indexOf('a')];
+  const next = await pool.call('thread/list', { ...query, projectId: 'a', cursor: first.nextCursor });
+  assert.equal(next.data.length, 5);
+  assert.ok(next.data.every(row => row.projectId === 'a' && !first.data.some(previous => previous.id === row.id)));
+  assert.equal(zcodeLoads, 1); assert.equal(claudeLoads, 1);
+  await pool.call('thread/list', { ...query, projectId: 'a' });
+  assert.equal(zcodeLoads, 2); assert.equal(claudeLoads, 2);
+  pool.project('codex', { id: 'a', roots: [{ path: '/changed' }] });
+  await assert.rejects(pool.call('thread/list', { ...query, projectId: 'a', cursor: next.nextCursor }), error => error.code === 'CONVERSATION_LIST_EXPIRED');
+});
+
+test('a workspace remap during listing refreshes the first page and expires a stale continuation', async t => {
+  const pool = new AgentPool(), claude = new ClaudeCodeConnection();
+  pool.session = {}; claude.ready = true; claude.session = {};
+  t.after(() => claude.disconnect());
+  const rows = ['/old', '/new', '/new'].map((cwd, index) => ({ id: randomUUID(), cwd, name: cwd, preview: '', model: 'sonnet', createdAt: 100 - index, updatedAt: 100 - index }));
+  for (const row of rows) claude.sessions.set(row.id, row);
+  let firstStarted, releaseFirst, scans = 0;
+  const started = new Promise(resolve => { firstStarted = resolve; });
+  const hold = new Promise(resolve => { releaseFirst = resolve; });
+  claude.discover = async () => { if (++scans === 1) { firstStarted(); await hold; } };
+  const native = { ready: true, provider: pool.catalog.registry.claude, supports: method => method === 'thread/list', call: (method, params) => claude.call(method, params) };
+  pool.connections.set('claude', native);
+  pool.project('codex', { id: 'project-a', roots: [{ path: '/old' }] });
+  const query = { projectId: 'project-a', limit: 1, sortKey: 'updated_at' };
+  const loading = pool.call('thread/list', query);
+  await started;
+  pool.project('codex', { id: 'project-a', roots: [{ path: '/new' }] });
+  releaseFirst();
+  const first = await loading;
+  assert.equal(scans, 2);
+  assert.deepEqual(first.data.map(row => row.id), [agentId('claude', 'thread', rows[1].id)]);
+  assert.ok(first.nextCursor);
+  let continuationStarted, releaseContinuation;
+  const continuation = new Promise(resolve => { continuationStarted = resolve; });
+  const wait = new Promise(resolve => { releaseContinuation = resolve; });
+  native.call = async (method, params) => {
+    const result = await claude.call(method, params);
+    continuationStarted(); await wait; return result;
+  };
+  const next = pool.call('thread/list', { ...query, cursor: first.nextCursor });
+  await continuation;
+  pool.project('codex', { id: 'project-a', roots: [{ path: '/old' }] });
+  releaseContinuation();
+  await assert.rejects(next, error => error.code === 'CONVERSATION_LIST_EXPIRED');
+  const refreshed = await pool.call('thread/list', query);
+  assert.deepEqual(refreshed.data.map(row => row.id), [agentId('claude', 'thread', rows[0].id)]);
+});
+
 test('sidebar search merges Codex message matches and provider title matches across pages', async t => {
   const { pool, registry, adapters } = fixture(t);
   registry.codex.methods.push('thread/search');
@@ -154,6 +252,108 @@ test('sidebar search merges Codex message matches and provider title matches acr
   const legacy = await pool.call('thread/list', { ...query, limit: 10 });
   assert.deepEqual(legacy.data.map(thread => thread.id), ['title-match', agentId('sample', 'thread', 'same-chat')]);
   assert.equal(legacy.errors, undefined);
+});
+
+test('emoji title search finds unloaded aliases and literal icons across providers and pages', async t => {
+  const { pool, adapters } = fixture(t);
+  await pool.connect({ mode: 'local' });
+  const rows = {
+    codex: [
+      { id: 'unrelated', name: ':red_circle: Unrelated', updatedAt: 60 },
+      { id: 'literal', name: '🔴 Regression literal', updatedAt: 50 },
+      { id: 'alias', name: ':red_circle: Regression first', updatedAt: 40 }
+    ],
+    sample: [
+      { id: 'older', name: ':large_red_circle: Regression older', updatedAt: 30 },
+      { id: 'both', name: ':red_circle: 🔴 Regression duplicate', updatedAt: 20 }
+    ]
+  };
+  for (const [id, adapter] of adapters) adapter.call = async (method, params) => {
+    assert.equal(method, 'thread/list');
+    const matches = rows[id].filter(row => row.name.includes(params.searchTerm));
+    const offset = Number(params.cursor || 0);
+    return { data: matches.slice(offset, offset + 1), nextCursor: offset + 1 < matches.length ? String(offset + 1) : null };
+  };
+  for (const searchTerm of ['🔴 Regression', ':red_circle: Regression']) {
+    const found = [], previews = new Set(); let cursor;
+    do {
+      const page = await pool.call('thread/list', { searchTerm, limit: 1, cursor }, undefined, { onSearchTitles: matches => matches.forEach(row => previews.add(row.id)) });
+      found.push(...page.data.map(row => row.id)); cursor = page.nextCursor;
+      assert.ok(found.length <= 4);
+    } while (cursor);
+    const expected = ['literal', 'alias', agentId('sample', 'thread', 'older'), agentId('sample', 'thread', 'both')];
+    assert.deepEqual(found, expected);
+    assert.deepEqual([...previews].sort(), expected.toSorted());
+  }
+});
+
+test('emoji title search uses a literal candidate and skips alias scans for providers with normalized search', async t => {
+  const { pool, registry, adapters } = fixture(t);
+  const { rawThreadTitle, matchesTitleText } = require('../title-icons.js');
+  registry.sample.normalizesTitleSearch = true;
+  await pool.connect({ mode: 'local' });
+  const rows = Array.from({ length: 2000 }, (_, index) => ({ id: `other-${index}`, name: `:red_circle: Other ${index}`, updatedAt: 2000 - index }));
+  rows.push({ id: 'encoded', name: ':large_red_circle: Specific regression :warning:', updatedAt: 0 });
+  rows.push({ id: 'literal', name: '🔴 Specific regression ⚠️', updatedAt: 0 });
+  const calls = [];
+  for (const [id, adapter] of adapters) adapter.call = async (method, params) => {
+    assert.equal(method, 'thread/list');
+    calls.push({ id, search: params.searchTerm });
+    const matches = rows.filter(row => id === 'sample' ? matchesTitleText(rawThreadTitle(row), params.searchTerm) : row.name.toLowerCase().includes(params.searchTerm.toLowerCase()));
+    const offset = Number(params.cursor || 0);
+    return { data: matches.slice(offset, offset + params.limit), nextCursor: offset + params.limit < matches.length ? String(offset + params.limit) : null };
+  };
+  for (const searchTerm of ['🔴 Specific regression', ':red_circle: Specific regression ⚠️', '🔴 Specific regression :warning:']) {
+    calls.length = 0;
+    const result = await pool.call('thread/list', { searchTerm, limit: 50 });
+    assert.deepEqual(result.data.map(row => row.id).sort(), ['encoded', 'literal', agentId('sample', 'thread', 'encoded'), agentId('sample', 'thread', 'literal')].sort());
+    assert.equal(result.nextCursor, null);
+    assert.equal(calls.filter(call => call.id === 'sample').length, 1);
+    assert.equal(calls.length, 3, `Title search made ${calls.length} provider requests`);
+    assert.ok(calls.some(call => call.id === 'codex' && call.search === 'regression'));
+  }
+});
+
+test('emoji title candidates preserve normalized matches in unloaded previews and titles', async t => {
+  const { pool, registry, adapters } = fixture(t);
+  registry.sample.defaultEnabled = false;
+  await pool.connect({ mode: 'local' });
+  const rows = [
+    { id: 'multiline', preview: ':red_circle:\nSpecific   regression' },
+    { id: 'mixed-icons', name: '🗂️ :red_circle: Another case' },
+    { id: 'unicode-case', name: ':red_circle: Étude' },
+    { id: 'info', name: ':information_source:info' },
+    { id: 'text-variant', name: '⚠︎' },
+    { id: 'emoji-only', name: ':red_circle: :warning:' },
+    { id: 'nonlatin', name: ':red_circle: 北京' },
+    { id: 'unknown-emoji', name: '🗂' },
+    { id: 'ordinary', name: 'Specific regression' },
+    ...Array.from({ length: 2000 }, (_, index) => ({ id: `other-${index}`, name: `Specific regression ${index}` }))
+  ].map((row, index, all) => ({ ...row, updatedAt: all.length - index }));
+  let calls = 0;
+  const asciiLower = value => value.replace(/[A-Z]/g, char => char.toLowerCase());
+  adapters.get('codex').call = async (method, params) => {
+    assert.equal(method, 'thread/list'); calls++;
+    const matches = rows.filter(row => asciiLower(row.name || row.preview).includes(asciiLower(params.searchTerm)));
+    const offset = Number(params.cursor || 0);
+    return { data: matches.slice(offset, offset + params.limit), nextCursor: offset + params.limit < matches.length ? String(offset + params.limit) : null };
+  };
+  for (const [searchTerm, expected] of [
+    ['🔴 Specific regression', ['multiline']],
+    ['🗂 🔴 Another case', ['mixed-icons']],
+    ['🔴 étude', ['unicode-case']],
+    ['ℹinfo', ['info']],
+    ['⚠️', ['text-variant', 'emoji-only']],
+    ['🔴 ⚠️', ['emoji-only']],
+    ['🔴 北京', ['nonlatin']],
+    ['🗂️', ['mixed-icons', 'unknown-emoji']]
+  ]) {
+    calls = 0;
+    const result = await pool.call('thread/list', { searchTerm, limit: 50 });
+    assert.deepEqual(result.data.map(row => row.id), expected, searchTerm);
+    assert.equal(result.nextCursor, null);
+    assert.ok(calls <= 13, `Search ${searchTerm} made ${calls} requests`);
+  }
 });
 
 test('completed project refreshes remove obsolete groups and partial or stale catalogs keep valid folders', async t => {
@@ -339,6 +539,23 @@ test('shared catalogs and histories preserve healthy results and identify a fail
     assert.deepEqual(error.providerErrors, [{ provider: 'codex', message: 'Codex unavailable' }, { provider: 'sample', message: 'Sample unavailable' }]);
     return true;
   });
+});
+
+test('merged conversation cursors can change page size without losing buffered rows', async t => {
+  const { pool, adapters } = fixture(t);
+  await pool.connect({ mode: 'local' });
+  for (const [provider, adapter] of adapters) {
+    const rows = Array.from({ length: 6 }, (_, i) => ({ id: provider + i, updatedAt: 20 - 2 * i - Number(provider === 'sample') }));
+    adapter.call = async (_method, { limit, cursor }) => {
+      const start = Number(cursor || 0), end = start + limit;
+      return { data: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
+    };
+  }
+  const first = await pool.call('thread/list', { limit: 7 });
+  const second = await pool.call('thread/list', { limit: 3, cursor: first.nextCursor });
+  const last = await pool.call('thread/list', { limit: 3, cursor: second.nextCursor });
+  assert.deepEqual([...first.data, ...second.data, ...last.data].map(row => row.updatedAt), Array.from({ length: 12 }, (_, i) => 20 - i));
+  assert.equal(last.nextCursor, null);
 });
 
 test('a failed provider during pagination does not discard the other provider’s remaining history', async t => {
@@ -640,4 +857,33 @@ test('alias replacement invalidates buffered native conversation pages', async t
   assert.ok(first.nextCursor);
   pool.setThreadAliases({ 'logical-chat': { nativeId: 'native-current', retiredNativeIds: ['native-retired'] } });
   await assert.rejects(pool.call('thread/list', { limit: 1, cursor: first.nextCursor }), /list expired/);
+});
+
+test('an evicted ZCode snapshot expires the entire retained project cursor', async t => {
+  const pool = new AgentPool(), zcode = new ZCodeConnection();
+  t.after(() => zcode.disconnect());
+  pool.session = {}; zcode.ready = true; zcode.session = {}; zcode.options = { localCwd: '/tmp' };
+  const folders = ['/tmp/project-a', '/tmp/project-b'];
+  const sessions = Array.from({ length: 8 }, (_, index) => ({ sessionId: `z-${index}`, workspace: { workspacePath: folders[Math.floor(index / 4)] }, updatedAt: (100 - index) * 1000 }));
+  zcode.runtime = async () => ({ cwd: '/tmp', request: async () => ({ sessions }) });
+  const connection = (id, methods, call) => ({ ready: true, provider: { id, normalizesTitleSearch: true }, supports: method => methods.includes(method), call });
+  pool.connections.set('zcode', connection('zcode', ['thread/list'], (method, params) => zcode.list(params)));
+  pool.connections.set('codex', connection('codex', ['thread/list', 'project/list'], async (method, params) => ({ data: [{ id: `c-${params.projectId}-${params.cursor || 0}`, projectId: params.projectId, updatedAt: 1 }], nextCursor: Number(params.cursor || 0) < 3 ? String(Number(params.cursor || 0) + 1) : null })));
+  pool.project('codex', { id: 'A', roots: [{ path: folders[0] }] });
+  pool.project('codex', { id: 'B', roots: [{ path: folders[1] }] });
+  const params = { limit: 1, sortKey: 'updated_at' };
+  const first = await pool.call('thread/list', { ...params, projectId: 'A' });
+  assert.equal(first.data[0].provider, 'zcode');
+  const nativeCursor = pool.pages.get(first.nextCursor).cursors.get('zcode');
+  for (let index = 0; index < 33; index++) await pool.call('thread/list', { ...params, projectId: 'B' });
+  assert.ok(pool.pages.has(first.nextCursor));
+  const expired = error => error.code === 'CONVERSATION_LIST_EXPIRED' && error.providerErrors === undefined;
+  await assert.rejects(pool.call('thread/list', { ...params, projectId: 'A', cursor: first.nextCursor }), expired);
+  const reloaded = await pool.call('thread/list', { ...params, projectId: 'A' });
+  assert.equal(reloaded.data[0].id, first.data[0].id);
+  const next = await pool.call('thread/list', { ...params, projectId: 'A', cursor: reloaded.nextCursor });
+  assert.equal(next.data[0].provider, 'zcode');
+  assert.notEqual(next.data[0].id, first.data[0].id);
+  pool.connections.delete('codex');
+  await assert.rejects(pool.call('thread/list', { ...params, cursor: nativeCursor }), expired);
 });

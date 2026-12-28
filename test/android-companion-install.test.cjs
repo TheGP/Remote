@@ -123,6 +123,7 @@ test('desktop setup installs a missing Android companion and preserves an existi
   const app = path.join(home, '.local/share/remote-codex-android/app');
   assert.ok(fs.existsSync(path.join(app, 'android/companion/relay.cjs')));
   assert.ok(fs.existsSync(path.join(app, 'node_modules/ws/index.js')));
+  assert.equal(typeof require(path.join(app, 'agent-pool.cjs')).AgentPool, 'function');
   const unit = fs.readFileSync(unitFile, 'utf8');
   assert.ok(unit.includes(`Environment="PATH=${path.dirname(process.execPath)}:${path.join(home, 'bin')}:`));
 

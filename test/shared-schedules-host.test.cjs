@@ -205,6 +205,7 @@ test('confirmed delivery keeps the chat locked until the owner confirms that exa
   const receipt = { id: 'task-a', token: claim.token, status: 'sent', turnId: 'native-turn' };
   const sent = f.a('finish', receipt, due + 2);
   assert.equal(sent.status, 'sent'); assert.equal(sent.active, true); assert.equal(sent.message, null);
+  assert.equal(sent.needsReview, false); assert.equal(f.a('finish', receipt, due + 3).needsReview, false);
   assert.equal(f.b('claim', { id: 'task-b' }, due + 3), null);
   assert.throws(() => f.b('edit-lock', { machine, threadId: sent.threadId }, due + 3), /Another computer/);
   assert.throws(() => f.b('finish', receipt, due + 3), /own the delivery receipt/);
@@ -245,11 +246,73 @@ test('a late positive native receipt resolves an expired send without a second d
   assert.equal(f.b('claim', { id: 'task-a' }, late + 1), null);
   const args = { id: 'task-a', token: claim.token, status: 'sent', turnId: 'late-confirmed-turn' };
   const receipt = f.a('finish', args, late + 2);
-  assert.equal(receipt.status, 'sent'); assert.equal(receipt.active, true); assert.equal(receipt.error, null); assert.equal(receipt.message, null);
+  assert.equal(receipt.status, 'sent'); assert.equal(receipt.active, true); assert.equal(receipt.needsReview, true); assert.match(receipt.error, /delivery lock expired/); assert.equal(receipt.message, null);
   assert.equal(f.a('finish', args, late + 3).sentAt, receipt.sentAt);
   assert.equal(f.b('claim', { id: 'task-b' }, late + 4), null);
   f.a('complete', { id: 'task-a', token: claim.token, turnId: 'late-confirmed-turn' }, late + 5);
   assert.ok(f.b('claim', { id: 'task-b' }, late + 6));
+});
+
+test('a full legacy database can open without the optional delivery receipt index', t => {
+  const f = fixture(t), task = f.create(), { db } = f.first;
+  db.exec('DROP INDEX schedule_active_receipts; VACUUM');
+  const pages = db.prepare('PRAGMA page_count').get().page_count;
+  assert.equal(db.prepare('PRAGMA freelist_count').get().freelist_count, 0);
+  const prototype = Object.getPrototypeOf(db), exec = prototype.exec;
+  const cap = t.mock.method(prototype, 'exec', function (sql) {
+    return exec.call(this, sql.replace('PRAGMA max_page_count=2097152', 'PRAGMA max_page_count=' + pages));
+  });
+  const full = new SharedScheduleDatabase(f.file); t.after(() => full.close());
+  cap.mock.restore();
+  assert.equal(full.request('list', {}, 'computer-a', now).result[0].id, task.id);
+  const index = "SELECT 1 FROM sqlite_master WHERE name='schedule_active_receipts'";
+  assert.equal(full.db.prepare(index).get(), undefined);
+  const reopened = new SharedScheduleDatabase(f.file); t.after(() => reopened.close());
+  assert.ok(reopened.db.prepare(index).get());
+});
+
+test('an upgraded helper exposes a stranded receipt for peer review without the original sender', t => {
+  const f = fixture(t);
+  f.create('task-a'); f.create('task-b'); f.create('healthy', 'healthy-"chat"');
+  const claim = f.a('claim', { id: 'task-a' }, due);
+  f.a('begin', { id: 'task-a', token: claim.token }, due + 1);
+  const late = due + leaseMs + 10;
+  assert.equal(f.b('list', {}, late).find(task => task.id === 'task-a').status, 'unconfirmed');
+  // Reproduce a late finish written by the previous helper after its delivery lease expired.
+  const stranded = { ...f.first.get('task-a'), status: 'sent', active: true, needsReview: false, error: null,
+    message: null, turnId: 'stranded-native-turn', sentAt: new Date(late).toISOString() };
+  f.first.put(stranded, late);
+  const healthyClaim = f.a('claim', { id: 'healthy' }, late);
+  f.a('begin', { id: 'healthy', token: healthyClaim.token }, late + 1);
+  const healthy = f.a('finish', { id: 'healthy', token: healthyClaim.token, status: 'sent', turnId: 'healthy-turn' }, late + 2);
+  const revision = f.first.db.prepare('SELECT value FROM schedule_profile_revision WHERE machine=?').get(machine).value;
+  f.first.db.exec('DROP INDEX schedule_active_receipts');
+  const upgraded = new SharedScheduleDatabase(f.file); t.after(() => upgraded.close());
+  const peer = (method, args = {}, at = late + 3) => upgraded.request(method, args, 'computer-b', at).result;
+  const page = peer('list', { machine, after: '', revision });
+  assert.notEqual(page.revision, revision);
+  const repaired = page.tasks.find(task => task.id === stranded.id);
+  assert.equal(repaired.status, 'sent'); assert.equal(repaired.active, true); assert.equal(repaired.needsReview, true);
+  assert.equal(repaired.turnId, stranded.turnId); assert.equal(repaired.sentAt, stranded.sentAt);
+  assert.deepEqual(upgraded.get(healthy.id), healthy);
+  assert.deepEqual(peer('list', { machine, after: '', revision: page.revision }, late + 4), { unchanged: true, revision: page.revision });
+  assert.equal(peer('claim', { id: 'task-b' }, late + 5), null);
+  assert.throws(() => peer('dismiss', { id: healthy.id }, late + 6), /Only uncertain deliveries/);
+  assert.equal(peer('dismiss', { id: stranded.id }, late + 7).dismissed, true);
+  assert.ok(peer('claim', { id: 'task-b' }, late + 8));
+});
+
+test('a peer can explicitly dismiss a stranded receipt before refreshing the list', t => {
+  const f = fixture(t); f.create('task-a'); f.create('task-b');
+  const claim = f.a('claim', { id: 'task-a' }, due);
+  f.a('begin', { id: 'task-a', token: claim.token }, due + 1);
+  const late = due + leaseMs + 10;
+  assert.equal(f.b('list', {}, late).find(task => task.id === 'task-a').status, 'unconfirmed');
+  f.first.put({ ...f.first.get('task-a'), status: 'sent', active: true, needsReview: false, error: null, message: null,
+    turnId: 'stranded-native-turn', sentAt: new Date(late).toISOString() }, late);
+  assert.equal(f.b('claim', { id: 'task-b' }, late + 1), null);
+  assert.equal(f.b('dismiss', { id: 'task-a' }, late + 2).dismissed, true);
+  assert.ok(f.b('claim', { id: 'task-b' }, late + 3));
 });
 
 test('a lost import acknowledgement cannot recreate a completed task after receipt payload cleanup', t => {

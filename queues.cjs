@@ -7,15 +7,26 @@ function validate(queue) {
 }
 
 class QueueStore {
-  constructor(directory) { this.directory = directory; }
+  constructor(directory) { this.directory = directory; this.messageCounts = new Map(); }
 
   file(key) { return path.join(this.directory, createHash('sha256').update(key).digest('hex') + '.json'); }
 
   hasMessages(key) {
     try {
-      const queue = JSON.parse(fs.readFileSync(this.file(key), 'utf8')); validate(queue);
-      return queue.messages.length > 0;
-    } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+      const file = this.file(key);
+      const stat = fs.statSync(file);
+      const cached = this.messageCounts.get(key);
+      if (cached && cached.stat.ino === stat.ino && cached.stat.size === stat.size && cached.stat.mtimeMs === stat.mtimeMs && cached.stat.ctimeMs === stat.ctimeMs) return cached.hasMessages;
+      const queue = JSON.parse(fs.readFileSync(file, 'utf8')); validate(queue);
+      if (queue.version !== 1 || queue.key !== key) throw new Error('Invalid saved message queue.');
+      const hasMessages = queue.messages.length > 0;
+      this.messageCounts.set(key, { stat, hasMessages });
+      return hasMessages;
+    } catch (error) {
+      this.messageCounts.delete(key);
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
   }
 
   list() {
@@ -34,12 +45,15 @@ class QueueStore {
     const file = this.file(queue.key);
     if (!queue.messages.length) {
       try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      this.messageCounts.delete(queue.key);
       return;
     }
     fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const data = { version: 1, key: queue.key, machine: queue.machine, thread: queue.thread, messages: queue.messages, paused: Boolean(queue.paused) };
     fs.writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600 });
     fs.renameSync(file + '.tmp', file);
+    this.messageCounts.delete(queue.key);
+    try { this.messageCounts.set(queue.key, { stat: fs.statSync(file), hasMessages: true }); } catch {}
   }
 }
 

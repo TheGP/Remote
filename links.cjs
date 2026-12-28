@@ -52,8 +52,10 @@ async function openFileLink(value, { cwd, settings, opener = 'vscode', openExter
   target.file = mapPath(target.file);
   const local = settings.mode === 'local';
   if (!['vscode', 'antigravity', 'gitferry', 'reveal'].includes(opener)) throw new Error('Choose a file opener in Settings.');
-  if (local && !(await fs.stat(target.file)).isFile()) throw new Error('This link does not point to a file.');
+  const stat = local ? await fs.stat(target.file) : null;
   current();
+  if (stat?.isDirectory()) return reveal(target.file);
+  if (stat && !stat.isFile()) throw new Error('This link does not point to a file or folder.');
   if (opener === 'reveal') {
     if (!local) throw new Error('Choose VS Code or GitFerry to open files on an SSH machine.');
     return reveal(target.file);

@@ -13,7 +13,7 @@ const { normalizeShortcuts, reorderShortcuts, validateMessagePin } = require('..
 const { stateKey } = require('../../sync-state.cjs');
 
 const rpcMethods = Object.freeze([
-  'thread/list', 'thread/read', 'thread/resume', 'thread/start', 'thread/turns/list',
+  'thread/list', 'thread/read', 'thread/resume', 'thread/start', 'thread/turns/list', 'thread/tokenUsage/read',
   'thread/items/read', 'thread/name/set', 'project/list', 'project/create',
   'thread/metadata/update', 'turn/start', 'turn/steer', 'turn/interrupt', 'model/list',
   'account/rateLimits/read', 'fs/readDirectory', 'skills/list', 'collaborationMode/list'

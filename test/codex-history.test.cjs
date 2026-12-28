@@ -6,7 +6,7 @@ const path = require('node:path');
 const { randomUUID, randomBytes, createHash } = require('node:crypto');
 const { gzipSync, gunzipSync } = require('node:zlib');
 const { pathToFileURL } = require('node:url');
-const { exportCodexHistory, importCodexHistory, extendsCodexHistory, matchesCodexHistory, CodexAttachmentStore } = require('../codex-history.cjs');
+const { exportCodexHistory, importCodexHistory, extendsCodexHistory, matchesCodexHistory, CodexAttachmentStore, maxHistoryBytes } = require('../codex-history.cjs');
 
 const checksum = data => createHash('sha256').update(data).digest('hex');
 const encode = rows => Buffer.from(rows.map(row => JSON.stringify(row) + '\n').join(''));
@@ -92,12 +92,105 @@ test('linked histories flatten archived parents only to the captured byte and or
 test('continuation filenames can differ from the logical conversation identity', async t => {
   const f = fixture(t), logicalId = randomUUID(), segmentId = randomUUID();
   const inherited = [f.meta(logicalId), user(1, 'Earlier continuation')];
-  f.write(inherited, segmentId);
+  const previous = f.write(inherited, segmentId);
+  const saved = await f.exportThread({ ...previous, id: logicalId });
+  assert.equal(saved.sourceBoundary.segmentId, segmentId);
   const current = f.write([f.meta(logicalId, { history_base: { thread_id: segmentId, end_ordinal_exclusive: 2, end_byte_offset: encode(inherited).length } }), assistant(4)]);
   const rows = decode(f.portable(await f.exportThread(current)));
   assert.equal(rows[0].payload.id, logicalId);
   assert.deepEqual(rows.map(row => row.ordinal), [0, 1, 4]);
   assert.equal(rows[1].payload.message, 'Earlier continuation');
+  fs.unlinkSync(previous.path);
+  const recovered = await exportCodexHistory({ thread: current, home: f.home, keepBlob: f.keepBlob, readBlob: f.readBlob, baseHistory: () => [saved] });
+  assert.deepEqual(decode(f.portable(recovered)), rows);
+});
+
+test('a same-thread segmented rollout selects the exact earlier boundary and rejects divergent copies', async t => {
+  const f = fixture(t), id = randomUUID();
+  const writeSegment = rows => f.write(rows, id + '_' + randomUUID());
+  const inherited = [f.meta(id), user(1, 'Original'), assistant(2)];
+  writeSegment(inherited);
+  const wrong = [f.meta(id), user(1, 'Original'), assistant(1)];
+  assert.equal(encode(wrong).length, encode(inherited).length);
+  writeSegment(wrong);
+  const current = writeSegment([{ ...f.meta(id, { history_base: { thread_id: id, end_ordinal_exclusive: 3, end_byte_offset: encode(inherited).length } }), ordinal: 3 }, user(4, 'Continuation')]);
+  current.id = id;
+  assert.deepEqual(decode(f.portable(await f.exportThread(current))).slice(1), [...inherited.slice(1), user(4, 'Continuation')]);
+  writeSegment([...inherited, user(3, 'After the boundary')]);
+  assert.deepEqual(decode(f.portable(await f.exportThread(current))).slice(1), [...inherited.slice(1), user(4, 'Continuation')]);
+  const different = [f.meta(id), user(1, 'Conflict'), assistant(2)];
+  assert.equal(encode(different).length, encode(inherited).length);
+  writeSegment(different);
+  await assert.rejects(f.exportThread(current), { code: 'HISTORY_BASE_UNAVAILABLE' });
+});
+
+test('identical records with different predecessor metadata are not duplicate segments', async t => {
+  const f = fixture(t), id = randomUUID();
+  const metadata = parentId => ({ ...f.meta(id, { history_base: { thread_id: parentId, end_ordinal_exclusive: 2, end_byte_offset: 200 } }), ordinal: 2 });
+  const first = [metadata(randomUUID()), user(3, 'Same text')];
+  const second = [metadata(randomUUID()), user(3, 'Same text')];
+  assert.equal(encode(first).length, encode(second).length);
+  f.write(first, id + '_' + randomUUID()); f.write(second, id + '_' + randomUUID());
+  const current = f.write([{ ...f.meta(id, { history_base: { thread_id: id, end_ordinal_exclusive: 4, end_byte_offset: encode(first).length } }), ordinal: 4 }, assistant(5)], id + '_' + randomUUID());
+  current.id = id;
+  await assert.rejects(f.exportThread(current), /ambiguous/);
+});
+
+test('a verified prior snapshot recovers a missing earlier segment including its images, without inventing a prefix', async t => {
+  const f = fixture(t), id = randomUUID(), image = path.join(f.cwd, 'original-image.png');
+  fs.writeFileSync(image, png);
+  const segmentId = randomUUID();
+  const previous = f.write([f.meta(id), user(1, 'Original'), imageRow(2, image)], id + '_' + segmentId);
+  previous.id = id;
+  const cache = {}, saved = await exportCodexHistory({ thread: previous, home: f.home, cache, keepBlob: f.keepBlob, readBlob: f.readBlob });
+  const base = { thread_id: id, end_ordinal_exclusive: 3, end_byte_offset: fs.statSync(previous.path).size };
+  assert.equal(saved.sourceBoundary.bytes, base.end_byte_offset);
+  assert.equal(saved.sourceBoundary.segmentId, segmentId);
+  fs.unlinkSync(previous.path); fs.unlinkSync(image);
+  const current = f.write([{ ...f.meta(id, { history_base: base }), ordinal: 3 }, assistant(4)], id + '_' + randomUUID());
+  current.id = id;
+  const recover = options => exportCodexHistory({ thread: current, home: f.home, keepBlob: f.keepBlob, readBlob: f.readBlob, ...options });
+  await assert.rejects(recover({}), { code: 'HISTORY_BASE_UNAVAILABLE' });
+  await assert.rejects(recover({ baseHistory: () => [{ ...saved, sourceBoundary: { ...saved.sourceBoundary, bytes: base.end_byte_offset + 1 } }] }), { code: 'HISTORY_BASE_UNAVAILABLE' });
+  const manifest = await recover({ baseHistory: () => [saved] });
+  assert.deepEqual(manifest.attachments, saved.attachments);
+  assert.deepEqual(decode(f.portable(manifest)).slice(1), [...decode(f.portable(saved)).slice(1), assistant(4)]);
+  assert.deepEqual(decode(f.portable(await recover({ cache }))), decode(f.portable(manifest)));
+  assert.deepEqual(decode(fs.readFileSync(current.path)).slice(1), [assistant(4)]);
+  fs.appendFileSync(current.path, encode([user(5, 'Follow-up')]));
+  assert.deepEqual(decode(f.portable(await recover({ cache }))), [...decode(f.portable(manifest)), user(5, 'Follow-up')]);
+});
+
+test('an unchanged legacy snapshot can recover an exact missing prefix by identity, bytes and ordinal', async t => {
+  const f = fixture(t), parent = f.create([user(1, 'Historic question')]);
+  const manifest = await f.exportThread(parent);
+  delete manifest.sourceBoundary;
+  const base = { thread_id: parent.id, end_ordinal_exclusive: 2, end_byte_offset: fs.statSync(parent.path).size };
+  fs.unlinkSync(parent.path);
+  const childId = randomUUID(), child = f.write([{ ...f.meta(childId, { history_base: base }), ordinal: 2 }, assistant(3)]);
+  const result = await exportCodexHistory({ thread: child, home: f.home, keepBlob: f.keepBlob, readBlob: f.readBlob, baseHistory: () => [manifest] });
+  assert.deepEqual(decode(f.portable(result)).slice(1), [user(1, 'Historic question'), assistant(3)]);
+});
+
+test('private recovery storage is only available for verified base segments', async t => {
+  const f = fixture(t), parent = f.create([user(1, 'Archived predecessor')]);
+  const base = { thread_id: parent.id, end_ordinal_exclusive: 2, end_byte_offset: fs.statSync(parent.path).size };
+  const recoveryRoot = path.join(f.directory, 'recovery');
+  fs.mkdirSync(recoveryRoot);
+  const saved = path.join(recoveryRoot, path.basename(parent.path));
+  fs.renameSync(parent.path, saved);
+  const childId = randomUUID(), child = f.write([{ ...f.meta(childId, { history_base: base }), ordinal: 2 }, user(3, 'New question')]);
+  const options = { home: f.home, keepBlob: f.keepBlob, recoveryRoot };
+  await assert.rejects(exportCodexHistory({ ...options, thread: { ...parent, path: saved } }), /outside its storage/);
+  const result = await exportCodexHistory({ ...options, thread: child });
+  assert.deepEqual(decode(f.portable(result)).slice(1), [user(1, 'Archived predecessor'), user(3, 'New question')]);
+  fs.copyFileSync(saved, parent.path);
+  assert.equal((await exportCodexHistory({ ...options, thread: child })).digest, result.digest);
+  await assert.rejects(exportCodexHistory({ ...options, thread: child, keepBlob: data => {
+    fs.appendFileSync(saved, encode([assistant(2)])); return f.keepBlob(data);
+  } }), /changed while exporting/);
+  const linked = path.join(f.directory, 'recovery-link'); fs.symlinkSync(recoveryRoot, linked);
+  await assert.rejects(exportCodexHistory({ ...options, thread: child, recoveryRoot: linked }), /symlink/);
 });
 
 test('one compressed stream round trips across multiple bounded blob chunks', async t => {
@@ -107,6 +200,23 @@ test('one compressed stream round trips across multiple bounded blob chunks', as
   for (const chunk of manifest.chunks) assert.ok(chunk.bytes <= 4 * 1024 * 1024);
   const imported = await f.importManifest(manifest);
   assert.equal(decode(fs.readFileSync(imported.path))[1].payload.message, text);
+});
+
+test('a rollout over the former 512 MiB decoded ceiling streams through export and import', { timeout: 240000 }, async t => {
+  const f = fixture(t), thread = f.create([]), text = 'a'.repeat(16 * 1024 * 1024);
+  for (let ordinal = 1; ordinal <= 33; ordinal++) fs.appendFileSync(thread.path, encode([user(ordinal, text)]));
+  const manifest = await f.exportThread(thread);
+  assert.ok(manifest.bytes > 512 * 1024 * 1024);
+  assert.equal(manifest.bytes, fs.statSync(thread.path).size);
+  assert.ok(manifest.chunks.every(chunk => chunk.bytes <= 4 * 1024 * 1024));
+  const imported = await f.importManifest(manifest);
+  assert.ok(fs.statSync(imported.path).size > 512 * 1024 * 1024);
+  const fd = fs.openSync(imported.path, 'r');
+  try {
+    const last = Buffer.alloc(6);
+    fs.readSync(fd, last, 0, last.length, fs.statSync(imported.path).size - last.length);
+    assert.equal(last.toString(), 'aa"}}\n');
+  } finally { fs.closeSync(fd); }
 });
 
 test('a first export packs independent gzip blocks into a few transfer chunks', async t => {
@@ -296,7 +406,7 @@ test('import validates chunk checksums, sizes, compression and total size before
     if (kind === 'corrupt-chunk') f.blobs.set(altered.chunks[0].hash, Buffer.alloc(altered.chunks[0].bytes));
     if (kind === 'wrong-size') altered.chunks[0].bytes += 1;
     if (kind === 'oversized-chunk') altered.chunks[0].bytes = 4 * 1024 * 1024 + 1;
-    if (kind === 'oversized-total') altered.bytes = 512 * 1024 * 1024 + 1;
+    if (kind === 'oversized-total') altered.bytes = maxHistoryBytes + 1;
     if (kind === 'wrong-digest') altered.digest = '0'.repeat(64);
     if (kind === 'wrong-identity') altered.id = randomUUID();
     if (kind === 'duplicate-meta') { const rows = decode(f.portable(manifest)); Object.assign(altered, f.replaceRows(manifest, [...rows, rows[0]])); }

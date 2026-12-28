@@ -1,8 +1,10 @@
+const { RemoteAgent } = require('./remote-agent.cjs');
 const { EventEmitter } = require('node:events');
 const { CodexConnection, connectionOptions: codexOptions } = require('./transport.cjs');
+const { ClaudeCodeConnection, connectionOptions: claudeOptions, methods: claudeMethods } = require('./claude-code.cjs');
 const { ZCodeConnection, connectionOptions: zcodeOptions, zcodeMethods } = require('./zcode.cjs');
 
-const rendererMethods = Object.freeze(['thread/list', 'thread/read', 'thread/resume', 'thread/start', 'thread/fork', 'thread/revert', 'thread/edit', 'thread/archive', 'thread/turns/list', 'thread/items/list', 'thread/items/read', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update', 'project/list', 'project/create', 'project/update', 'project/move', 'turn/start', 'turn/steer', 'turn/interrupt', 'model/list', 'account/read', 'account/rateLimits/read', 'fs/readDirectory', 'skills/list', 'collaborationMode/list', 'thread/compact/start', 'review/start', 'mcpServerStatus/list', 'queue/delete', 'queue/resume']);
+const rendererMethods = Object.freeze(['thread/list', 'thread/read', 'thread/resume', 'thread/start', 'thread/fork', 'thread/revert', 'thread/edit', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'thread/items/list', 'thread/items/read', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update', 'project/list', 'project/create', 'project/update', 'project/move', 'turn/start', 'turn/steer', 'turn/interrupt', 'model/list', 'account/read', 'account/rateLimits/read', 'fs/readDirectory', 'skills/list', 'collaborationMode/list', 'thread/compact/start', 'review/start', 'mcpServerStatus/list', 'queue/delete', 'queue/resume', 'queue/sendNow']);
 const providers = Object.freeze({
   codex: {
     id: 'codex', name: 'Codex', methods: [...rendererMethods.filter(method => !method.startsWith('queue/') && method !== 'thread/edit'), 'fs/readFile', 'thread/unsubscribe', 'experimentalFeature/list', 'thread/goal/get', 'thread/search'],
@@ -13,10 +15,16 @@ const providers = Object.freeze({
     create: () => new CodexConnection()
   },
   zcode: {
-    id: 'zcode', name: 'ZCode', methods: zcodeMethods, defaultEnabled: false,
+    id: 'zcode', name: 'ZCode', methods: zcodeMethods, defaultEnabled: false, normalizesTitleSearch: true, filtersWorkspace: true,
     permissionOptions: [{ value: 'workspace-write', label: 'Ask before changes' }, { value: 'danger-full-access', label: 'Full access' }],
     options: zcodeOptions,
-    create: () => new ZCodeConnection()
+    create: options => options.mode === 'ssh' ? new RemoteAgent() : new ZCodeConnection()
+  },
+  claude: {
+    id: 'claude', name: 'Claude Code', methods: claudeMethods, defaultEnabled: false, normalizesTitleSearch: true, filtersWorkspace: true,
+    permissionOptions: [{ value: 'workspace-write', label: 'Ask before changes' }, { value: 'danger-full-access', label: 'Full access' }],
+    options: claudeOptions,
+    create: options => options.mode === 'ssh' ? new RemoteAgent() : new ClaudeCodeConnection()
   }
 });
 
@@ -65,7 +73,7 @@ class AgentConnection extends EventEmitter {
   async connect(value) {
     const options = connectionOptions(value, this.registry);
     const provider = providerFor(options.provider, this.registry);
-    const adapter = provider.create();
+    const adapter = provider.create(options);
     this.disconnect();
     const session = { generation: ++this.generation };
     this.adapter = adapter; this.provider = provider; this.session = session;

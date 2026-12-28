@@ -142,6 +142,12 @@ function command(request) {
     if (turn) delta(envelope.sessionId, [{ op: 'row.upserted', row: { ...turn, state: 'completedInterrupted', endedAt: at + 10 } }, { op: 'state.updated', patch: { control: { ...value.control, phase: 'completedInterrupted', sessionEnded: true, canStop: false, stopState: 'idle', activeWorks: [] }, queue: { items: [], autoDrain: false, pauseReason: 'stopped' } } }]);
     return;
   }
+  if (envelope.type === 'sendQueuedNow') {
+    const item = value.queue.items.find(entry => entry.queueItemId === payload.queueItemId);
+    if (!item) return ack(request, envelope, null, 'noop');
+    ack(request, envelope);
+    return delta(envelope.sessionId, [{ op: 'state.updated', patch: { queue: { ...value.queue, items: value.queue.items.filter(entry => entry !== item) } } }]);
+  }
   if (envelope.type === 'compact') {
     ack(request, envelope);
     const first = Math.max(0, ...value.rows.window.map(entry => entry.rowId)) + 1;
@@ -215,6 +221,15 @@ process.on('message', control => {
   const value = sessions.get(control.sessionId || 'history-session');
   if (control.action === 'publish-edit') { const publish = deferredEdits.get(value.sessionId); deferredEdits.delete(value.sessionId); return publish?.(); }
   if (control.action === 'close') return process.exit(0);
+  if (control.action === 'long-turn') {
+    const turn = 'long-running-turn', first = value.rows.window.at(-1).rowId + 1;
+    const header = row(first, turn, 'turnHeader', { origin: 'userInput', executionKind: 'agent', state: 'running', startedAt: at });
+    const rows = [header, ...Array.from({ length: 210 }, (_, index) => row(first + index + 1, turn, 'assistantText', { text: 'Working', state: 'complete' }))];
+    return delta(value.sessionId, [
+      ...rows.map(row => ({ op: 'row.appended', row })),
+      { op: 'state.updated', patch: { control: { ...value.control, phase: 'running', sessionEnded: false, canStop: true, activeWorks: [{ kind: 'primaryTurn', foregroundExecutionId: 'execution', startedAt: at }] }, queue: { autoDrain: true, items: ['one', 'two'].map(name => ({ queueItemId: name, sourceCommandId: name, text: name, dispatch: { state: 'queued' } })) } } }
+    ]);
+  }
   if (control.action === 'gap') {
     value.seq += 3;
     return delta(value.sessionId, [{ op: 'state.updated', patch: { meta: { title: 'Recovered after gap', titleSource: 'custom' } } }]);

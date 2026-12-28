@@ -80,9 +80,8 @@ class DraftStore {
     if (this.lastTargets.get(target.machine) === signature) return;
     this.write(path.join(this.directory, `last-${hash(target.machine)}.json`), target); this.lastTargets.set(target.machine, signature);
   }
-  readImages(target, images) {
+  readImages(target, images, folder = this.folder(target)) {
     if (!images.length) return [];
-    const folder = this.folder(target);
     return images.map(image => {
       if (!image || !Object.hasOwn(mimeExtensions, image.mime) || !/^image-[a-f0-9]{64}\.(png|jpg|webp|gif)$/.test(image.file)) throw new Error('Invalid saved draft image.');
       const data = fs.readFileSync(path.join(folder, image.file));
@@ -91,13 +90,68 @@ class DraftStore {
   }
   read(target) {
     const value = this.metadata(target);
-    return value && { ...value, revision: draftRevision(value), images: this.readImages(target, value.images) };
+    if (!value) return null;
+    const revision = draftRevision(value);
+    const marker = path.join(this.folder(target), 'turn.json');
+    const held = fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, 'utf8'));
+    return { ...value, revision, images: this.readImages(target, value.images),
+      ...(held?.revision === revision && { recovery: held.recovery }) };
+  }
+  pendingFolder(target, turnId) {
+    if (target?.kind !== 'composer' || !target.threadId || target.itemId) throw new Error('Invalid pending draft target.');
+    const root = path.join(this.directory, 'pending', hash(draftKey(target)));
+    if (turnId === undefined) return root;
+    if (typeof turnId !== 'string' || !turnId || turnId.length > 200) throw new Error('Invalid pending turn.');
+    return path.join(root, hash(turnId));
+  }
+  pendingTurns(target) {
+    if (target.kind !== 'composer' || !target.threadId || target.itemId) return [];
+    const root = this.pendingFolder(target);
+    let files;
+    try { files = fs.readdirSync(root); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    return files.filter(file => /^[a-f0-9]{64}$/.test(file)).map(file => {
+      const held = JSON.parse(fs.readFileSync(path.join(root, file, 'turn.json'), 'utf8'));
+      const turnId = typeof held === 'string' ? held : held.turnId;
+      if (this.pendingFolder(target, turnId) !== path.join(root, file)) throw new Error('Invalid pending turn.');
+      const pending = { turnId, previousTurnId: held.recovery?.previousTurnId };
+      if (target.threadId.startsWith('agent:zcode:')) {
+        const metadata = this.parseMetadata(target, fs.readFileSync(path.join(root, file, 'draft.json'), 'utf8'));
+        pending.text = metadata.text.trim();
+        pending.attachmentCount = metadata.images.length;
+        pending.historyEpoch = held.recovery?.historyEpoch;
+        pending.sourceCommandId = held.recovery?.sourceCommandId;
+      }
+      return pending;
+    });
+  }
+  hold(target, turnId, revision, recovery) {
+    const folder = this.pendingFolder(target, turnId);
+    fs.mkdirSync(path.dirname(folder), { recursive: true, mode: 0o700 });
+    // Move the draft and all its attachments together, outside the synced draft list.
+    this.write(path.join(this.folder(target), 'turn.json'), { turnId, revision, recovery });
+    fs.renameSync(this.folder(target), folder);
+  }
+  settle(target, turnId, action) {
+    if (turnId === undefined) throw new Error('Missing pending turn.');
+    const folder = this.pendingFolder(target, turnId);
+    if (action === 'confirm') {
+      fs.rmSync(folder, { recursive: true, force: true });
+      return null;
+    }
+    if (action === 'restore' && !this.metadata(target)) {
+      fs.renameSync(folder, this.folder(target));
+      return null;
+    }
+    if (action !== 'restore' && action !== 'queue') throw new Error('Invalid pending draft action.');
+    const saved = this.parseMetadata(target, fs.readFileSync(path.join(folder, 'draft.json'), 'utf8'));
+    const { recovery } = JSON.parse(fs.readFileSync(path.join(folder, 'turn.json'), 'utf8'));
+    return { ...saved, recovery, images: this.readImages(target, saved.images, folder) };
   }
   last(machine) {
     try {
       const target = normalizeTarget(JSON.parse(fs.readFileSync(path.join(this.directory, `last-${hash(machine)}.json`), 'utf8')));
       if (target.machine !== machine) throw new Error('Invalid draft machine.');
-      const draft = this.read(target); return draft ? { target, draft } : null;
+      const draft = this.read(target); return draft || this.pendingTurns(target).length ? { target, draft } : null;
     } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
   save(target, patch) {
@@ -155,12 +209,18 @@ function registerDraftIpc(ipcMain, drafts, checkSender, onError = () => {}, chan
     try {
       checkSender(event);
       if (operation === 'draft-revision') return { value: draftRevision(drafts.metadata(target)) };
+      if (operation === 'settle-draft') {
+        const value = drafts.settle(target, patch, expected);
+        if (expected === 'restore' && !value) changed(target, false);
+        return { value };
+      }
       if (operation === 'consume-draft') {
         if (target?.kind !== 'composer' || !validDraftRevision(patch)) throw new Error('Invalid sent draft revision.');
         const saved = drafts.metadata(target);
-        if (!saved) return { value: true };
+        if (!saved) return { value: expected === undefined };
         if (draftRevision(saved) !== patch) return { value: false };
-        drafts.clear(target);
+        if (expected !== undefined) drafts.hold(target, expected, patch, writeId);
+        else drafts.clear(target);
         changed(target, false);
         return { value: true };
       }
@@ -211,7 +271,11 @@ function registerDraftIpc(ipcMain, drafts, checkSender, onError = () => {}, chan
           return reasoningFlags.includes(key) ? (saved === true) !== (value === true) : saved !== value;
         });
       }
-      if (operation === 'read-draft') { value = drafts.read(target); if (target.kind === 'composer') drafts.remember(target); }
+      if (operation === 'read-draft') {
+        value = drafts.read(target);
+        if (target.kind === 'composer') drafts.remember(target);
+        if (patch === 'with-pending') value = { draft: value, turns: drafts.pendingTurns(target) };
+      }
       else if (operation === 'save-draft') {
         const saved = drafts.save(target, patch);
         revision = draftRevision(saved);
@@ -224,7 +288,7 @@ function registerDraftIpc(ipcMain, drafts, checkSender, onError = () => {}, chan
       return revision === undefined ? { value } : { value, revision };
     } catch (error) { onError(error); return { error: error.message }; }
   };
-  for (const operation of ['read-draft', 'draft-revision', 'save-draft', 'clear-draft', 'consume-draft', 'last-draft', 'move-draft', 'save-draft-if-empty']) ipcMain.on(operation, (event, ...args) => {
+  for (const operation of ['read-draft', 'draft-revision', 'save-draft', 'clear-draft', 'consume-draft', 'settle-draft', 'last-draft', 'move-draft', 'save-draft-if-empty']) ipcMain.on(operation, (event, ...args) => {
     event.returnValue = request(operation, event, ...args);
   });
   ipcMain.handle('autosave-draft', (event, target, patch, expected, writeId) => request('save-draft', event, target, patch, expected, writeId, true));

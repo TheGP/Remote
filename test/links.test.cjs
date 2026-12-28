@@ -51,8 +51,33 @@ test('local file openers receive encoded paths and positions without executing f
   await assert.rejects(openFileLink(link, { ...options, opener: 'gitferry', application: () => '' }), /Install GitFerry/);
   await assert.rejects(openFileLink(link, { ...options, current: () => { throw new Error('Machine changed'); } }), /Machine changed/);
   await assert.rejects(openFileLink('missing.ts', options), /ENOENT/);
-  await assert.rejects(openFileLink(folder, options), /not point to a file/);
+
   assert.equal(opened.length, 3);
+});
+
+test('local folder links open the mapped directory regardless of the preferred file editor', async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-folder-link-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const directory = path.join(folder, 'some #folder'); fs.mkdirSync(directory);
+  const opened = [];
+  const options = { cwd: folder, settings: { mode: 'local' }, reveal: async target => opened.push(target), openExternal: () => assert.fail('Opened an editor for a folder'), application: () => assert.fail('Checked editor for a folder') };
+  for (const opener of ['vscode', 'antigravity', 'gitferry', 'reveal']) await openFileLink('some%20%23folder', { ...options, opener });
+  await openFileLink('/peer/project/folder', { ...options, mapPath: () => directory });
+  assert.deepEqual(opened, Array(5).fill(directory));
+  await assert.rejects(openFileLink('some%20%23folder', { ...options, current: () => { throw new Error('Machine changed'); } }), /Machine changed/);
+  assert.equal(opened.length, 5);
+  await assert.rejects(openFileLink('some%20%23folder', { ...options, reveal: async () => { throw new Error('Folder could not be opened'); } }), /Folder could not be opened/);
+});
+
+test('application bundles and symlinked bundles use file-manager reveal without launching anything', async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-package-link-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const bundle = path.join(folder, 'Example.app'); fs.mkdirSync(bundle);
+  const alias = path.join(folder, 'Alias'); fs.symlinkSync(bundle, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const revealed = [];
+  const options = { settings: { mode: 'local' }, cwd: folder, reveal: file => revealed.push(file), openExternal: () => assert.fail('Attempted to launch bundle') };
+  await openFileLink(bundle, options); await openFileLink(alias, options);
+  assert.deepEqual(revealed, [bundle, alias]);
 });
 
 test('SSH file links target the remote editor and never open a matching local path', async () => {

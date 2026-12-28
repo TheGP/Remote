@@ -2,6 +2,9 @@ const { EventEmitter } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { AgentConnection, connectionOptions, connectionKey, providerSettings } = require('./providers.cjs');
+const { rawThreadTitle, matchesTitleText, emojiSearchQueries } = require('./title-icons.js');
+const { workspacePath } = require('./thread-list.cjs');
+const emojiTitlePageSize = 200;
 
 function poolOptions(value = {}, registry) {
   connectionOptions(value, registry);
@@ -95,17 +98,33 @@ class AgentPool extends EventEmitter {
   }
   supports(method, provider = 'codex') { return this.catalog.describe(provider).methods.includes(method); }
 
-  item(provider, item) { return item ? { ...item, id: agentId(provider, 'item', item.id) } : item; }
-  turn(provider, turn) { return turn ? { ...turn, id: agentId(provider, 'turn', turn.id), ...(turn.items ? { items: turn.items.map(item => this.item(provider, item)) } : {}) } : turn; }
+  item(provider, item) {
+    return item ? { ...item, id: agentId(provider, 'item', item.id),
+      ...(item.sourceCommandId && { sourceCommandId: agentId(provider, 'turn', item.sourceCommandId) }) } : item;
+  }
+  turn(provider, turn) {
+    return turn ? { ...turn, id: agentId(provider, 'turn', turn.id),
+      ...(turn.sourceCommandId && { sourceCommandId: agentId(provider, 'turn', turn.sourceCommandId) }),
+      ...(turn.items ? { items: turn.items.map(item => this.item(provider, item)) } : {}) } : turn;
+  }
   thread(provider, thread) {
     if (!thread) return thread;
     let projectId = agentId(provider, 'project', thread.projectId);
     if (!projectId && !this.supports('project/list', provider) && thread.cwd) {
-      const normalize = value => value.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^([A-Z]):/, (_, drive) => drive.toLowerCase() + ':');
-      const cwd = normalize(thread.cwd), matches = [...this.projects.values()].filter(project => typeof project.roots?.[0]?.path === 'string' && normalize(project.roots[0].path) === cwd);
+      const cwd = workspacePath(thread.cwd), matches = [...this.projects.values()].filter(project => typeof project.roots?.[0]?.path === 'string' && workspacePath(project.roots[0].path) === cwd);
       if (matches.length === 1) projectId = matches[0].id;
     }
     return { ...thread, provider, id: this.threadIdentity(provider, thread.id), projectId, ...(thread.model ? { model: agentId(provider, 'model', thread.model) } : {}), ...(thread.turns ? { turns: thread.turns.map(turn => this.turn(provider, turn)) } : {}) };
+  }
+  workspaceFilter(projectId) {
+    const roots = new Map();
+    for (const project of this.projects.values()) {
+      if (typeof project.roots?.[0]?.path !== 'string') continue;
+      const root = workspacePath(project.roots[0].path);
+      roots.set(root, roots.has(root) ? null : project.id);
+    }
+    const exclude = projectId == null;
+    return { folders: [...roots].filter(([, id]) => id !== null && (exclude || id === projectId)).map(([root]) => root).sort(), exclude };
   }
   project(provider, project, remember = true) {
     if (!project) return project;
@@ -136,7 +155,7 @@ class AgentPool extends EventEmitter {
     const params = { ...message.params };
     const origin = provider === 'codex' && this.threadOrigins.get(params.threadId);
     if (origin && this.threadAliases.get(origin) !== params.threadId) return null;
-    for (const [key, kind] of [['threadId', 'thread'], ['turnId', 'turn'], ['itemId', 'item'], ['projectId', 'project']]) if (params[key] !== undefined) params[key] = kind === 'thread' ? this.threadIdentity(provider, params[key]) : agentId(provider, kind, params[key]);
+    for (const [key, kind] of [['threadId', 'thread'], ['turnId', 'turn'], ['sourceCommandId', 'turn'], ['itemId', 'item'], ['projectId', 'project']]) if (params[key] !== undefined) params[key] = kind === 'thread' ? this.threadIdentity(provider, params[key]) : agentId(provider, kind, params[key]);
     if (params.thread) params.thread = this.thread(provider, params.thread);
     if (params.turn) params.turn = this.turn(provider, params.turn);
     if (params.item) params.item = this.item(provider, params.item);
@@ -270,11 +289,25 @@ class AgentPool extends EventEmitter {
     if (canonicalThreadId !== requestedThreadId && result?.thread?.id === canonicalThreadId) result.requestedThreadId = requestedThreadId;
     return ['thread/list', 'project/list'].includes(method) ? { ...result, providers: [provider] } : result;
   }
-  async list(method, params, timeout, onSearchTitles) {
+  async list(method, params, timeout, onSearchTitles, retryWorkspace = true) {
     const projectProvider = method === 'thread/list' && params.projectId ? agentTarget(params.projectId, 'project').provider : null;
     const entries = [...this.connections].filter(([id, connection]) => connection.ready && connection.supports(method) && (!projectProvider || id === projectProvider || !connection.supports('project/list')));
     if (!this.ready) throw new Error('Connect to a coding agent first.');
     const filterFolders = method === 'thread/list' && Object.hasOwn(params, 'projectId') && entries.some(([, connection]) => !connection.supports('project/list'));
+    const workspaceFilter = filterFolders ? this.workspaceFilter(params.projectId) : undefined;
+    const workspaceSignature = JSON.stringify(workspaceFilter);
+    let workspaceChanged = false;
+    const workspaceCurrent = () => {
+      if (filterFolders) workspaceChanged ||= JSON.stringify(this.workspaceFilter(params.projectId)) !== workspaceSignature;
+      return !workspaceChanged;
+    };
+    const titleSources = new Map();
+    const alternateQueries = method === 'thread/list' ? emojiSearchQueries(params.searchTerm) : [];
+    for (const [id, connection] of entries.filter(([, connection]) => !connection.provider.normalizesTitleSearch)) for (const searchTerm of alternateQueries) {
+      const source = `${id}:emoji:${titleSources.size}`;
+      titleSources.set(source, { provider: id, searchTerm });
+      entries.push([source, connection]);
+    }
     const historySource = 'codex:history';
     const codex = method === 'thread/list' && params.searchTerm && !Object.hasOwn(params, 'projectId') && entries.find(([id, connection]) => id === 'codex' && connection.supports('thread/search'))?.[1];
     if (codex) entries.push([historySource, codex]);
@@ -282,23 +315,26 @@ class AgentPool extends EventEmitter {
       const [id, connection] = entries[0];
       let response;
       try { response = await connection.call(method, params, timeout); }
-      catch (error) { throw Object.assign(error, { providerErrors: [this.failure(id, method, error)] }); }
+      catch (error) {
+        if (error.code === 'CONVERSATION_LIST_EXPIRED') throw error;
+        throw Object.assign(error, { providerErrors: [this.failure(id, method, error)] });
+      }
       const result = this.result(id, method, response);
       if (method === 'thread/list' && params.searchTerm) onSearchTitles?.(result.data);
       return { ...result, providers: [id] };
     }
-    const signature = JSON.stringify([method, { ...params, cursor: undefined }, entries.map(([id]) => id)]);
+    const signature = JSON.stringify([method, { ...params, ...(method === 'thread/list' ? { limit: undefined } : {}), cursor: undefined }, entries.map(([id]) => id), workspaceFilter]);
     let previous = params.cursor ? this.pages.get(params.cursor) : null;
-    if (params.cursor && (!previous || previous.signature !== signature)) throw new Error('Conversation list expired. Refresh the list.');
+    if (params.cursor && (!previous || previous.signature !== signature)) throw Object.assign(new Error('Conversation list expired. Refresh the list.'), { code: 'CONVERSATION_LIST_EXPIRED' });
     const state = previous ? { ...previous, buffers: new Map([...previous.buffers].map(([id, values]) => [id, [...values]])), cursors: new Map(previous.cursors), ended: new Set(previous.ended), failures: new Map(previous.failures), projectIds: new Map([...previous.projectIds].map(([id, ids]) => [id, new Set(ids)])) } : { signature, buffers: new Map(), cursors: new Map(), ended: new Set(), failures: new Map(), session: this.session, projectIds: new Map(), projectBaseline: new Map(this.projects), projectScan: {} };
     if (method === 'project/list' && !previous) this.projectScan = state.projectScan;
-    const seenThreads = codex ? new Set(previous?.seenThreads) : null;
+    const seenThreads = codex || titleSources.size ? new Set(previous?.seenThreads) : null;
     const limit = params.limit || 50, data = [], providers = new Set();
     while (data.length < limit) {
       const results = await Promise.allSettled(entries.map(async ([source, connection]) => {
-        if (state.buffers.get(source)?.length || state.ended.has(source)) return;
-        const searchHistory = source === historySource;
-        const id = searchHistory ? 'codex' : source;
+        if (workspaceChanged || state.buffers.get(source)?.length || state.ended.has(source)) return;
+        const searchHistory = source === historySource, alternate = titleSources.get(source);
+        const id = searchHistory ? 'codex' : alternate?.provider || source;
         const seen = new Set();
         do {
           const cursor = state.cursors.get(source) || null;
@@ -314,9 +350,11 @@ class AgentPool extends EventEmitter {
             }
             response = { ...response, data: response.data.map(match => match.thread) };
           } else {
-            const native = this.nativeParams(id, { ...params, cursor, ...(projectProvider ? { projectId: id === projectProvider ? params.projectId : null } : {}) });
+            const native = this.nativeParams(id, { ...params, cursor, ...(alternate ? { searchTerm: alternate.searchTerm, limit: Math.max(params.limit || 50, emojiTitlePageSize) } : {}), ...(projectProvider ? { projectId: id === projectProvider ? params.projectId : null } : {}) });
+            if (workspaceFilter && connection.provider.filtersWorkspace && !connection.supports('project/list')) native.workspaceFilter = workspaceFilter;
             response = await connection.call(method, native, timeout);
           }
+          if (!workspaceCurrent()) return;
           const currentCatalog = this.session === state.session && this.projectScan === state.projectScan;
           const result = this.result(id, method, response, currentCatalog);
           providers.add(id);
@@ -326,18 +364,25 @@ class AgentPool extends EventEmitter {
             state.projectIds.set(id, seen);
             if (!result.nextCursor && currentCatalog) for (const [key, project] of state.projectBaseline) if (project.provider === id && !seen.has(key) && this.projects.get(key) === project) this.projects.delete(key);
           }
-          const rows = method === 'thread/list' && Object.hasOwn(params, 'projectId') ? result.data.filter(thread => (thread.projectId || null) === (params.projectId || null)) : result.data || [];
+          let rows = method === 'thread/list' && Object.hasOwn(params, 'projectId') ? result.data.filter(thread => (thread.projectId || null) === (params.projectId || null)) : result.data || [];
+          if (alternate) rows = rows.filter(thread => matchesTitleText(rawThreadTitle(thread), params.searchTerm));
           state.buffers.set(source, rows); state.cursors.set(source, result.nextCursor);
           if (!result.nextCursor) state.ended.add(source);
           if (!searchHistory && method === 'thread/list' && params.searchTerm && this.session === state.session) onSearchTitles?.(rows);
         } while (!state.buffers.get(source).length && !state.ended.has(source));
       }));
       if (this.session !== state.session) throw new Error('The agent connections changed.');
+      if (!workspaceCurrent()) {
+        if (!params.cursor && retryWorkspace) return this.list(method, params, timeout, onSearchTitles, false);
+        throw Object.assign(new Error('Conversation list expired. Refresh the list.'), { code: 'CONVERSATION_LIST_EXPIRED' });
+      }
+      const expired = results.find(result => result.status === 'rejected' && result.reason.code === 'CONVERSATION_LIST_EXPIRED');
+      if (expired) throw expired.reason;
       results.forEach((result, index) => {
         if (result.status !== 'rejected') return;
         const source = entries[index][0];
         const searchHistory = source === historySource;
-        state.failures.set(source, this.failure(searchHistory ? 'codex' : source, searchHistory ? 'thread/search' : method, result.reason));
+        state.failures.set(source, this.failure(searchHistory ? 'codex' : titleSources.get(source)?.provider || source, searchHistory ? 'thread/search' : method, result.reason));
         state.ended.add(source);
       });
       const available = entries.filter(([id]) => state.buffers.get(id)?.length);

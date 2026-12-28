@@ -199,9 +199,14 @@ class SharedSchedules {
     return this.store.tasks.find(task => task.id === id && task.sharedTo === this.key)?.sharedId ?? id;
   }
   failed(error) { if (this.error === error.message) return; this.log('schedule.sync.failed', { error: error.message }); this.error = error.message; this.changed(); }
-  async configure(value) {
+  async configure(value, checkChange = () => {}) {
     const options = sharingOptions(value);
-    if (this.enabled && this.state.receipts.length && !this.running && !this.changing && !this.bridge.busy) { await this.online(); await this.flushReceipts(false); }
+    checkChange(options);
+    if (this.enabled && this.state.receipts.length && !this.running && !this.changing && !this.bridge.busy) {
+      await this.online();
+      await this.flushReceipts(false);
+      checkChange(options);
+    }
     if (this.running || this.changing || this.bridge.busy || this.bridge.connecting || this.bridge.pending?.size || this.locks.size || this.state.receipts.length) throw new Error('Wait for schedule sync to finish and close message editors before changing sharing.');
     if (serverKey(options) !== this.key && this.store.tasks.some(task => task.status === 'pending' && task.sharedTo === this.key && !task.sharedImported && !task.sharedConflict)) throw new Error('Finish uploading scheduled messages before choosing another server or folder.');
     if (serverKey(options) !== this.key && this.tasks().some(task => ['pending', 'claimed', 'sending', 'unconfirmed'].includes(task.status) || task.active)) throw new Error('Cancel or finish shared schedules before choosing another server or folder.');
@@ -364,6 +369,31 @@ class SharedSchedules {
       else if (eligible.includes(token) || lease.expiresAt <= this.bridge.now()) this.locks.delete(token);
     }
   }
+  async findReceiptTurn(receipt, status, previous, current) {
+    let { cursor, matchingTurnId } = previous || {};
+    const matches = turn => turn.id === receipt.turnId || turn.sourceCommandId === receipt.turnId || Boolean(matchingTurnId && turn.id === matchingTurnId);
+    if (status?.thread?.historyMode === 'paginated') {
+      if (status.thread.id !== receipt.threadId || status.thread.cwd !== receipt.cwd) return {};
+      const seen = new Set();
+      for (let page = 0; page < 4 && current() && !receipt.completed; page++) {
+        if (seen.has(cursor)) throw new Error('Repeated history cursor while checking scheduled delivery.');
+        seen.add(cursor);
+        const result = await this.connection.call('thread/turns/list', { threadId: receipt.threadId, limit: 50, sortDirection: 'desc', itemsView: 'notLoaded', ...(cursor ? { cursor } : {}) }, 5000);
+        for (const turn of result.data) {
+          if (!matches(turn)) continue;
+          matchingTurnId = turn.id;
+          if (turn.statusKnown !== false) return { turn };
+        }
+        if (!result.nextCursor) return { exhausted: true };
+        cursor = result.nextCursor;
+      }
+      return { cursor, matchingTurnId };
+    }
+    const result = await this.connection.call('thread/read', { threadId: receipt.threadId, includeTurns: true }, 5000);
+    if (result.thread?.id !== receipt.threadId || result.thread.cwd !== receipt.cwd || !Array.isArray(result.thread.turns)) return {};
+    const turn = result.thread.turns.find(matches);
+    return turn?.statusKnown === false ? { exhausted: true } : { turn, exhausted: !turn };
+  }
   async flushReceipts(checkNative = true) {
     for (const receipt of [...this.state.receipts]) {
       if (receipt.server !== this.key) continue;
@@ -373,23 +403,44 @@ class SharedSchedules {
         if (!receipt.completed && receipt.machine !== this.machine()) continue;
         if (!receipt.completed) {
           const session = this.connection.session, now = this.bridge.now();
+          const machine = this.machine();
+          const current = () => this.connection.session === session && receipt.machine === this.machine();
           const checked = this.receiptChecks.get(receipt.token);
-          if (checked?.session === session && checked.machine === this.machine() && checked.nextAt > now) {
-            const status = await this.connection.call('thread/read', { threadId: receipt.threadId, includeTurns: false }, 5000).catch(() => ({}));
-            if (this.connection.session !== session || receipt.machine !== this.machine()) continue;
-            if (!receipt.completed && (status.thread?.id !== receipt.threadId || status.thread.cwd !== receipt.cwd || status.thread.status?.type !== 'idle')) continue;
-          }
+          const previous = checked?.session === session && checked.machine === machine ? checked : null;
+          const status = await this.connection.call('thread/read', { threadId: receipt.threadId, includeTurns: false }, 5000).catch(() => ({}));
+          if (!current()) continue;
+          const idle = status.thread?.id === receipt.threadId && status.thread.cwd === receipt.cwd && status.thread.status?.type === 'idle';
+          const queueDrained = idle && previous?.queuedMessageCount && !status.queuedMessageCount;
           if (!receipt.completed) {
-            this.receiptChecks.set(receipt.token, { session, machine: this.machine(), nextAt: now + historyRetryMs });
-            const result = await this.connection.call('thread/read', { threadId: receipt.threadId, includeTurns: true }, 5000).catch(error => {
+            if (previous?.nextAt > now && (!idle || previous.idle && !queueDrained)) {
+              if (status.queuedMessageCount) delete previous.missingSince;
+              previous.queuedMessageCount = status.queuedMessageCount;
+              if (!idle && previous.idle) {
+                previous.idle = false;
+                delete previous.cursor; delete previous.matchingTurnId; delete previous.missingSince;
+              }
+              continue;
+            }
+            const check = { session, machine, idle, queuedMessageCount: status.queuedMessageCount, nextAt: now + historyRetryMs };
+            this.receiptChecks.set(receipt.token, check);
+            const result = await this.findReceiptTurn(receipt, status, !queueDrained && previous?.idle === idle ? previous : null, current).catch(error => {
               this.log('schedule.receipt.deferred', { threadId: receipt.threadId, error: error.message }); return {};
             });
-            if (this.connection.session !== session || receipt.machine !== this.machine()) continue;
-            const turn = result.thread?.turns?.find(turn => turn.id === receipt.turnId);
+            if (!current()) continue;
             if (!receipt.completed) {
-              if (result.thread?.id !== receipt.threadId || result.thread.cwd !== receipt.cwd || !turn) continue;
-              if (!['completed', 'failed', 'interrupted'].includes(turn.status)) {
-                this.receiptChecks.set(receipt.token, { session, machine: this.machine(), nextAt: now + historyRecoveryMs });
+              if (!result.turn) {
+                check.cursor = result.cursor;
+                check.matchingTurnId = result.matchingTurnId;
+                // Require repeated idle history misses before making an accepted delivery reviewable.
+                if (idle && !status.queuedMessageCount && (result.exhausted || result.cursor)) {
+                  check.missingSince = previous?.missingSince ?? (result.exhausted ? now : undefined);
+                  if (result.exhausted && now - check.missingSince >= historyRetryMs) this.locks.delete(receipt.token);
+                }
+                continue;
+              }
+              if (!['completed', 'failed', 'interrupted'].includes(result.turn.status)) {
+                check.idle = false;
+                check.nextAt = now + historyRecoveryMs;
                 continue;
               }
               receipt.completed = true; this.save();
@@ -403,15 +454,18 @@ class SharedSchedules {
     }
   }
   matches(task, thread, before = false) {
-    return thread?.id === task.threadId && typeof task.cwd === 'string' && (thread.cwd === task.cwd || before && thread.cwd === task.sourceCwd) && (!task.message?.thread.createdAt || task.message.thread.createdAt === thread.createdAt);
+    // Native history rewrites can change createdAt without changing the verified conversation.
+    return thread?.id === task.threadId && typeof task.cwd === 'string' && (thread.cwd === task.cwd || before && thread.cwd === task.sourceCwd) &&
+      (!task.message?.thread.createdAt || task.message.thread.createdAt === thread.createdAt || Boolean(this.hasVerifiedHistory?.(task.threadId)));
   }
   completed({ threadId, turn } = {}) {
     if (!threadId || !turn?.id || !['completed', 'failed', 'interrupted'].includes(turn.status)) return;
-    const key = JSON.stringify([this.machine(), threadId, turn.id]);
-    this.finished.add(key);
-    if (this.finished.size > 1000) this.finished.delete(this.finished.values().next().value);
+    for (const id of [turn.id, turn.sourceCommandId].filter(Boolean)) {
+      this.finished.add(JSON.stringify([this.machine(), threadId, id]));
+      if (this.finished.size > 1000) this.finished.delete(this.finished.values().next().value);
+    }
     let changed = false;
-    for (const receipt of this.state.receipts) if (!receipt.completed && receipt.machine === this.machine() && receipt.threadId === threadId && receipt.turnId === turn.id) { receipt.completed = true; changed = true; }
+    for (const receipt of this.state.receipts) if (!receipt.completed && receipt.machine === this.machine() && receipt.threadId === threadId && (receipt.turnId === turn.id || receipt.turnId === turn.sourceCommandId)) { receipt.completed = true; changed = true; }
     if (changed) this.save();
   }
   async tick() {
@@ -434,13 +488,15 @@ class SharedSchedules {
           const local = this.resolveTask ? await this.resolveTask(task) : task;
           if (!local) continue;
           const before = await this.connection.call('thread/read', { threadId: task.threadId, includeTurns: false }, 5000);
-          if (!current() || !this.matches(local, before.thread, true) || before.thread.status?.type === 'active') continue;
+          if (!current() || before.thread?.status?.type === 'active' || before.queuedMessageCount) continue;
+          if (!this.matches(local, before.thread, true)) throw new Error('Scheduled conversation identity or project folder changed.');
           claim = await this.bridge.call('claim', { id: task.id });
           if (!claim) continue;
           this.locks.set(claim.token, { ...claim, threadId: task.threadId, kind: 'delivery' });
           if (this.resolveTask) { claim.task = await this.resolveTask(claim.task); if (!claim.task) continue; }
           const resumed = await this.connection.call('thread/resume', { threadId: task.threadId, excludeTurns: true, ...(claim.task.sourceCwd ? { cwd: claim.task.cwd } : {}) });
-          if (!current() || !this.matches(claim.task, resumed.thread) || resumed.thread.status?.type === 'active' || this.blocked(task.threadId)) continue;
+          if (!current() || resumed.thread?.status?.type === 'active' || resumed.queuedMessageCount || this.blocked(task.threadId)) continue;
+          if (!this.matches(claim.task, resumed.thread)) throw new Error('Scheduled conversation identity or project folder changed.');
           if (this.beforeSend) historyReservation = await this.beforeSend(task.threadId);
           await this.bridge.call('begin', { id: task.id, token: claim.token }); begun = true;
           let receipt;

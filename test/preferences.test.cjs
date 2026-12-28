@@ -252,6 +252,100 @@ test('invalid pins, excess pins, and failed writes preserve saved message pins',
   assert.throws(() => store.read(), /Invalid saved message pins/);
 });
 
+test('synced bookmark unions can exceed the local cap without blocking edits or removals', t => {
+  const file = fixture(t), store = new PreferencesStore(file);
+  const pin = { machine: 'access:local', threadId: 'chat', itemId: 'reply', turnId: 'turn', preview: 'Saved reply', pinned: true };
+  for (let index = 0; index < 52; index++) store.update({ messagePin: { ...pin, itemId: 'reply-' + index } }, { fromSync: true });
+  assert.equal(new PreferencesStore(file).read().messagePins[pin.machine].chat.length, 52);
+  assert.throws(() => store.update({ messagePin: pin }), /50 messages/);
+  store.update({ messagePin: { ...pin, itemId: 'reply-0', preview: 'Edited bookmark' } });
+  store.update({ messagePin: { ...pin, itemId: 'reply-1', pinned: false } });
+  assert.equal(store.read().messagePins[pin.machine].chat.length, 51);
+  store.update({ messagePin: { ...pin, itemId: 'reply-2', pinned: false } });
+  store.update({ messagePin: { ...pin, itemId: 'reply-3', pinned: false } });
+  store.update({ messagePin: pin });
+  assert.equal(store.read().messagePins[pin.machine].chat.length, 50);
+});
+
+test('bookmark overflow preserves the newest fifty for older versions and reconciles their edits', t => {
+  const file = fixture(t), store = new PreferencesStore(file);
+  const pin = { machine: 'access:local', threadId: 'chat', turnId: 'turn', preview: 'Saved reply', pinned: true };
+  for (let index = 0; index < 52; index++) store.update({ messagePin: { ...pin, itemId: 'reply-' + index, pinOrder: index } }, { fromSync: true });
+  let disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(disk.messagePins[pin.machine].chat.map(pin => pin.pinOrder), Array.from({ length: 50 }, (_, index) => index + 2));
+  assert.deepEqual(disk.messagePinOverflow[pin.machine].chat.map(pin => pin.pinOrder), [0, 1]);
+  assert.equal(store.read().messagePinOverflow, undefined);
+
+  // Older versions preserve the extra field while editing their visible bookmarks.
+  disk.theme = 'purple';
+  const visible = disk.messagePins[pin.machine].chat;
+  visible.splice(visible.findIndex(pin => pin.itemId === 'reply-51'), 1);
+  visible.find(pin => pin.itemId === 'reply-50').preview = 'Edited in the older app';
+  visible.push({ itemId: 'reply-0', turnId: 'turn', preview: 'Re-pinned in the older app', pinId: 'old-app-repin', pinOrder: 100 });
+  fs.writeFileSync(file, JSON.stringify(disk));
+  const merged = store.read().messagePins[pin.machine].chat;
+  assert.equal(merged.length, 51);
+  assert.equal(new Set(merged.map(pin => pin.itemId)).size, 51);
+  assert.equal(merged.some(pin => pin.itemId === 'reply-51'), false);
+  assert.equal(merged.find(pin => pin.itemId === 'reply-50').preview, 'Edited in the older app');
+  assert.equal(merged.at(-1).pinId, 'old-app-repin');
+
+  assert.deepEqual(store.recoverInterruptedRuns(), []);
+  disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(disk.messagePins[pin.machine].chat.length, 50);
+  assert.deepEqual(disk.messagePinOverflow[pin.machine].chat.map(pin => pin.itemId), ['reply-1']);
+  assert.equal(disk.theme, 'purple');
+  // A subsequent rollback can unpin the re-pinned message without resurrecting its previous copy.
+  disk.messagePins[pin.machine].chat.pop();
+  fs.writeFileSync(file, JSON.stringify(disk));
+  store.recoverInterruptedRuns();
+  disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(disk.messagePins[pin.machine].chat.length, 50);
+  assert.equal(disk.messagePinOverflow, undefined);
+  assert.deepEqual(store.read().messagePins[pin.machine].chat.map(pin => pin.itemId), Array.from({ length: 50 }, (_, index) => `reply-${index + 1}`));
+});
+
+test('startup migrates previously oversized bookmark arrays and preserves order across the overflow boundary', t => {
+  const file = fixture(t), store = new PreferencesStore(file);
+  const machine = 'access:local', pins = Array.from({ length: 52 }, (_, index) => ({ itemId: `pin-${index}`, turnId: 'turn', preview: 'Bookmark', pinOrder: index * 10 }));
+  const previous = { theme: 'purple', startupProjects: {}, messagePins: { [machine]: { chat: pins, other: [pins[0]] } } };
+  fs.writeFileSync(file, JSON.stringify(previous));
+  store.recoverInterruptedRuns();
+  let disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(disk.messagePins[machine].chat.length, 50);
+  assert.deepEqual(disk.messagePinOverflow[machine].chat, pins.slice(0, 2));
+  assert.deepEqual(store.read(), previous);
+  // The older app can receive an earlier bookmark and insert it before its current oldest visible one.
+  disk.messagePins[machine].chat.pop();
+  disk.messagePins[machine].chat.unshift({ itemId: 'older-received', turnId: 'turn', preview: 'Earlier bookmark', pinOrder: 5 });
+  fs.writeFileSync(file, JSON.stringify(disk));
+  store.recoverInterruptedRuns();
+  assert.deepEqual(store.read().messagePins[machine].chat.slice(0, 3).map(pin => pin.pinOrder), [0, 5, 10]);
+  disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(disk.messagePinOverflow[machine].chat.map(pin => pin.pinOrder), [0, 5]);
+  assert.deepEqual(disk.messagePins[machine].other, [pins[0]]);
+  let writes = 0;
+  const write = store.write.bind(store);
+  store.write = (...args) => { writes++; return write(...args); };
+  store.recoverInterruptedRuns();
+  assert.equal(writes, 0);
+});
+
+test('merging an earlier synced rank preserves the preceding unranked legacy bookmark', t => {
+  const file = fixture(t), store = new PreferencesStore(file), machine = 'access:local';
+  const pins = Array.from({ length: 52 }, (_, index) => ({ itemId: `pin-${index}`, turnId: 'turn', preview: 'Bookmark', pinOrder: index * 10 }));
+  delete pins[2].pinOrder;
+  fs.writeFileSync(file, JSON.stringify({ theme: 'system', startupProjects: {}, messagePins: { [machine]: { chat: pins } } }));
+  store.recoverInterruptedRuns();
+  assert.deepEqual(store.read().messagePins[machine].chat, pins);
+  const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  disk.messagePins[machine].chat.pop();
+  disk.messagePins[machine].chat.splice(1, 0, { itemId: 'earlier', turnId: 'turn', preview: 'Received on older app', pinOrder: 5 });
+  fs.writeFileSync(file, JSON.stringify(disk));
+  store.recoverInterruptedRuns();
+  assert.deepEqual(store.read().messagePins[machine].chat.slice(0, 4).map(pin => pin.itemId), ['pin-0', 'pin-2', 'earlier', 'pin-1']);
+});
+
 test('synced bookmarks keep their saved order when received out of order', t => {
   const store = new PreferencesStore(fixture(t));
   const pin = { machine: 'access:local', threadId: 'chat', turnId: 'turn', preview: 'Saved reply', pinned: true };
@@ -344,4 +438,29 @@ test('conversation notes persist per machine and chat, validate text and remove 
   const saved = new PreferencesStore(file).read();
   assert.equal(saved.conversationNotes['access:local']['chat-a'], undefined);
   assert.equal(saved.conversationNotes['access:local']['chat-b'], 'Other chat'); assert.equal(saved.conversationNotes['access:remote:22']['chat-a'], 'Other machine'); assert.equal(saved.theme, 'purple');
+});
+
+test('workflow shortcuts retain ordered steps and reject invalid iteration limits', t => {
+  const file = fixture(t), store = new PreferencesStore(file);
+  const workflow = { condition: 'No issues remain', steps: ['Fix it', 'Run tests'], maxIterations: 5, usePreviousReply: true, previousReplyPrompt: 'Start on a failure.', evaluationPrompt: 'Require all tests to pass.' };
+  const shortcut = { id: 'loop', label: 'Review & fix', prompt: '$cr ur changes', mode: 'fill', workflow };
+  const rules = structuredClone(require('../workflow-rules.js').defaultResponseRules);
+  rules.CONTINUE.word = 'FIX';
+  const custom = { ...shortcut, workflow: { ...workflow, responseRules: rules } };
+  store.update({ shortcuts: [custom] });
+  assert.deepEqual(new PreferencesStore(file).read().shortcuts, [custom]);
+  for (const patch of [{ retries: 4 }, { retries: -1 }, { DONE: { word: 'fix', when: 'Done' } }, { DONE: { word: 'OK', when: ' ' } }]) {
+    assert.throws(() => store.update({ shortcuts: [{ ...shortcut, workflow: { ...workflow, responseRules: { ...rules, ...patch } } }] }), /Invalid prompt/);
+  }
+  store.update({ shortcuts: [shortcut] });
+  assert.deepEqual(new PreferencesStore(file).read().shortcuts, [shortcut]);
+  for (const patch of [{ usePreviousReply: 'true' }, { previousReplyPrompt: undefined }, { previousReplyPrompt: ' ' },
+    { evaluationPrompt: '' }, { evaluationPrompt: 'x'.repeat(4001) }, { condition: ' ' }, { steps: [] }, { steps: Array(11).fill('step') }, { steps: [' '] },
+    { maxIterations: 0 }, { maxIterations: 1.5 }, { maxIterations: 11 }, { maxIterations: '5' }]) {
+    assert.throws(() => store.update({ shortcuts: [{ ...shortcut, workflow: { ...workflow, ...patch } }] }), /Invalid prompt/);
+  }
+  assert.throws(() => store.update({ shortcuts: [{ ...shortcut, mode: 'send' }] }), /Invalid prompt/);
+  const oversized = Array.from({ length: 6 }, (_, n) => ({ ...shortcut, id: String(n), workflow: { ...workflow, steps: Array(10).fill('x'.repeat(20000)) } }));
+  assert.throws(() => store.update({ shortcuts: oversized }), /1 MiB/);
+  assert.deepEqual(store.read().shortcuts, [shortcut]);
 });

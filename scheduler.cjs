@@ -170,11 +170,11 @@ class Scheduler {
         try {
           const before = await this.connection.call('thread/read', { threadId: task.threadId, includeTurns: false });
           if (!current()) break;
-          if (before.thread.status?.type === 'active') continue;
+          if (before.thread.status?.type === 'active' || before.queuedMessageCount) continue;
           const resumed = before.thread.status?.type === 'idle' ? before : await this.connection.call('thread/resume', { threadId: task.threadId, excludeTurns: true });
           if (!current()) break;
           const saved = this.store.tasks.find(entry => entry.id === task.id);
-          if (resumed.thread.status?.type === 'active' || this.blocked(task.threadId) || saved?.status !== 'pending' || Date.parse(saved.runAt) > now) continue;
+          if (resumed.thread.status?.type === 'active' || resumed.queuedMessageCount || this.blocked(task.threadId) || saved?.status !== 'pending' || Date.parse(saved.runAt) > now) continue;
           this.store.update(task.id, { status: 'sending', error: null });
           this.changed();
           try {

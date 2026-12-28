@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { SharedScheduleDatabase } = require('../shared-schedules-host.cjs');
 const { ConversationSync } = require('../conversation-sync.cjs');
-const { stateKey, hash, blobGraceMs } = require('../sync-state.cjs');
+const { StateDatabase, stateKey, hash, blobGraceMs } = require('../sync-state.cjs');
 
 const machine = 'access:conversation-host:22';
 const draft = text => ({ text, images: [], model: 'saved-model', effort: 'high', mode: 'default', access: 'read-only' });
@@ -40,6 +40,321 @@ function fixture(t) {
   return { directory, a: clients[0], b: clients[1] };
 }
 function operation(kind, id, value, opId = kind + '-' + id, base = 0) { return { kind, machine, id, value, opId, base }; }
+
+test('legacy shortcut writes preserve workflows and current editors can convert them explicitly', async t => {
+  const { a, b } = fixture(t);
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const workflow = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill', workflow: {
+    condition: 'Clean', steps: ['Fix'], maxIterations: 5, usePreviousReply: true,
+    previousReplyPrompt: 'Start on warnings.', evaluationPrompt: 'Check for remaining warnings.'
+  } };
+  const simple = { id: 'simple', label: 'Reply', prompt: 'Answer' };
+  a.edit('shortcuts', 'shortcuts', [workflow, simple]);
+  await a.sync.tick();
+  const { workflow: ignored, ...legacy } = workflow;
+  const updated = { ...simple, prompt: 'New reply' };
+  const oldSave = (value, opId) => b.database.request('state-push', {
+    operations: [operation('shortcuts', 'shortcuts', value, opId, b.database.state.get(key).revision)]
+  }, 'old-device').result[0];
+  b.database.db.exec('PRAGMA recursive_triggers=ON');
+  const legacyUpdate = b.database.db.prepare('UPDATE sync_entries SET value=? WHERE key=?');
+  legacyUpdate.run(JSON.stringify([simple, legacy]), key);
+  assert.deepEqual(b.database.state.get(key).value, [simple, workflow]);
+  assert.throws(() => legacyUpdate.run(JSON.stringify([simple]), key), /Update Remote Codex/);
+  oldSave([simple, workflow], 'old-reorder');
+  const partial = { ...workflow, workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  const previousSave = oldSave([updated, partial], 'old-workflow-editor');
+  assert.deepEqual(previousSave.current.value, [updated, workflow]);
+  const off = { ...partial, workflow: { ...partial.workflow, usePreviousReply: false } };
+  assert.deepEqual(oldSave([off], 'turn-off').current.value[0].workflow, { ...workflow.workflow, usePreviousReply: false });
+  const responseRules = { ...require('../workflow-rules.js').defaultResponseRules, retries: 0 };
+  const disabled = { ...workflow, workflow: { ...workflow.workflow, usePreviousReply: false, evaluationPrompt: 'Check tests.', responseRules } };
+  assert.deepEqual(oldSave([disabled, simple], 'disable').current.value, [disabled, simple]);
+  const replace = b.database.db.prepare('INSERT OR REPLACE INTO sync_entries SELECT key,kind,machine,id,revision,?,writer FROM sync_entries WHERE key=?');
+  b.database.db.exec(`DROP TRIGGER IF EXISTS preserve_workflow_prompts;
+    CREATE TRIGGER preserve_workflow_prompts BEFORE INSERT ON sync_entries BEGIN SELECT RAISE(ABORT,'Old trigger'); END`);
+  new StateDatabase(b.database.db);
+  replace.run(JSON.stringify([workflow, simple]), key);
+  assert.deepEqual(b.database.state.get(key).value[0].workflow, { ...workflow.workflow, responseRules });
+  // A reconnecting older helper replaces its trigger and saves without response rules.
+  b.database.db.exec(`DROP TRIGGER IF EXISTS preserve_workflow_prompts;
+    CREATE TRIGGER preserve_workflow_prompts BEFORE INSERT ON sync_entries BEGIN SELECT 1; END`);
+  replace.run(JSON.stringify([workflow, updated]), key);
+  assert.deepEqual(b.database.state.get(key).value, [{ ...workflow, workflow: { ...workflow.workflow, responseRules } }, updated]);
+  replace.run(JSON.stringify([disabled, simple]), key);
+  const other = { ...workflow, id: 'other' };
+  replace.run(JSON.stringify([other, updated, partial]), key);
+  assert.deepEqual(b.database.state.get(key).value, [other, updated, disabled]);
+  replace.run(JSON.stringify([updated, partial]), key);
+  assert.deepEqual(b.database.state.get(key).value, [updated, disabled]);
+  workflow.workflow.responseRules = responseRules;
+  oldSave([simple, workflow], 'enable');
+  const saved = oldSave([updated, legacy], 'old-move');
+  assert.deepEqual(saved.current.value, [updated, workflow]);
+  assert.throws(() => oldSave([updated], 'old-delete'), /Update Remote Codex/);
+  assert.throws(() => oldSave([{ ...legacy, prompt: 'Changed' }], 'old-edit'), /Update Remote Codex/);
+  assert.deepEqual(b.database.state.get(key), saved.current);
+  await a.sync.tick();
+  assert.deepEqual(a.local.get(key), [updated, workflow]);
+  a.sync.capture('shortcuts', machine, 'shortcuts', [updated, legacy], false, undefined, false, { removedWorkflowIds: [workflow.id] });
+  a.sync.capture('shortcuts', machine, 'shortcuts', [legacy, updated], false, undefined, false, { localShortcutMove: true });
+  await a.sync.tick();
+  await b.sync.tick();
+  assert.deepEqual(b.local.get(key), [legacy, updated]);
+});
+
+test('keeping a local shortcut edit preserves a workflow added on another computer', async t => {
+  const { a, b } = fixture(t);
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const original = { id: 'simple', label: 'Run', prompt: 'Test' };
+  const changed = { ...original, prompt: 'Run tests' };
+  const flow = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  a.edit('shortcuts', 'shortcuts', [original]);
+  await a.sync.tick(); await b.sync.tick();
+  a.edit('shortcuts', 'shortcuts', [original, flow]);
+  b.edit('shortcuts', 'shortcuts', [changed]);
+  await a.sync.tick(); await b.sync.tick();
+  await b.sync.resolve(key, 'local', b.sync.conflicts()[0].version);
+  await b.sync.tick(); await a.sync.tick();
+  assert.deepEqual(b.sync.queueErrors(), []);
+  assert.deepEqual(b.local.get(key), [changed, flow]);
+  assert.deepEqual(a.local.get(key), [changed, flow]);
+  const edited = { ...changed, label: 'Edited here' };
+  a.edit('shortcuts', 'shortcuts', [{ ...flow, id: changed.id }, flow]);
+  b.edit('shortcuts', 'shortcuts', [edited, flow]);
+  await a.sync.tick(); await b.sync.tick();
+  await b.sync.resolve(key, 'local', b.sync.conflicts()[0].version);
+  await b.sync.tick(); await a.sync.tick();
+  assert.deepEqual(b.sync.queueErrors(), []);
+  assert.deepEqual(a.local.get(key), [edited, flow]);
+});
+
+test('upgraded pending shortcut edits and reorders cannot drop unrelated workflows', async t => {
+  const { a, b } = fixture(t);
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const legacy = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill' };
+  const flow = { ...legacy, workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  const second = { ...flow, id: 'second' };
+  const simple = { id: 'simple', label: 'Reply', prompt: 'Answer' };
+  a.edit('shortcuts', 'shortcuts', [flow, second]);
+  await a.sync.tick(); await b.sync.tick();
+  b.edit('shortcuts', 'shortcuts', [legacy, { ...legacy, id: 'second' }, simple]);
+  b.restart();
+  b.sync.capture('shortcuts', machine, 'shortcuts', [simple, legacy, { ...legacy, id: 'second' }], false, undefined, false, { localShortcutMove: true });
+  await b.sync.tick();
+  assert.deepEqual(b.local.get(key), [simple, flow, second]);
+  assert.deepEqual(a.database.state.get(key).value, [simple, flow, second]);
+  b.sync.capture('shortcuts', machine, 'shortcuts', [simple, legacy], false, undefined, false, { removedWorkflowIds: [second.id] });
+  await b.sync.tick(); await a.sync.tick();
+  assert.deepEqual(a.local.get(key), [simple, flow]);
+  const op = operation('shortcuts', 'shortcuts', [simple, legacy], 'old-boolean', a.database.state.get(key).revision);
+  const [result] = a.database.request('state-push', { operations: [{ ...op, workflowAware: true }] }, 'previous-version').result;
+  assert.deepEqual(result.current.value, [simple, flow]);
+});
+
+test('incoming application failures retain remote records while healthy sync and explicit retries continue', async t => {
+  const { a, b } = fixture(t), failed = stateKey('note', machine, 'fails-locally'), healthy = stateKey('note', machine, 'healthy');
+  a.edit('note', 'fails-locally', 'Shared note to retry');
+  a.edit('note', 'healthy', 'Other shared note');
+  await a.sync.tick();
+  const apply = b.sync.apply;
+  b.sync.apply = (entry, ...args) => {
+    if (entry.key === failed) throw new Error('Local note storage unavailable');
+    return apply(entry, ...args);
+  };
+  b.edit('note', 'other-local', 'Keep sending my changes');
+  await b.sync.tick(); await a.sync.tick();
+  assert.equal(b.local.get(healthy), 'Other shared note');
+  assert.equal(a.local.get(stateKey('note', machine, 'other-local')), 'Keep sending my changes');
+  assert.equal(b.sync.state.entries[failed], undefined);
+  assert.equal(b.sync.state.applyErrors[failed].entry.value, 'Shared note to retry');
+  assert.deepEqual(b.sync.queueErrors().map(error => [error.key, error.message]), [[failed, 'Local note storage unavailable']]);
+  assert.equal(b.sync.error, null);
+  b.restart();
+  assert.equal(b.sync.queueErrors()[0].key, failed);
+  b.sync.retry(failed); await b.sync.tick();
+  assert.equal(b.local.get(failed), 'Shared note to retry');
+  assert.deepEqual(b.sync.queueErrors(), []);
+  b.restart(); assert.deepEqual(b.sync.queueErrors(), []);
+});
+
+test('a late incoming application failure cannot overwrite a newer successfully applied revision', async t => {
+  const { b } = fixture(t), sync = b.sync, key = stateKey('note', machine, 'latest');
+  sync.load();
+  const apply = sync.apply;
+  let rejectOld;
+  sync.apply = (entry, ...args) => entry.revision === 1 ? new Promise((resolve, reject) => { rejectOld = reject; }) : apply(entry, ...args);
+  const entry = { key, machine, kind: 'note', id: 'latest', revision: 1, value: 'Old note' };
+  const old = sync.applyIncoming(entry);
+  await sync.applyIncoming({ ...entry, revision: 2, value: 'Latest note' });
+  rejectOld(new Error('Old application failed')); await old;
+  assert.equal(sync.state.entries[key].value, 'Latest note');
+  assert.equal(b.local.get(key), 'Latest note');
+  assert.deepEqual(sync.queueErrors(), []);
+});
+
+test('a recovered incoming error is cleared durably even while its older checkpoint is writing', async t => {
+  const { b } = fixture(t), sync = b.sync;
+  sync.load();
+  const key = stateKey('note', machine, 'recovered'), entry = { key, machine, kind: 'note', id: 'recovered', revision: 1, value: 'Remote note' };
+  const apply = sync.apply;
+  sync.apply = () => { throw new Error('Local storage unavailable'); };
+  await sync.applyIncoming(entry); await sync.saveAsync();
+  assert.equal(sync.queueErrors().length, 1);
+  const older = sync.saveAsync();
+  sync.apply = apply;
+  await sync.applyIncoming(entry); await older;
+  assert.equal(sync.dirty, true);
+  b.restart();
+  assert.deepEqual(b.sync.queueErrors(), []);
+});
+
+test('incoming retries prioritize never-attempted entries ahead of persistent failures', async t => {
+  const { b } = fixture(t), sync = b.sync;
+  sync.load();
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  sync.state.applyErrors = {};
+  for (let index = 0; index < 100; index++) {
+    const id = String(index), key = stateKey('note', machine, id);
+    const entry = { key, kind: 'note', machine, id, revision: index + 1, value: 'Remote note' };
+    sync.state.applyErrors[key] = { revision: entry.revision, message: 'Still unavailable', entry };
+  }
+  const attempted = [];
+  sync.apply = entry => {
+    attempted.push(Number(entry.id));
+    if (Number(entry.id) < 80) throw new Error('Still unavailable');
+  };
+  for (let tick = 0; tick < 5; tick++) { await sync.tick(); now += 15000; }
+  assert.equal(new Set(attempted).size, 100);
+  assert.equal(sync.queueErrors().length, 80);
+});
+
+test('an edit of an unapplied remote value requires a conflict choice before replacing it', async t => {
+  const { a, b } = fixture(t), id = 'unobserved-note', key = stateKey('note', machine, id);
+  a.edit('note', id, 'Unapplied remote version'); await a.sync.tick();
+  const apply = b.sync.apply;
+  b.sync.apply = (entry, ...args) => {
+    if (entry.key === key) throw new Error('Local storage unavailable');
+    return apply(entry, ...args);
+  };
+  await b.sync.tick();
+  b.edit('note', id, 'New local version'); await b.sync.tick();
+  assert.equal(b.sync.conflicts()[0].remote.value, 'Unapplied remote version');
+  assert.equal(b.sync.conflicts()[0].local, 'New local version');
+  b.sync.apply = apply;
+  await b.sync.resolve(key, 'local', b.sync.conflicts()[0].version);
+  await b.sync.tick(); await a.sync.tick();
+  assert.equal(a.local.get(key), 'New local version');
+  assert.deepEqual(b.sync.conflicts(), []);
+  assert.deepEqual(b.sync.queueErrors(), []);
+});
+
+test('failed revisions remain separate from the last applied revision on disk and across upgrades', async t => {
+  const { a, b } = fixture(t), id = 'rollback-note', key = stateKey('note', machine, id);
+  a.edit('note', id, 'Previously applied'); await a.sync.tick(); await b.sync.tick();
+  const applied = b.sync.state.entries[key];
+  a.edit('note', id, 'Unseen remote edit'); await a.sync.tick();
+  b.sync.apply = () => { throw new Error('Disk full'); };
+  await b.sync.tick();
+  const file = b.sync.file, saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(saved.entries[key], applied);
+  const failed = saved.applyErrors[key];
+  assert.equal(failed.entry.value, 'Unseen remote edit');
+  const [oldClient] = b.database.request('state-push', { operations: [operation('note', id, 'Offline edit on an older build', 'rollback-edit', saved.entries[key].revision)] }, 'computer-old').result;
+  assert.equal(oldClient.conflict, true);
+  assert.equal(oldClient.current.value, 'Unseen remote edit');
+  b.restart();
+  assert.deepEqual(b.sync.queueErrors().map(error => error.key), [key]);
+  // Previous versions stored the failed revision in entries.
+  saved.entries[key] = failed.entry;
+  delete failed.entry;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  b.restart(); b.sync.load();
+  assert.equal(b.sync.state.entries[key], undefined);
+  assert.equal(b.sync.queueErrors()[0].key, key);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).entries[key], undefined);
+  await b.sync.hydrate();
+  assert.equal(b.local.get(key), 'Unseen remote edit');
+  assert.deepEqual(b.sync.queueErrors(), []);
+});
+
+test('older builds can pull failed revisions while new builds keep their download checkpoint', async t => {
+  const { a, b } = fixture(t), id = 'legacy-retry', key = stateKey('note', machine, id);
+  a.edit('note', id, 'Initial'); await a.sync.tick(); await b.sync.tick();
+  a.edit('note', id, 'Retry me'); a.edit('note', 'healthy-after', 'Healthy');
+  await a.sync.tick();
+  const apply = b.sync.apply;
+  b.sync.apply = (entry, ...args) => {
+    if (entry.key === key) throw new Error('Disk full');
+    return apply(entry, ...args);
+  };
+  await b.sync.tick();
+  const file = b.sync.file, saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.cursor, saved.applyErrors[key].revision - 1);
+  assert.equal(saved.pullCursor, b.sync.state.cursor);
+  const legacyPage = b.database.request('state-pull', { cursor: saved.cursor }, 'older-build').result;
+  assert.equal(legacyPage.entries.find(entry => entry.key === key).value, 'Retry me');
+
+  // Migrate snapshots from the first release that separated failed entries.
+  b.restart();
+  const previousFormat = { ...saved, cursor: saved.pullCursor };
+  delete previousFormat.pullCursor;
+  fs.writeFileSync(file, JSON.stringify(previousFormat));
+  b.sync.load();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cursor, saved.cursor);
+  assert.equal(b.sync.state.cursor, saved.pullCursor);
+  b.calls.length = 0;
+  await b.sync.tick();
+  assert.equal(b.calls.find(call => call.method === 'state-pull').args.cursor, saved.pullCursor);
+  assert.equal(b.local.get(key), 'Retry me');
+  const recovered = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(recovered.cursor, saved.pullCursor);
+  assert.equal(recovered.pullCursor, undefined);
+});
+
+test('an offline edit after a successful legacy replay keeps the recovered revision', async t => {
+  const { a, b } = fixture(t), id = 'legacy-recovered-note', key = stateKey('note', machine, id);
+  a.edit('note', id, 'Initial'); await a.sync.tick(); await b.sync.tick();
+  a.edit('note', id, 'Recovered'); await a.sync.tick();
+  b.sync.apply = () => { throw new Error('Disk full'); };
+  await b.sync.tick();
+  const file = b.sync.file, saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const page = b.database.request('state-pull', { cursor: saved.cursor }, 'legacy-client').result;
+  const recovered = page.entries.find(entry => entry.key === key);
+  // Older builds apply the page and save the entry, but retain unknown fields.
+  saved.entries[key] = recovered; saved.cursor = page.cursor;
+  b.local.set(key, recovered.value);
+  b.restart(); fs.writeFileSync(file, JSON.stringify(saved));
+  b.shared.enabled = false;
+  b.edit('note', id, 'Offline edit after recovery');
+  assert.equal(b.sync.state.pending[0].base, recovered.revision);
+  assert.deepEqual(b.sync.queueErrors(), []);
+  b.shared.enabled = true; await b.sync.tick(); await a.sync.tick();
+  assert.deepEqual(b.sync.conflicts(), []);
+  assert.equal(a.local.get(key), 'Offline edit after recovery');
+});
+
+test('retry skips entries repaired by hydration while another retry is awaiting completion', async t => {
+  const { b } = fixture(t), sync = b.sync;
+  sync.load();
+  const entries = ['slow', 'repaired'].map((id, index) => ({ key: stateKey('note', machine, id), kind: 'note', machine, id, revision: index + 1, value: id }));
+  sync.apply = () => { throw new Error('Disk full'); };
+  for (const entry of entries) { await sync.applyIncoming(entry); sync.applyRetries.delete(entry.key); }
+  let release, retryStarted;
+  const started = new Promise(resolve => { retryStarted = resolve; });
+  let repairedCalls = 0;
+  sync.apply = entry => {
+    if (entry.id === 'slow' && !release) return new Promise((resolve, reject) => { release = () => reject(new Error('Old retry failed')); retryStarted(); });
+    if (entry.id === 'repaired' && ++repairedCalls > 1) throw new Error('Unexpected duplicate retry');
+    return true;
+  };
+  const tick = sync.tick();
+  await started;
+  await sync.hydrate();
+  release(); await tick;
+  assert.equal(repairedCalls, 1);
+  assert.deepEqual(sync.queueErrors(), []);
+});
 
 test('conversation markers synchronize both ways and stay scoped to their machine and message', async t => {
   const { a, b } = fixture(t);
@@ -258,42 +573,53 @@ test('draft images require uploaded matching checksums and reach another client 
 
 test('a corrupted attachment download cannot overwrite the receiving client\'s local state', async t => {
   const { a, b } = fixture(t), bytes = Buffer.from('Correct attachment'), digest = a.sync.keepBlob(bytes);
+  const key = stateKey('draft', machine, 'chat-a');
   const value = { ...draft('Remote attachment'), images: [{ hash: digest, mime: 'image/png', name: 'fixture.png' }] };
-  a.edit('draft', 'chat-a', value); await a.sync.tick();
+  a.edit('draft', 'chat-a', value); a.edit('note', 'healthy-note', 'Other incoming note'); await a.sync.tick();
+  b.local.set(key, draft('Existing local draft'));
   const call = b.shared.bridge.call;
   b.shared.bridge.call = (method, args) => method === 'blob-get' ? Promise.resolve({ data: Buffer.from('Corrupted in transit').toString('base64') }) : call(method, args);
-  await assert.rejects(b.sync.tick(), /checksum/);
-  assert.equal(b.local.has(stateKey('draft', machine, 'chat-a')), false);
+  await b.sync.tick();
+  assert.equal(b.local.get(key).text, 'Existing local draft');
   assert.equal(fs.existsSync(b.sync.blobFile(digest)), false);
-  b.shared.bridge.call = call; await b.sync.tick();
-  assert.equal(b.local.get(stateKey('draft', machine, 'chat-a')).text, value.text);
+  assert.equal(b.local.get(stateKey('note', machine, 'healthy-note')), 'Other incoming note');
+  assert.match(b.sync.queueErrors().find(error => error.key === key).message, /checksum/);
+  b.restart(); assert.match(b.sync.queueErrors().find(error => error.key === key).message, /checksum/);
+  b.shared.bridge.call = call; b.sync.retry(key); await b.sync.tick();
+  assert.equal(b.local.get(key).text, value.text);
+  assert.deepEqual(b.sync.queueErrors(), []);
 });
 
 test('an existing cached attachment is checksum-verified before being applied', async t => {
   const { a, b } = fixture(t), bytes = Buffer.from('Original cached attachment'), digest = a.sync.keepBlob(bytes);
+  const key = stateKey('draft', machine, 'chat-a');
   const value = { ...draft('Remote attachment'), images: [{ hash: digest, mime: 'image/png', name: 'fixture.png' }] };
   a.edit('draft', 'chat-a', value); await a.sync.tick();
   fs.mkdirSync(path.dirname(b.sync.blobFile(digest)), { recursive: true });
   fs.writeFileSync(b.sync.blobFile(digest), 'Truncated cache contents');
-  await assert.rejects(b.sync.tick(), /checksum/);
-  assert.equal(b.local.has(stateKey('draft', machine, 'chat-a')), false);
-  assert.equal(fs.existsSync(b.sync.blobFile(digest)), false);
   await b.sync.tick();
-  assert.equal(b.local.get(stateKey('draft', machine, 'chat-a')).text, value.text);
+  assert.equal(b.local.has(key), false);
+  assert.equal(fs.existsSync(b.sync.blobFile(digest)), false);
+  assert.match(b.sync.queueErrors().find(error => error.key === key).message, /checksum/);
+  const now = Date.now() + 60001;
+  t.mock.method(Date, 'now', () => now);
+  await b.sync.tick();
+  assert.equal(b.local.get(key).text, value.text);
   assert.deepEqual(fs.readFileSync(b.sync.blobFile(digest)), bytes);
+  assert.deepEqual(b.sync.queueErrors(), []);
 });
 
 test('a failed cache write is retried even when the next pull has no newer conversation changes', async t => {
   const { a, b } = fixture(t), key = stateKey('pin', machine, 'chat-a');
   a.edit('pin', 'chat-a', true); await a.sync.tick();
   b.sync.load(); b.sync.save();
-  const open = fs.openSync;
-  fs.openSync = (file, ...args) => {
-    if (file === b.sync.file + '.tmp') throw new Error('Conversation cache disk is full');
+  const open = fs.promises.open;
+  fs.promises.open = (file, ...args) => {
+    if (file.startsWith(b.sync.file + '.') && file.endsWith('.tmp')) throw new Error('Conversation cache disk is full');
     return open(file, ...args);
   };
   try { await assert.rejects(b.sync.tick(), /cache disk is full/); }
-  finally { fs.openSync = open; }
+  finally { fs.promises.open = open; }
   const cursor = b.sync.state.cursor;
   assert.ok(cursor > 0); assert.equal(b.sync.dirty, true);
   assert.equal(JSON.parse(fs.readFileSync(b.sync.file, 'utf8')).cursor, 0);
@@ -364,6 +690,80 @@ test('typing journals only pending edits, survives restart before first upload, 
   assert.equal(b.local.get(stateKey('draft', machine, 'chat-a')).text, 'Typed after checkpoint');
   fs.writeFileSync(a.sync.file + '.outbox', older);
   a.restart(); assert.equal(a.sync.pending(), false);
+});
+
+test('an asynchronous checkpoint retains edits journaled while the snapshot is being written', async t => {
+  const { a } = fixture(t);
+  a.edit('draft', 'pending', draft('First value'));
+  let began, release;
+  const started = new Promise(resolve => { began = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (file, ...args) => {
+    if (file.startsWith(a.sync.file + '.') && file.endsWith('.tmp')) { began(); await held; }
+    return open(file, ...args);
+  });
+  const saving = a.sync.saveAsync(); await started;
+  a.edit('draft', 'pending', draft('Typed during checkpoint'));
+  release(); await saving;
+  const checkpoint = JSON.parse(fs.readFileSync(a.sync.file, 'utf8'));
+  const outbox = JSON.parse(fs.readFileSync(a.sync.file + '.outbox', 'utf8'));
+  assert.ok(outbox.sequence > checkpoint.sequence);
+  assert.equal(checkpoint.pending[0].value.text, 'First value');
+  assert.equal(a.sync.dirty, true);
+  a.restart(); a.sync.load();
+  assert.equal(a.sync.state.pending[0].value.text, 'Typed during checkpoint');
+});
+
+test('a newer synchronous checkpoint supersedes queued asynchronous snapshots without losing the latest outbox', async t => {
+  const { a } = fixture(t);
+  a.sync.load(); a.sync.state.cursor = 1;
+  let began, release;
+  const started = new Promise(resolve => { began = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  const open = fs.promises.open;
+  let opens = 0;
+  t.mock.method(fs.promises, 'open', async (file, ...args) => {
+    if (file.startsWith(a.sync.file + '.') && file.endsWith('.tmp')) { opens++; began(); await held; }
+    return open(file, ...args);
+  });
+  const first = a.sync.saveAsync(); await started;
+  a.sync.state.cursor = 2; const second = a.sync.saveAsync();
+  a.sync.state.cursor = 3; a.sync.save();
+  a.edit('draft', 'newer-edit', draft('Keep the new outbox'));
+  release(); await Promise.all([first, second]);
+  assert.equal(opens, 1);
+  assert.equal(JSON.parse(fs.readFileSync(a.sync.file, 'utf8')).cursor, 3);
+  a.restart(); a.sync.load();
+  assert.equal(a.sync.state.cursor, 3);
+  assert.equal(a.sync.state.pending[0].value.text, 'Keep the new outbox');
+});
+
+test('closing or changing the destination while a checkpoint is in flight flushes the latest snapshot', async t => {
+  for (const action of ['close', 'destination']) await t.test(action, async t => {
+    const { a } = fixture(t);
+    a.sync.load(); a.sync.state.cursor = 1;
+    const initial = a.sync.file, namespace = a.shared.key;
+    let began, release;
+    const started = new Promise(resolve => { began = resolve; });
+    const held = new Promise(resolve => { release = resolve; });
+    const open = fs.promises.open;
+    t.mock.method(fs.promises, 'open', async (file, ...args) => {
+      if (file.startsWith(initial + '.') && file.endsWith('.tmp')) { began(); await held; }
+      return open(file, ...args);
+    });
+    const saving = a.sync.saveAsync(); await started;
+    a.sync.state.cursor = 2;
+    if (action === 'close') a.restart();
+    else { a.shared.key += '-other'; a.sync.load(); a.sync.state.cursor = 3; await a.sync.saveAsync(); }
+    release(); await saving;
+    if (action === 'destination') {
+      assert.equal(JSON.parse(fs.readFileSync(a.sync.file, 'utf8')).cursor, 3);
+      a.shared.key = namespace;
+    }
+    a.sync.load();
+    assert.equal(a.sync.state.cursor, 2);
+  });
 });
 
 test('completion can be acknowledged only after observing the completed turn, even with the latest state revision', async t => {
@@ -501,6 +901,295 @@ test('an unavailable local blob does not block metadata and a repaired cache ret
   assert.equal(a.calls.filter(call => call.method === 'state-push').flatMap(call => call.args.operations).some(op => op.opId === operation), true);
 });
 
+test('project merges roll back together, replay once and keep stale writes out of deleted projects', t => {
+  const { a } = fixture(t);
+  const push = (...operations) => a.database.request('state-push', { operations, isolateErrors: true }, 'computer-0').result;
+  const pull = cursor => a.database.request('state-pull', { cursor }, 'computer-0').result.entries;
+  const merge = operation('projectMerge', 'old', { target: 'new' });
+  const original = { id: 'chat', project: 'old', preview: 'Before' };
+  push(operation('project', 'old', { provider: 'codex' }), operation('thread', 'chat', original));
+  assert.match(push(merge)[0].error, /available project/);
+  push(operation('project', 'new', { provider: 'codex' }));
+  a.database.db.exec("CREATE TRIGGER fail_merge BEFORE INSERT ON sync_ops BEGIN SELECT RAISE(ABORT,'Receipt failed'); END");
+  assert.match(push(merge)[0].error, /Receipt failed/);
+  assert.deepEqual(pull(3), []);
+  a.database.db.exec('DROP TRIGGER fail_merge');
+  const [saved] = push(merge);
+  assert.deepEqual(pull(3).map(entry => [entry.kind, entry.value]), [['thread', { ...original, project: 'new' }], ['project', null]]);
+  assert.equal(push(merge)[0].revision, saved.revision);
+  assert.deepEqual(pull(saved.revision), []);
+  const [late] = push(operation('thread', 'chat', { ...original, preview: 'After' }, 'later'));
+  assert.deepEqual(late.current.value, { ...original, preview: 'After', project: 'new' });
+});
+
+test('an older helper replacing a thread row cannot erase a manual title', t => {
+  const { a, b } = fixture(t);
+  const chat = { id: 'chat', name: 'Provider', updatedAt: 1 };
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0].current;
+  push(operation('thread', chat.id, chat));
+  const renamed = push(operation('threadName', chat.id, { name: 'Manual' }));
+  const replace = b.database.db.prepare('UPDATE sync_entries SET value=?, revision=revision+1 WHERE key=?');
+  const raw = () => b.database.db.prepare('SELECT value FROM sync_entries WHERE key=?').get(renamed.key).value;
+  assert.equal(raw(), JSON.stringify({ ...chat, name: 'Manual' }));
+  replace.run(JSON.stringify(chat), renamed.key);
+  assert.equal(a.database.state.get(renamed.key).value.name, 'Manual');
+  const reply = { ...chat, updatedAt: 2, preview: 'Reply' };
+  replace.run(JSON.stringify(reply), renamed.key);
+  const saved = a.database.state.get(renamed.key);
+  assert.equal(saved.manualName, true);
+  assert.deepEqual(saved.value, { ...reply, name: 'Manual' });
+  assert.equal(raw(), JSON.stringify(reply));
+  const edited = { ...reply, name: 'Renamed on the old client' };
+  replace.run(JSON.stringify(edited), renamed.key);
+  assert.deepEqual(a.database.state.get(renamed.key).value, edited);
+  assert.equal(a.database.state.get(renamed.key).manualName, true);
+  replace.run('null', renamed.key);
+  assert.equal(a.database.state.get(renamed.key).value, null);
+});
+
+test('legacy refreshes cannot undo two renames and a previous manual name can be restored', t => {
+  const { a, b } = fixture(t);
+  const chat = { id: 'chat', name: 'Provider', preview: 'Reply', updatedAt: 1 };
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0].current;
+  const { key } = push(operation('thread', chat.id, chat));
+  const replace = b.database.db.prepare('UPDATE sync_entries SET value=?, revision=revision+1 WHERE key=?');
+  const legacy = name => {
+    replace.run(JSON.stringify({ ...chat, name }), key);
+    return a.database.state.get(key).value.name;
+  };
+  push(operation('threadName', chat.id, { name: 'First' }));
+  push(operation('threadName', chat.id, { name: 'Second' }, 'second'));
+  assert.equal(legacy(chat.name), 'Second');
+  assert.equal(legacy('First'), 'First');
+  assert.equal(legacy('Second'), 'Second');
+  assert.equal(legacy('First'), 'First');
+  assert.equal(legacy(chat.name), 'First');
+});
+
+test('legacy restores of automatic titles work until a manual rename protects both provider names', t => {
+  const { a, b } = fixture(t);
+  const chat = { id: 'chat', name: 'Original', preview: 'Reply', updatedAt: 1 };
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0].current;
+  const { key } = push(operation('thread', chat.id, chat));
+  const legacy = b.database.db.prepare('UPDATE sync_entries SET value=?, revision=revision+1 WHERE key=?');
+  const generate = opId => push({ ...operation('thread', chat.id, { ...chat, name: 'Generated' }, opId), observedThreadRevision: a.database.state.get(key).revision });
+  generate('generate');
+  legacy.run(JSON.stringify(chat), key);
+  assert.deepEqual(a.database.state.get(key).value, chat);
+  generate('regenerate');
+  push(operation('threadName', chat.id, { name: 'Custom' }));
+  for (const name of [chat.name, 'Generated']) {
+    legacy.run(JSON.stringify({ ...chat, name }), key);
+    assert.equal(a.database.state.get(key).value.name, 'Custom');
+  }
+  push(operation('threadName', chat.id, { name: chat.name }, 'restore'));
+  push(operation('threadName', chat.id, { name: 'Newest' }, 'latest'));
+  legacy.run(JSON.stringify(chat), key);
+  assert.equal(a.database.state.get(key).value.name, 'Newest');
+});
+
+test('upgrading the previous trigger keeps ambiguous titles and publishes the new choices', t => {
+  const { a } = fixture(t), { db } = a.database;
+  const key = stateKey('thread', machine, 'chat'), chat = { id: 'chat', name: 'Legacy edit', preview: 'Reply' };
+  db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'thread', machine, chat.id, 12, JSON.stringify(chat), 'old');
+  db.prepare('INSERT INTO sync_thread_titles VALUES(?,?,1,?)').run(key, 'Saved', chat.name);
+  db.exec('DROP INDEX sync_title_choices');
+  const upgraded = new StateDatabase(db);
+  const [entry] = upgraded.request('state-pull', { cursor: 12 }, 'new').entries;
+  assert.deepEqual(entry.titleChoices, [chat.name]);
+  assert.equal(new StateDatabase(db).get(key).revision, entry.revision);
+  db.prepare("UPDATE sync_entries SET value=json_set(value,'$.name','Original'),revision=revision+1 WHERE key=?").run(key);
+  assert.equal(upgraded.get(key).value.name, 'Saved');
+  assert.deepEqual(upgraded.get(key).titleChoices, ['Original', chat.name]);
+});
+
+test('upgrade protects a manual rename even if only one of two provider titles survived', t => {
+  const { a } = fixture(t), { db } = a.database;
+  const key = stateKey('thread', machine, 'restored');
+  const chat = { id: 'restored', name: 'Custom', preview: 'Same reply' };
+  db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'thread', machine, chat.id, 4, JSON.stringify(chat), 'old');
+  db.prepare('INSERT INTO sync_thread_titles VALUES(?,?,1,?)').run(key, chat.name, 'Generated');
+  db.prepare("INSERT INTO sync_title_sources VALUES(?,?,'provider')").run(key, 'Generated');
+  db.exec('DROP TRIGGER sync_title_cleanup');
+  const upgraded = new StateDatabase(db);
+  assert.equal(upgraded.get(key).revision, 4);
+  db.prepare("UPDATE sync_entries SET value=json_set(value,'$.name','Original'),revision=5 WHERE key=?").run(key);
+  assert.equal(upgraded.get(key).value.name, chat.name);
+  assert.deepEqual(upgraded.get(key).titleChoices, ['Original']);
+  assert.equal(new StateDatabase(db).get(key).revision, 5);
+});
+
+test('resolving titles retires only the alternatives actually displayed', t => {
+  const { a } = fixture(t), { db, state } = a.database;
+  const key = stateKey('thread', machine, 'titles');
+  const push = op => a.database.request('state-push', { operations: [op] }, 'new').result[0];
+  push(operation('thread', 'titles', { id: 'titles', name: 'Saved' }));
+  db.prepare('INSERT INTO sync_thread_titles VALUES(?,?,1,NULL)').run(key, 'Saved');
+  const replace = db.prepare("UPDATE sync_entries SET value=json_set(value,'$.name',?),revision=revision+1 WHERE key=?");
+  for (let n = 1; n <= 9; n++) replace.run('Option ' + n, key);
+  const shown = state.get(key);
+  assert.equal(shown.titleChoices.length, 8);
+  assert.equal(push(operation('titleChoice', 'titles', { name: 'Option 1' }, 'hidden', shown.revision)).conflict, true);
+  const first = push(operation('titleChoice', 'titles', { name: 'Option 9' }, 'choose', shown.revision));
+  assert.deepEqual(first.current.titleChoices, ['Option 1']);
+  const second = push(operation('titleChoice', 'titles', { name: 'Option 9' }, 'keep', first.revision));
+  assert.equal(second.current.titleChoices, undefined);
+});
+
+test('a lost acknowledgement for an unchanged legacy preview cannot roll back a newer reply', t => {
+  const { a } = fixture(t);
+  const chat = { id: 'chat', name: 'Original', preview: 'First', updatedAt: 1 };
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0];
+  push(operation('thread', chat.id, chat));
+  push(operation('threadName', chat.id, { name: 'Custom' }));
+  const stale = push(operation('thread', chat.id, chat, 'stale'));
+  const repeat = operation('thread', chat.id, chat, 'repeat');
+  assert.equal(push(repeat).revision, stale.revision);
+  const latest = push({ ...operation('thread', chat.id, { ...chat, preview: 'Latest', updatedAt: 2 }, 'latest'), observedThreadRevision: stale.revision });
+  const retry = push(repeat);
+  assert.equal(retry.revision, stale.revision);
+  assert.deepEqual(retry.current, latest.current);
+});
+
+test('a full database migrates a large manual title catalog and restores the page limit', t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('PRAGMA page_size=4096');
+  new StateDatabase(db);
+  db.exec('DROP TRIGGER sync_legacy_rename; DROP TRIGGER sync_title_cleanup; DROP TABLE sync_thread_titles; DROP TABLE sync_title_sources');
+  const insert = db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)');
+  for (let i = 1; i <= 500; i++) {
+    const id = 'legacy-' + i, name = 'Saved ' + i + ' ' + 'x'.repeat(160);
+    insert.run(stateKey('thread', machine, id), 'thread', machine, id, i, JSON.stringify({ id, name, manualName: true }), 'old');
+  }
+  const pages = () => db.prepare('PRAGMA page_count').get().page_count;
+  const limit = () => db.prepare('PRAGMA max_page_count').get().max_page_count;
+  const original = pages();
+  db.exec(`PRAGMA max_page_count=${original}`);
+  const migrated = new StateDatabase(db);
+  assert.ok(pages() > original + 16);
+  assert.equal(limit(), pages());
+  assert.equal(db.prepare('SELECT count(*) AS n FROM sync_thread_titles WHERE manual=1').get().n, 500);
+  const key = stateKey('thread', machine, 'legacy-500');
+  assert.equal(migrated.get(key).value.name, 'Saved 500 ' + 'x'.repeat(160));
+  assert.deepEqual(new StateDatabase(db).get(key), migrated.get(key));
+});
+
+test('title migration keeps manual names outside the legacy preview without bumping revisions', t => {
+  const { a } = fixture(t), { db } = a.database;
+  const chat = { id: 'chat', name: 'Saved', preview: 'Reply' };
+  const key = stateKey('thread', machine, chat.id);
+  db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'thread', machine, chat.id, 1, JSON.stringify({ ...chat, manualName: true }), 'older');
+  db.exec('CREATE TRIGGER IF NOT EXISTS preserve_thread_name AFTER UPDATE OF value ON sync_entries BEGIN SELECT 1; END');
+  db.exec("CREATE TRIGGER fail_migration BEFORE UPDATE ON sync_entries BEGIN SELECT RAISE(ABORT,'Migration failed'); END");
+  const limit = db.prepare('PRAGMA max_page_count').get().max_page_count;
+  assert.throws(() => new StateDatabase(db), /Migration failed/);
+  assert.equal(db.prepare('PRAGMA max_page_count').get().max_page_count, limit);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name='preserve_thread_name'").get());
+  assert.equal(db.prepare('SELECT 1 FROM sync_thread_titles WHERE key=?').get(key), undefined);
+  db.exec('DROP TRIGGER fail_migration');
+  const migrated = new StateDatabase(db);
+  assert.equal(migrated.get(key).manualName, true);
+  assert.equal(db.prepare('SELECT value FROM sync_entries WHERE key=?').get(key).value, JSON.stringify(chat));
+  assert.equal(new StateDatabase(db).get(key).revision, 1);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='preserve_thread_name'").get(), undefined);
+  const replace = db.prepare('UPDATE sync_entries SET value=?, revision=revision+1 WHERE key=?');
+  replace.run(JSON.stringify({ ...chat, name: 'Deliberate edit' }), key);
+  assert.equal(migrated.get(key).value.name, chat.name);
+  replace.run(JSON.stringify({ ...chat, name: 'Provider' }), key);
+  assert.equal(migrated.get(key).value.name, chat.name);
+  assert.deepEqual(new StateDatabase(db).get(key).titleChoices.sort(), ['Deliberate edit', 'Provider']);
+  migrated.request('state-push', { operations: [operation('titleChoice', chat.id, { name: 'Deliberate edit' }, 'choose', migrated.get(key).revision)] }, 'computer-0');
+  assert.equal(migrated.get(key).titleChoices, undefined);
+  replace.run(JSON.stringify({ ...chat, name: 'Provider' }), key);
+  assert.equal(migrated.get(key).value.name, 'Deliberate edit');
+  assert.equal(migrated.get(key).titleChoices, undefined);
+  replace.run(JSON.stringify({ ...chat, name: 'Previously unseen provider title' }), key);
+  assert.equal(migrated.get(key).value.name, 'Deliberate edit');
+  assert.deepEqual(migrated.get(key).titleChoices, ['Previously unseen provider title']);
+});
+
+test('upgrading the first title table drops guessed rejections and protects renamed chats', t => {
+  const { a } = fixture(t), { db } = a.database;
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0].current;
+  const chat = { id: 'chat', name: 'Second', preview: 'Reply' };
+  const manual = push(operation('thread', chat.id, chat));
+  const auto = push(operation('thread', 'auto', { id: 'auto', name: 'Placeholder' }));
+  db.exec('DROP TRIGGER sync_legacy_rename');
+  const seed = db.prepare('INSERT INTO sync_thread_titles VALUES(?,?,?,?)');
+  seed.run(manual.key, chat.name, 1, 'First');
+  seed.run(auto.key, 'Placeholder', 0, 'Generated');
+  const upgraded = new StateDatabase(db);
+  assert.equal(upgraded.get(auto.key).previousName, undefined);
+  let sequence = 0;
+  const refresh = name => push(operation('thread', chat.id, { ...chat, name }, 'legacy-' + ++sequence));
+  assert.equal(refresh('Provider').value.name, chat.name);
+  const ambiguous = refresh('First');
+  assert.equal(ambiguous.value.name, chat.name);
+  assert.deepEqual(ambiguous.titleChoices.sort(), ['First', 'Provider']);
+  assert.equal(push(operation('threadName', chat.id, { name: 'First' })).value.name, 'First');
+  const stale = refresh('Provider');
+  assert.equal(stale.value.name, 'First');
+  assert.equal(refresh('Provider').revision, stale.revision);
+});
+
+test('a client unaware of manual titles can update previews without undoing a rename', t => {
+  const { a } = fixture(t);
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0].current;
+  const chat = { id: 'chat', name: 'Provider', updatedAt: 1 };
+  push(operation('thread', chat.id, chat));
+  const renamed = push(operation('threadName', chat.id, { name: 'Manual' }));
+  const reply = { ...chat, updatedAt: 2, preview: 'Reply' };
+  const saved = push({ ...operation('thread', chat.id, reply, 'reply'), observedThreadRevision: renamed.revision });
+  assert.deepEqual(saved.value, { ...reply, name: 'Manual' });
+  assert.equal(push(operation('threadName', chat.id, { name: 'Revised' }, 'rename')).value.name, 'Revised');
+  assert.equal(push(operation('thread', chat.id, null, 'archive')).value, null);
+});
+
+test('a move keeps a same-second preview only when based on the current revision', t => {
+  const { a } = fixture(t);
+  const push = op => a.database.request('state-push', { operations: [op] }, 'computer-0').result[0];
+  const chat = { id: 'chat', project: 'first', name: 'Chat', updatedAt: 2, preview: 'First' };
+  const { revision } = push(operation('thread', chat.id, chat));
+  const move = (project, preview) => push({ ...operation('thread', chat.id, { ...chat, project, preview }, project), moveProject: true, observedThreadRevision: revision });
+  assert.equal(move('second', 'Final').current.value.preview, 'Final');
+  assert.equal(move('third', 'Stale').current.value.preview, 'Final');
+});
+
+test('explicit moves follow merged destinations, keep newer remote messages and respect archives', t => {
+  const { a } = fixture(t);
+  const push = (...operations) => a.database.request('state-push', { operations, isolateErrors: true }, 'computer-0').result;
+  const project = { provider: 'codex' };
+  const remote = { id: 'chat', name: 'Renamed', project: 'other', updatedAt: 2, preview: 'Newer' };
+  push(operation('project', 'old', project), operation('project', 'new', project), operation('projectMerge', 'old', { target: 'new' }), operation('thread', 'chat', remote));
+  const move = { ...operation('thread', 'chat', { ...remote, name: 'Old', project: 'old', preview: 'Earlier', updatedAt: 1 }, 'move'), moveProject: true, observedThreadRevision: 0 };
+  assert.match(push({ ...move, observedThreadRevision: undefined })[0].error, /Invalid conversation project move/);
+  assert.deepEqual(push(move)[0].current.value, { ...remote, project: 'new' });
+  assert.deepEqual(push({ ...move, opId: 'ungroup', value: { ...move.value, project: null } })[0].current.value, { ...remote, project: null });
+  push(operation('thread', 'chat', null, 'archive'));
+  assert.equal(push({ ...move, opId: 'late-move' })[0].current.value, null);
+});
+
+test('project redirects survive server restart and stay scoped to the original machine', t => {
+  const { a } = fixture(t);
+  const other = 'access:other';
+  const push = (...operations) => a.database.request('state-push', { operations }, 'computer-0').result;
+  const project = { provider: 'codex' };
+  push(operation('project', 'old', project), operation('project', 'new', project), operation('projectMerge', 'old', { target: 'new' }));
+  const reopened = new SharedScheduleDatabase(a.database.file);
+  t.after(() => reopened.close());
+  const chat = { project: 'old', preview: 'Offline' };
+  const [rename, local, unrelated] = reopened.request('state-push', { operations: [
+    operation('project', 'old', { ...project, name: 'Stale rename' }, 'rename'),
+    operation('thread', 'offline', chat),
+    { ...operation('thread', 'offline', chat, 'unrelated'), machine: other }
+  ] }, 'computer-1').result;
+  assert.equal(rename.current.value, null);
+  assert.equal(local.current.value.project, 'new');
+  assert.equal(unrelated.current.value.project, 'old');
+});
+
 test('an operation and its receipt roll back together when receipt storage fails', t => {
   const { a } = fixture(t), prepare = a.database.db.prepare.bind(a.database.db), op = operation('note', 'atomic', 'No partial commit', 'atomic-operation');
   t.mock.method(a.database.db, 'prepare', sql => {
@@ -527,11 +1216,38 @@ test('receipt replay succeeds after an obsolete attachment has been collected wi
   assert.equal(receipt.revision, first.revision); assert.equal(receipt.current.revision, newer.revision); assert.equal(receipt.current.value.text, 'New draft');
 });
 
+test('sending a journaled edit persists its sent marker without rewriting the whole snapshot', async t => {
+  const { a } = fixture(t), call = a.shared.bridge.call;
+  a.sync.load();
+  a.sync.save();
+  const snapshot = fs.readFileSync(a.sync.file);
+  a.edit('note', 'journaled-send', 'First note');
+  const id = a.sync.state.pending[0].opId;
+  a.shared.bridge.call = async (method, args) => {
+    if (method === 'state-push') {
+      assert.deepEqual(fs.readFileSync(a.sync.file), snapshot);
+      const outbox = JSON.parse(fs.readFileSync(a.sync.file + '.outbox', 'utf8'));
+      assert.equal(outbox.pending.find(op => op.opId === id).sent, true);
+      await call(method, args);
+      throw new Error('Lost acknowledgement');
+    }
+    return call(method, args);
+  };
+  await assert.rejects(a.sync.tick(), /Lost acknowledgement/);
+  a.shared.bridge.call = call;
+  a.restart(); a.sync.load();
+  assert.equal(a.sync.state.pending[0].opId, id);
+  assert.equal(a.sync.state.pending[0].sent, true);
+  await a.sync.tick();
+  assert.equal(a.sync.pending(), false);
+  assert.equal(a.sync.state.entries[stateKey('note', machine, 'journaled-send')].value, 'First note');
+});
+
 test('an acknowledged parent and typing journal recover together after its checkpoint write fails and the client restarts', async t => {
   const { a, b } = fixture(t), key = stateKey('draft', machine, 'checkpoint-crash'), call = a.shared.bridge.call;
-  const open = fs.openSync; let failCheckpoint = false;
-  t.mock.method(fs, 'openSync', (file, ...args) => {
-    if (failCheckpoint && file === a.sync.file + '.tmp') throw new Error('Checkpoint unavailable after ACK');
+  const open = fs.promises.open; let failCheckpoint = false;
+  t.mock.method(fs.promises, 'open', (file, ...args) => {
+    if (failCheckpoint && file.startsWith(a.sync.file + '.') && file.endsWith('.tmp')) throw new Error('Checkpoint unavailable after ACK');
     return open(file, ...args);
   });
   a.shared.bridge.call = async (method, args) => {
@@ -634,6 +1350,205 @@ test('remote resolution rollback restores its original journal without touching 
     b.shared.key = 'fixture-server:/replacement'; b.restart(); b.sync.load();
     assert.equal(b.sync.state.pending[0].value, 'Keep new namespace data'); assert.equal(b.sync.state.conflicts[key], undefined);
   });
+});
+
+test('a delayed conflict checkpoint cannot overwrite edits made after switching away and back', async t => {
+  const { a, b } = fixture(t), key = stateKey('note', machine, 'old-conflict');
+  a.edit('note', 'old-conflict', 'Original'); await a.sync.tick(); await b.sync.tick();
+  a.edit('note', 'old-conflict', 'Remote version'); b.edit('note', 'old-conflict', 'Keep local version');
+  await a.sync.tick(); await b.sync.tick();
+  const originalNamespace = b.shared.key, originalFile = b.sync.file;
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (file, ...args) => {
+    if (file.startsWith(originalFile + '.') && file.endsWith('.tmp')) { started(); await held; }
+    return open(file, ...args);
+  });
+  const resolving = b.sync.resolve(key, 'remote');
+  await began;
+  b.shared.key = 'fixture-server:/replacement'; b.sync.load();
+  b.shared.key = originalNamespace; b.sync.load();
+  b.edit('note', 'new-note', 'An unrelated new edit');
+  release(); await assert.rejects(resolving, /destination changed/);
+  b.restart();
+  assert.equal(b.sync.conflicts().find(item => item.key === key).local, 'Keep local version');
+  assert.equal(b.sync.state.pending.find(op => op.id === 'new-note').value, 'An unrelated new edit');
+});
+
+test('closing during a remote choice preserves the unresolved conflict and concurrent edits', async t => {
+  for (const destination of ['same', 'replacement']) await t.test(destination, async t => {
+    const { a, b } = fixture(t), key = stateKey('note', machine, 'old-conflict');
+    a.edit('note', 'old-conflict', 'Original'); await a.sync.tick(); await b.sync.tick();
+    a.edit('note', 'old-conflict', 'Remote version'); b.edit('note', 'old-conflict', 'Keep local version');
+    await a.sync.tick(); await b.sync.tick();
+    const originalNamespace = b.shared.key, originalFile = b.sync.file;
+    let release, started;
+    const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+    const open = fs.promises.open;
+    t.mock.method(fs.promises, 'open', async (file, ...args) => {
+      if (file.startsWith(originalFile + '.') && file.endsWith('.tmp')) { started(); await held; }
+      return open(file, ...args);
+    });
+    const resolving = b.sync.resolve(key, 'remote');
+    await began;
+    if (destination === 'replacement') { b.shared.key = 'fixture-server:/replacement'; b.sync.load(); }
+    else b.edit('note', 'old-conflict', 'Typed during remote choice');
+    b.edit('note', 'new-note', 'An unrelated new edit');
+    const activeNamespace = b.shared.key;
+    b.restart();
+    b.shared.key = originalNamespace;
+    const conflict = b.sync.conflicts().find(item => item.key === key);
+    assert.equal(conflict.local, destination === 'same' ? 'Typed during remote choice' : 'Keep local version');
+    if (destination === 'same') {
+      assert.equal(b.sync.state.pending.find(op => op.id === 'new-note').value, 'An unrelated new edit');
+      assert.deepEqual(b.sync.queueErrors(), []);
+    } else {
+      const savedReplacement = new ConversationSync({ directory: b.sync.directory, shared: { ...b.shared, key: activeNamespace }, apply: async () => {} });
+      savedReplacement.load();
+      assert.equal(savedReplacement.state.pending.find(op => op.id === 'new-note').value, 'An unrelated new edit');
+      savedReplacement.close();
+    }
+    const durable = fs.readFileSync(originalFile, 'utf8');
+    release(); await assert.rejects(resolving, /closed before resolving/);
+    assert.equal(fs.readFileSync(originalFile, 'utf8'), durable);
+  });
+});
+
+test('blob cleanup preserves unsynced attachments when a remote conflict choice is interrupted', async t => {
+  const { a, b } = fixture(t), id = 'unresolved-image', key = stateKey('draft', machine, id);
+  a.edit('draft', id, draft('Original')); await a.sync.tick(); await b.sync.tick();
+  a.edit('draft', id, draft('Remote version')); b.edit('draft', id, draft('Local version'));
+  await a.sync.tick(); await b.sync.tick();
+  const localBytes = Buffer.from('Unsynced local attachment'), localHash = b.sync.keepBlob(localBytes);
+  const local = { ...draft('Local draft with image'), images: [{ hash: localHash, mime: 'image/png', name: 'local.png' }] };
+  b.edit('draft', id, local);
+  const old = b.sync, aged = new Date(Date.now() - 2 * blobGraceMs);
+  fs.utimesSync(old.blobFile(localHash), aged, aged);
+  const orphanHash = old.keepBlob(Buffer.from('Unreferenced old attachment'));
+  fs.utimesSync(old.blobFile(orphanHash), aged, aged);
+  const remoteHash = a.sync.keepBlob(Buffer.from('Remote attachment'));
+  a.edit('draft', id, { ...draft('Remote draft with image'), images: [{ hash: remoteHash, mime: 'image/png', name: 'remote.png' }] });
+  await a.sync.tick(); await old.tick();
+  assert.equal(fs.existsSync(old.blobFile(remoteHash)), false);
+  assert.throws(() => b.database.request('blob-get', { hash: localHash }, 'computer-1'), /not found/);
+  assert.deepEqual(old.conflicts()[0].local, local);
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+  const call = b.shared.bridge.call;
+  b.shared.bridge.call = async (method, args) => {
+    if (method === 'blob-get' && args.hash === remoteHash) { started(); await held; }
+    return call(method, args);
+  };
+  const resolving = old.resolve(key, 'remote');
+  const cancelled = assert.rejects(resolving, /destination changed/);
+  await began;
+  try {
+    old.nextBlobGc = 0;
+    await old.tick();
+    assert.equal(fs.existsSync(old.blobFile(orphanHash)), false);
+    b.restart();
+    assert.deepEqual(b.sync.conflicts()[0].local, local);
+    assert.deepEqual(fs.readFileSync(b.sync.blobFile(localHash)), localBytes);
+  } finally {
+    old.close(); release(); await cancelled;
+  }
+});
+
+test('closing after a remote choice was applied commits the choice', async t => {
+  const { a, b } = fixture(t), key = stateKey('note', machine, 'commit-conflict');
+  a.edit('note', 'commit-conflict', 'Original'); await a.sync.tick(); await b.sync.tick();
+  a.edit('note', 'commit-conflict', 'Remote version'); b.edit('note', 'commit-conflict', 'Local version');
+  await a.sync.tick(); await b.sync.tick();
+  const file = b.sync.file;
+  let release, started, checkpoints = 0;
+  const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (name, ...args) => {
+    if (name.startsWith(file + '.') && name.endsWith('.tmp') && ++checkpoints === 2) { started(); await held; }
+    return open(name, ...args);
+  });
+  const resolving = b.sync.resolve(key, 'remote'); await began;
+  assert.equal(b.local.get(key), 'Remote version');
+  b.restart();
+  assert.deepEqual(b.sync.conflicts(), []); assert.equal(b.sync.pending(), false);
+  const durable = fs.readFileSync(file, 'utf8');
+  release(); await assert.rejects(resolving, /destination changed/);
+  assert.equal(fs.readFileSync(file, 'utf8'), durable);
+});
+
+test('closing restores unresolved choices in both the old and current destination', async t => {
+  const { b } = fixture(t), firstNamespace = b.shared.key;
+  b.sync.load();
+  const beginResolution = id => {
+    const key = stateKey('note', machine, id);
+    b.edit('note', id, 'Local ' + id);
+    b.sync.state.conflicts[key] = { remote: { key, kind: 'note', machine, id, revision: 1, value: 'Remote ' + id } };
+    b.sync.save();
+    let release, started;
+    const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+    const operation = b.sync.resolve(key, 'remote', undefined, async () => { started(); await held; });
+    return { key, began, release, operation, file: b.sync.file };
+  };
+  const first = beginResolution('first-conflict'); await first.began;
+  b.shared.key = 'fixture-server:/replacement'; b.sync.load();
+  const second = beginResolution('second-conflict'); await second.began;
+  b.restart();
+  assert.equal(b.sync.conflicts()[0].local, 'Local second-conflict');
+  const original = new ConversationSync({ directory: b.sync.directory, shared: { ...b.shared, key: firstNamespace }, apply: async () => {} });
+  assert.equal(original.conflicts()[0].local, 'Local first-conflict'); original.close();
+  const durable = [first, second].map(item => fs.readFileSync(item.file, 'utf8'));
+  first.release(); second.release();
+  await Promise.all([first, second].map(item => assert.rejects(item.operation, /closed before resolving/)));
+  assert.deepEqual([first, second].map(item => fs.readFileSync(item.file, 'utf8')), durable);
+});
+
+test('a tick resumed after closing cannot overwrite a new instance’s outbox', async t => {
+  const { a, b } = fixture(t);
+  a.edit('note', 'first-note', 'First edit');
+  const file = a.sync.file;
+  let release, started, blocked = false;
+  const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (name, ...args) => {
+    if (!blocked && name.startsWith(file + '.') && name.endsWith('.tmp')) { blocked = true; started(); await held; }
+    return open(name, ...args);
+  });
+  const old = a.sync, syncing = old.tick(); await began;
+  a.restart(); a.edit('note', 'second-note', 'Fresh edit after closing');
+  assert.throws(() => old.save(), /destination changed/);
+  assert.throws(() => old.capture('note', machine, 'late-note', 'Stale write'), /destination changed/);
+  release(); await assert.rejects(syncing, /destination changed/);
+  assert.equal(a.calls.filter(call => call.method === 'state-push').length, 0);
+  a.restart(); assert.equal(a.sync.pending(), true);
+  assert.deepEqual(a.sync.state.pending.map(op => op.id), ['first-note', 'second-note']);
+  await a.sync.tick(); await b.sync.tick();
+  assert.equal(b.local.get(stateKey('note', machine, 'second-note')), 'Fresh edit after closing');
+});
+
+test('a failed close checkpoint surfaces the error and still cancels late writes', async t => {
+  const { a, b } = fixture(t), key = stateKey('note', machine, 'close-failure');
+  a.edit('note', 'close-failure', 'Original'); await a.sync.tick(); await b.sync.tick();
+  a.edit('note', 'close-failure', 'Remote version'); b.edit('note', 'close-failure', 'Keep local version');
+  await a.sync.tick(); await b.sync.tick();
+  const file = b.sync.file;
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; }), began = new Promise(resolve => { started = resolve; });
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (name, ...args) => {
+    if (name.startsWith(file + '.') && name.endsWith('.tmp')) { started(); await held; }
+    return open(name, ...args);
+  });
+  const resolving = b.sync.resolve(key, 'remote'); await began;
+  const before = fs.readFileSync(file, 'utf8'), openSync = fs.openSync;
+  t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (name === file + '.tmp') throw new Error('Disk unavailable during close');
+    return openSync(name, ...args);
+  });
+  assert.throws(() => b.sync.close(), /Disk unavailable during close/);
+  assert.throws(() => b.edit('note', 'late-note', 'Stale edit'), /destination changed/);
+  release(); await assert.rejects(resolving, /Disk unavailable during close/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
 });
 
 test('stale push and upload responses retain the original outbox and cannot continue against another destination', async t => {

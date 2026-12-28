@@ -1,10 +1,10 @@
 # Coding agent providers
 
-Codex and ZCode have registered adapters. Their installed runtimes and credentials stay outside the application bundle. ZCode is disabled by default; Claude Code remains a researched integration target.
+Codex, ZCode and Claude Code have registered adapters. Their installed runtimes and credentials stay outside the application bundle. ZCode and Claude Code are disabled by default.
 
 ## Current boundary
 
-`providers.cjs` owns registration and `AgentConnection`. `transport.cjs` is the Codex adapter; `zcode.cjs` translates the ZCode V4 protocol into the same internal contract. Executable discovery, launch, initialization, and native JSON framing stay inside each adapter. `agent-pool.cjs` holds concurrent connections and routes operations by conversation/model owner. Scheduling uses the pool; images, diagnostics, and wake locks use the owning connection. The renderer receives the sandboxed `window.agent` bridge and provider metadata, never an adapter or process handle.
+`providers.cjs` owns registration and `AgentConnection`. `transport.cjs` is the Codex adapter; `zcode.cjs` translates the ZCode V4 protocol and `claude-code.cjs` translates Claude Code streaming JSON into the same internal contract. Executable discovery, launch, initialization, and native JSON framing stay inside each adapter. `agent-pool.cjs` holds concurrent connections and routes operations by conversation/model owner. Scheduling uses the pool; images, diagnostics, and wake locks use the owning connection. The renderer receives the sandboxed `window.agent` bridge and provider metadata, never an adapter or process handle.
 
 A registered descriptor supplies `id`, `name`, supported `methods`, `options(value)` and `create()`. Registration is trusted application code, not arbitrary paths loaded from settings. Options must contain validated, credential-free launch settings: they are saved and exposed to the renderer, so authentication remains engine-owned. Unknown IDs fail before the current connection is disconnected. Adding a provider means implementing its adapter and registering the descriptor; it does not require another renderer or a second app.
 
@@ -24,7 +24,11 @@ Codex keeps its old `access:local` and SSH storage keys, including existing pins
 
 Shared list calls keep healthy results and return provider-specific `errors`; cached projects and conversations remain visible for failed providers. If every provider fails, the request still rejects. Model and mode catalogs retain cached entries for failed or disconnected providers; a missing Plan preset blocks sending instead of running a normal turn. Recovery retries only enabled disconnected agents every 15 seconds while another connection is healthy, and on a Connect request with unchanged settings. It preserves the pool session, healthy drivers, pending answers, running chats, queues, and typed drafts; attempts already in progress are left alone. `providers/updated` refreshes metadata and catalogs after recovery and clears its own disconnect banner without dismissing newer errors.
 
-`providerOptions[id].enabled` saves each agent's preference. Settings list the registered adapters; ZCode defaults to disabled. `providerOptions[id].executablePath` stores an optional absolute runtime path. Provider changes preserve the pool session and unrelated drivers, block only affected agents' running tasks, and allow every agent to be disabled. Machine changes require all tasks to finish. Same-machine settings are written before applying changes so a failed write leaves running agents untouched. Edit & resend validates the model, provider and collaboration settings both before acquiring a writer lock and immediately before reverting history.
+`providerOptions[id].enabled` saves each agent's preference. Settings list the registered adapters. ZCode and Claude Code default to disabled. `providerOptions[id].executablePath` stores an optional absolute runtime path. Provider changes preserve the pool session and unrelated drivers, block only affected agents' running tasks, and allow every agent to be disabled. Machine changes require all tasks to finish. Same-machine settings are written before applying changes so a failed write leaves running agents untouched. Edit & resend validates the model, provider and collaboration settings both before acquiring a writer lock and immediately before reverting history.
+
+## SSH workspaces
+
+For ZCode and Claude Code, `remote-agent.cjs` starts a Node process over the existing SSH configuration for each enabled agent. It sends the bundled adapter into a private temporary directory and forwards calls, approvals, and notifications over stdio. The process removes the directory on exit. Each CLI uses the server account’s login, workspace, configuration and history. Local CLI paths are ignored. The shared Codex daemon setting only affects Codex.
 
 ## ZCode adapter — 2026-11-13
 
@@ -36,14 +40,18 @@ ZCode's `permissionOptions` advertises its native ask-before-changes and full-ac
 
 ZCode owns its accepted command queue. Integrate its queue projection and commands rather than duplicating accepted work in `QueueStore`. Drafts and delayed schedules remain app-owned until submission. Workspace identity also scopes runtimes and subscriptions; one global process assumption is insufficient. Provider configuration is revisioned, and credentials should stay outside snapshots and renderer state.
 
-## Claude Code research — 2026-11-12
+## Claude Code adapter
 
-The [Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) exposes Claude Code's agent loop. Its [streaming input mode](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode) is intended for persistent interactive sessions, interruptions, and permissions; it is a better candidate than parsing a terminal interface. Keep the SDK in an adapter-owned worker so disconnect and abort do not affect unrelated sessions.
+Install the Claude Code CLI and enable Claude Code in Settings → Coding agents. The adapter uses its structured streaming JSON interface on the selected machine. The model menu shows the configured model, or the standard Claude model aliases when no model is configured. Native sessions resume using their original session IDs. The adapter supports streaming replies, tool calls, file changes, questions and approvals, Plan mode, separate concurrent conversations, history, rename, archive, steering, and interruption.
 
-Map SDK sessions and message/tool IDs into the application contract; implement permission and user-question callbacks through pending interactions. Keep context and cost accounting distinct from account quota and reset information. Do not assume Codex permission modes, skills, review, or history-revert operations map directly. Advertise only verified capabilities, and design authentication against the SDK's current documented rules rather than assuming subscription credentials are interchangeable.
+For an Anthropic-compatible gateway, create `~/.config/remote-codex/claude-code.json` with private file permissions (`chmod 600`) and the following settings. The app loads these values directly into the Claude Code child process. The CLI's existing login and environment configuration are also supported.
 
-The [CLI reference](https://code.claude.com/docs/en/cli-reference) also documents machine-readable output and explicit session resume. If the SDK is unsuitable, evaluate that documented subprocess interface with the same lifecycle and permission tests. No Claude SDK installation, login, or inference was performed for this research.
+```json
+{
+  "ANTHROPIC_BASE_URL": "https://your-gateway.example/api",
+  "ANTHROPIC_AUTH_TOKEN": "your-key",
+  "ANTHROPIC_MODEL": "your-model"
+}
+```
 
-## Adapter acceptance checks
-
-Before enabling another agent, verify streaming and final replies, history/reopen, questions and approvals, interruption, failed sends, queue/schedule ownership, images and diffs, unsupported features, and reconnect races. Reuse identical native IDs in different providers during tests. Confirm pins, drafts, unread markers, usage caches, and answers stay isolated. Verify native authentication and runtime compatibility separately; passing a fake adapter test does not certify another engine.
+The connection settings and model menu contain no gateway credentials. Claude's native history stays on the machine running the CLI, with adapter metadata and individual turn snapshots in `~/.config/remote-codex/claude-sessions`. Existing session snapshots migrate on first connection. Session metadata retains the legacy turns field for older readers. A compact turn index loads saved message bodies only for the requested page and rebuilds if the turn files change outside the current adapter. Recovered replies are saved locally, and failed writes retry while the app is running. Native history is required to resume a conversation that has already produced a reply. Quota reporting, history editing and native history sync remain unavailable for this adapter.

@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, Menu, dialog, safeStorage, shell, clipboard
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { pathToFileURL } = require('node:url');
 const { connectionKey, rendererMethods } = require('./providers.cjs');
 const { AgentPool, agentId, agentTarget, poolOptions: connectionOptions } = require('./agent-pool.cjs');
@@ -11,10 +12,10 @@ const { PreferencesStore } = require('./preferences.cjs');
 const { readImage } = require('./images.cjs');
 const { openWebLink, openFileLink, parseFileLink } = require('./links.cjs');
 const { mapProjectPath } = require('./path-mapping.js');
-const { generateTitle, titleKey, readThreadForTitle } = require('./titles.cjs');
+const { generateTitle, workflowVerdict, titleKey, readThreadForTitle } = require('./titles.cjs');
 const { ScheduleStore, Scheduler } = require('./scheduler.cjs');
 const { SharedSchedules } = require('./shared-schedules.cjs');
-const { serverKey, sharingOptions } = require('./shared-schedules.cjs');
+const { serverKey } = require('./shared-schedules.cjs');
 const { ConversationState, completionValue } = require('./conversation-state.cjs');
 const { DiagnosticLog, TurnDiagnostics } = require('./diagnostics.cjs');
 const { DraftStore, registerDraftIpc } = require('./drafts.cjs');
@@ -46,17 +47,19 @@ app.whenReady().then(async () => {
     agents.set(provider, { wakeLock, diagnostics: new TurnDiagnostics(driver) });
     driver.on('rpc', event => {
       const threadId = event.threadId || event.result?.reviewThreadId, turn = event.result?.turn;
+      if (event.phase === 'started' && event.method === 'turn/start' && scheduler.dispatching.size) {
+        const id = connection.threadIdentity(provider, threadId);
+        if (scheduler.dispatching.has(id)) forgetStart(id);
+      }
       if (event.phase === 'finished' && turn?.status === 'inProgress' && threadId && wakeLock.active.get(threadId) === turn.id) rememberRun(connection.machine, provider, connection.threadIdentity(provider, threadId), agentId(provider, 'turn', turn.id));
     });
   });
-  app.on('before-quit', () => { for (const agent of agents.values()) agent.wakeLock.clear(); });
   const logs = path.join(app.getPath('userData'), 'logs');
   const diagnostic = new DiagnosticLog(logs);
   const pinLog = new DiagnosticLog(path.join(logs, 'pins'), { maxBytes: 1024 * 1024, preserveMachineKey: true });
   diagnostic.write('app.started', { version: app.getVersion() });
   connection.on('diagnostic', entry => diagnostic.write(entry.event, entry.details));
   const diagnosticTimer = setInterval(() => { for (const agent of agents.values()) agent.diagnostics.check(); }, 15000); diagnosticTimer.unref();
-  app.on('before-quit', () => clearInterval(diagnosticTimer));
   for (const event of ['suspend', 'resume']) powerMonitor.on(event, () => diagnostic.write('power.' + event));
   ipcMain.on('diagnostic', (event, name, details) => {
     try { checkSender(event); diagnostic.write('renderer.' + name, details); }
@@ -75,13 +78,6 @@ app.whenReady().then(async () => {
   const queues = new QueueStore(path.join(app.getPath('userData'), 'queues'));
   const drafts = new DraftStore(path.join(app.getPath('userData'), 'drafts'));
   const preferences = new PreferencesStore(path.join(app.getPath('userData'), 'preferences.json'));
-  let interruptedRuns = [];
-  let historySyncMinutes;
-  try {
-    interruptedRuns = preferences.recoverInterruptedRuns();
-    historySyncMinutes = preferences.read().historySyncMinutes;
-  }
-  catch (error) { diagnostic.write('runs.recovery.failed', { error: error.message }); }
   function rememberRun(machine, provider, threadId, turnId) {
     const options = connection.launchOptions.find(option => option.provider === provider);
     if (provider === 'codex' && options?.mode === 'ssh' && options.sharedServer) return;
@@ -125,13 +121,13 @@ app.whenReady().then(async () => {
     settings = next; settingsError = null;
   };
   const scheduler = new Scheduler({
-    store: schedules, connection, available: () => Boolean(window), machine: scheduleMachine,
+    store: schedules, connection, available: () => Boolean(window) && !pausing && !quitting, machine: scheduleMachine,
     blocked: threadId => editLocks.has(threadId) || queues.hasMessages(scheduleMachine() + ':' + threadId),
     changed: schedulesChanged
   });
   const shared = new SharedSchedules({
     file: path.join(app.getPath('userData'), 'shared-schedules.json'), store: schedules, connection,
-    available: () => Boolean(window), machine: scheduleMachine, blocked: scheduler.blocked,
+    available: scheduler.available, machine: scheduleMachine, blocked: scheduler.blocked,
     dispatching: scheduler.dispatching, changed: schedulesChanged, log: (event, details) => diagnostic.write(event, details)
   });
   function setupAndroidCompanion(options) {
@@ -167,6 +163,36 @@ app.whenReady().then(async () => {
     machine: scheduleMachine, options: () => settings, connection, changed: conversationsChanged,
     log: (event, details) => diagnostic.write(event, details)
   });
+  try { if (preferences.readDisk().messagePinOverflow) conversations.visiblePreferences(); }
+  catch (error) { diagnostic.write('conversation.preferences.recovery.failed', { error: error.message }); }
+  const startingRuns = new Map(), restartable = new Map();
+  function ownsTurn(candidate, turn) {
+    if (candidate.provider !== 'zcode') return true;
+    if (candidate.settings.sourceCommandId !== turn.sourceCommandId) return false;
+    const header = candidate.pendingHeader;
+    return header?.id !== turn.id || (header.historyEpoch === turn.historyEpoch &&
+      (!header.sourceCommandId || header.sourceCommandId === turn.sourceCommandId));
+  }
+  function confirmRun(threadId, candidate, turn) {
+    if (startingRuns.get(threadId) === candidate) {
+      startingRuns.delete(threadId);
+      candidate.turnId = turn.id;
+      restartable.set(threadId, candidate);
+    }
+    if (candidate.turnId !== turn.id) return;
+    if (turn.sourceCommandId) candidate.settings.sourceCommandId = turn.sourceCommandId;
+    if (turn.historyEpoch) candidate.settings.historyEpoch = turn.historyEpoch;
+    if (pausing && (restartable.get(threadId) === candidate || pausing.pending.get(threadId) === turn.id)) pausing.pause([[threadId, candidate]]);
+  }
+  function forgetStart(threadId) {
+    if (startingRuns.delete(threadId)) pausing?.check();
+  }
+  let pausing = null, quitting = false;
+  let interruptedRuns = [], historySyncMinutes;
+  try {
+    interruptedRuns = preferences.recoverInterruptedRuns();
+    historySyncMinutes = preferences.read().historySyncMinutes;
+  } catch (error) { diagnostic.write('runs.recovery.failed', { error: error.message }); }
   for (const run of interruptedRuns) {
     try { conversations.sync.capture('completion', run.machine, run.threadId, completionValue('interrupted', run.turnId)); }
     catch (error) { conversations.sync.failed(error); }
@@ -175,6 +201,7 @@ app.whenReady().then(async () => {
   conversations.history.background = true;
   conversations.history.setSyncInterval(historySyncMinutes ?? 10);
   shared.resolveTask = task => conversations.scheduledTask(task);
+  shared.hasVerifiedHistory = id => conversations.history.enabled && !id.startsWith('agent:') && conversations.history.canRun(id);
   shared.beforeSend = id => conversations.history.begin(id);
   shared.afterSend = (id, reservation, result) => conversations.history.started(id, reservation, result);
   shared.uncertainSend = (id, reservation) => conversations.history.uncertain(id, reservation);
@@ -195,7 +222,7 @@ app.whenReady().then(async () => {
       if (shared.enabled) shared.unlock(token).catch(error => diagnostic.write('schedule.unlock.failed', { error: error.message }));
     }
   };
-  const tickSchedules = () => Promise.all([shared.enabled ? shared.tick() : scheduler.tick(), conversations.tick().catch(error => conversations.sync.failed(error))]).catch(error => {
+  const tickSchedules = () => pausing || quitting ? Promise.resolve() : Promise.all([shared.enabled ? shared.tick() : scheduler.tick(), conversations.tick().catch(error => conversations.sync.failed(error))]).catch(error => {
     console.error('Scheduled task error:', error.message);
     if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'error', params: { message: `Scheduled task error: ${error.message}` } });
   });
@@ -207,8 +234,91 @@ app.whenReady().then(async () => {
   };
   const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); }, 15000); scheduleTimer.unref();
   powerMonitor.on('resume', () => { shared.receiptChecks.clear(); tickSchedules(); });
-  app.on('before-quit', () => { clearInterval(scheduleTimer); conversations.history.close(); conversations.sync.close(); shared.close(); });
-  ipcMain.handle('conversation-sync', event => { checkSender(event); return conversations.status(); });
+  // Only a deliberate exit can authorize a continuation. Crash recovery remains manual.
+  function pauseForExit(event) {
+    if (pausing) { event.preventDefault(); return true; }
+    if ((!restartable.size && !startingRuns.size) || settings.mode !== 'local' || !connection.ready) return false;
+    event.preventDefault();
+    const pending = new Map(), waiting = new Set(), stopReplies = new Set();
+    const finish = () => {
+      if (pausing?.pending !== pending) return;
+      clearTimeout(timer);
+      startingRuns.clear();
+      restartable.clear();
+      pausing = null;
+      if (quitting) app.quit(); else window?.close();
+    };
+    const check = () => {
+      if (!waiting.size && !stopReplies.size && !startingRuns.size) setImmediate(finish);
+    };
+    const revoke = (threadId, run) => {
+      if (pending.get(threadId) !== run.turnId) return;
+      if (restartable.get(threadId) === run) restartable.delete(threadId);
+      pending.delete(threadId);
+      waiting.delete(threadId);
+      stopReplies.delete(threadId);
+      try {
+        const saved = preferences.read(), active = saved.activeRuns?.[scheduleMachine()]?.[threadId];
+        if (active?.turnId === run.turnId && active.continuation?.sourceCommandId === run.settings.sourceCommandId) {
+          delete active.continuation;
+          preferences.write(saved);
+        }
+      } catch (error) { diagnostic.write('runs.pause.failed', { threadId, error: error.message }); }
+      check();
+    };
+    const pause = runs => {
+      const stops = [];
+      try {
+        const saved = preferences.read();
+        let changed = false;
+        for (const [threadId, candidate] of runs) {
+          const run = saved.activeRuns?.[scheduleMachine()]?.[threadId];
+          if (!run || run.turnId !== candidate.turnId || run.provider !== candidate.provider) continue;
+          const requested = pending.get(threadId) === run.turnId;
+          if (requested && isDeepStrictEqual(run.continuation, candidate.settings)) continue;
+          run.continuation = candidate.settings;
+          changed = true;
+          if (!requested) stops.push([threadId, candidate]);
+        }
+        if (changed) preferences.write(saved);
+      } catch (error) {
+        diagnostic.write('runs.pause.failed', { error: error.message });
+        check();
+        return;
+      }
+      for (const [threadId, candidate] of stops) {
+        pending.set(threadId, candidate.turnId);
+        waiting.add(threadId);
+        // ZCode can report interruption before it tells us our stop was refused.
+        if (candidate.provider === 'zcode') stopReplies.add(threadId);
+      }
+      for (const [threadId, candidate] of stops) {
+        const params = { threadId, turnId: candidate.turnId };
+        if (candidate.provider === 'zcode') params.expectedRun = {
+          commandId: agentTarget(candidate.settings.sourceCommandId, 'turn').value,
+          historyEpoch: candidate.settings.historyEpoch
+        };
+        connection.call('turn/interrupt', params).then(result => {
+          if (result?.skipped && stopReplies.has(threadId)) revoke(threadId, candidate);
+        }).catch(error => diagnostic.write('runs.pause.failed', { threadId, error: error.message }))
+          .finally(() => { if (pending.get(threadId) === candidate.turnId && stopReplies.delete(threadId)) check(); });
+      }
+      check();
+    };
+    const timer = setTimeout(finish, 2500);
+    pausing = { pending, waiting, stopReplies, pause, revoke, check };
+    pause(restartable);
+    return true;
+  }
+  app.on('before-quit', event => {
+    quitting = true;
+    if (pauseForExit(event)) return;
+    clearInterval(scheduleTimer); clearInterval(diagnosticTimer);
+    for (const agent of agents.values()) agent.wakeLock.clear();
+    conversations.history.close(); conversations.sync.close(); shared.close();
+    connection.disconnect();
+  });
+  ipcMain.handle('conversation-sync', (event, version) => { checkSender(event); return conversations.statusUpdate(version); });
   ipcMain.handle('request-conversation', async (event, id) => {
     checkSender(event);
     if (typeof id !== 'string' || !id || id.length > 200 || !conversations.history.enabled) throw new Error('Select a local Codex conversation first.');
@@ -220,7 +330,7 @@ app.whenReady().then(async () => {
       current(); if (selected.canceled) return conversations.status();
       const root = fs.realpathSync(selected.filePaths[0]);
       if (!fs.statSync(root).isDirectory()) throw new Error('Choose an existing folder.');
-      conversations.sync.state.localHistory[id] = { ...conversations.history.record(id), workspace: root }; conversations.sync.save();
+      conversations.sync.state.localHistory[id] = { ...conversations.history.record(id), workspace: root }; await conversations.sync.saveAsync();
     }
     current(); await conversations.history.request(id); setImmediate(tickSchedules); return conversations.status();
   });
@@ -250,6 +360,7 @@ app.whenReady().then(async () => {
     let identity;
     try { identity = JSON.parse(key); } catch { throw new Error('Invalid sync conflict.'); }
     if (!Array.isArray(identity) || identity.length !== 3 || identity.some(part => typeof part !== 'string' || !part)) throw new Error('Invalid sync conflict.');
+    if (identity[0] === 'thread') return conversations.resolveTitle(key, choice, version);
     if (identity[0] === 'history') {
       if (identity[1] !== scheduleMachine() || !conversations.history.enabled) throw new Error('Open this conversation on its computer before choosing its history.');
       if (choice === 'remote') {
@@ -270,9 +381,10 @@ app.whenReady().then(async () => {
   ipcMain.handle('schedule-storage', event => { checkSender(event); return shared.storageInfo(); });
   ipcMain.handle('save-schedule-sharing', async (event, value) => {
     checkSender(event);
-    if (scheduler.running || editLocks.size) throw new Error('Close message editors and wait for scheduled delivery before changing sharing.');
-    if (conversations.sync.running || conversations.history.running || conversations.history.importing.size || serverKey(sharingOptions(value)) !== shared.key && conversations.sync.pending()) throw new Error('Finish syncing conversation changes before changing the sync destination.');
-    const result = await shared.configure(value);
+    const result = await shared.configure(value, options => {
+      if (scheduler.running || editLocks.size) throw new Error('Close message editors and wait for scheduled delivery before changing sharing.');
+      if (conversations.sync.running || conversations.history.running || conversations.history.importing.size || serverKey(options) !== shared.key && conversations.sync.pending({ excludeWaitingTitles: true })) throw new Error('Finish syncing conversation changes before changing the sync destination.');
+    });
     setupAndroidCompanion(settings);
     setImmediate(tickSchedules);
     return result;
@@ -340,15 +452,25 @@ app.whenReady().then(async () => {
     schedulesChanged(); return task;
   });
   ipcMain.handle('preferences', event => { checkSender(event); return conversations.visiblePreferences(); });
-  ipcMain.handle('save-preferences', (event, patch) => {
+  ipcMain.handle('save-preferences', (event, patch, expectedShortcuts) => {
     checkSender(event);
-    if (patch && Object.hasOwn(patch, 'shortcutMove')) {
-      if (Object.keys(patch).length !== 1) throw new Error('A shortcut move must be saved on its own.');
+    if (patch && (Object.hasOwn(patch, 'shortcutMove') || Object.hasOwn(patch, 'shortcuts'))) {
       const saved = preferences.read();
       const { shortcuts } = conversations.visiblePreferences(saved);
-      preferences.moveShortcut(patch.shortcutMove, next => (
-        conversations.sync.capture('shortcuts', 'access:local', 'shortcuts', next.shortcuts, false, undefined, false, { localShortcutMove: true })
-      ), { ...saved, shortcuts });
+      const { removeWorkflowId } = patch;
+      const capture = next => conversations.sync.capture('shortcuts', 'access:local', 'shortcuts', next.shortcuts, false, undefined, false, {
+        localShortcutMove: true, removedWorkflowIds: removeWorkflowId ? [removeWorkflowId] : []
+      });
+      if (Object.hasOwn(patch, 'shortcutMove')) {
+        if (Object.keys(patch).length !== 1) throw new Error('A shortcut move must be saved on its own.');
+        preferences.moveShortcut(patch.shortcutMove, capture, { ...saved, shortcuts });
+      } else {
+        if (Object.keys(patch).some(key => !['shortcuts', 'removeWorkflowId'].includes(key))) throw new Error('Save shortcuts separately.');
+        if (!isDeepStrictEqual(expectedShortcuts, shortcuts ?? null)) throw new Error('Shortcuts changed. Reopen the editor before saving.');
+        if (removeWorkflowId !== undefined && !shortcuts?.some(item => item.id === removeWorkflowId && item.workflow)) throw new Error('This workflow changed. Reopen the shortcut editor.');
+        const next = preferences.applyPatch(saved, { shortcuts: patch.shortcuts });
+        preferences.writeShortcuts(next, capture);
+      }
       return conversations.visiblePreferences();
     }
     const note = patch?.conversationNote, messagePin = patch?.messagePin;
@@ -357,7 +479,7 @@ app.whenReady().then(async () => {
     const removedMessagePin = messagePin?.pinned === false
       ? previous.messagePins?.[messagePin.machine]?.[messagePin.threadId]?.find?.(pin => pin.itemId === messagePin.itemId)
       : null;
-    const result = preferences.update(patch);
+    const result = preferences.update(patch, { messagePinNamespace: shared.key });
     if (removedMessagePin) pinLog.write('message.unpinned', {
       machine: messagePin.machine, threadId: messagePin.threadId, turnId: removedMessagePin.turnId, itemId: removedMessagePin.itemId
     });
@@ -366,13 +488,7 @@ app.whenReady().then(async () => {
       setImmediate(() => conversations.tick().catch(error => conversations.sync.failed(error)));
     }
     if (note) conversations.sync.capture('note', note.machine, note.threadId, result.conversationNotes[note.machine][note.threadId] || null, false, undefined, note.expected !== undefined && note.expected !== previousNote);
-    if (messagePin) {
-      const { machine, threadId, itemId, pinned } = messagePin;
-      const pin = pinned ? result.messagePins[machine][threadId].find(value => value.itemId === itemId) : null;
-      conversations.sync.capture('messagePin', machine, JSON.stringify([threadId, itemId]), pin);
-    }
     if (patch.finishedThread) { const { machine, threadId, finished } = patch.finishedThread; conversations.sync.capture('finished', machine, threadId, finished); }
-    if (patch.shortcuts !== undefined) conversations.sync.capture('shortcuts', 'access:local', 'shortcuts', result.shortcuts);
     return conversations.visiblePreferences(result);
   });
   ipcMain.on('save-conversation-state', (event, conversationState, change) => {
@@ -499,7 +615,8 @@ app.whenReady().then(async () => {
       setupAndroidCompanion(next);
       conversations.history.restore();
       setImmediate(tickSchedules);
-      return { ...result, options: publicSettings() };
+      const continuations = interruptedRuns.splice(0).filter(run => run.continuation && next.mode === 'local' && run.machine === scheduleMachine());
+      return { ...result, options: publicSettings(), continuations };
     } catch (error) {
       connection.disconnect();
       connection.emit('notification', { method: 'connection/closed', params: { message: error.message } });
@@ -510,12 +627,23 @@ app.whenReady().then(async () => {
     checkSender(event);
     if (!methods.has(method)) throw new Error('Unsupported agent operation.');
     if (!connection.ready) throw new Error('Connect to a coding agent first.');
+    if (method === 'turn/interrupt') {
+      forgetStart(params?.threadId);
+      if (restartable.get(params?.threadId)?.turnId === params?.turnId) restartable.delete(params?.threadId);
+      if (pausing?.pending.get(params.threadId) === params.turnId && params.turnId) {
+        preferences.finishRun(scheduleMachine(), params.threadId, params.turnId, connection.providerFor(params, context));
+        if (pausing.stopReplies.delete(params.threadId)) pausing.check();
+      }
+    }
+    const startsWork = ['turn/start', 'thread/edit', 'review/start', 'turn/steer', 'thread/compact/start', 'queue/sendNow', 'queue/resume'].includes(method);
+    if (startsWork && (pausing || quitting)) throw new Error('The application is closing.');
     const refreshHistory = method === 'thread/read' && params?.refreshSyncedHistory === true;
     if (params && Object.hasOwn(params, 'refreshSyncedHistory')) {
       if (method !== 'thread/read' || typeof params.refreshSyncedHistory !== 'boolean') throw new Error('Invalid history refresh request.');
       params = { ...params }; delete params.refreshSyncedHistory;
     }
     const rpcMachine = scheduleMachine(), rpcSession = connection.session, rpcSyncKey = shared.key;
+    const observed = shared.enabled && (method === 'thread/read' || method === 'thread/resume') ? conversations.threadObservation() : undefined;
     if (shared.enabled && params?.threadId) {
       if (['thread/read', 'thread/turns/list', 'thread/items/read', 'thread/items/list', 'thread/fork'].includes(method)) {
         const threadId = method === 'thread/read' ? connection.threadIdentity('codex', params.threadId) : params.threadId;
@@ -526,7 +654,6 @@ app.whenReady().then(async () => {
       else if (['turn/interrupt', 'thread/revert', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update'].includes(method)) await conversations.history.verify(params.threadId, method === 'turn/interrupt', method === 'turn/interrupt' ? params.turnId : undefined);
       if (connection.session !== rpcSession || scheduleMachine() !== rpcMachine || shared.key !== rpcSyncKey) throw new Error('Conversation connection changed. Try again.');
     }
-    if (shared.enabled && method === 'thread/list' && params?.projectId?.includes('sync-project:')) return { data: conversations.threads([], params.projectId, params.searchTerm), nextCursor: null };
     if (shared.enabled && ['thread/resume', 'turn/start', 'turn/steer', 'thread/revert', 'review/start'].includes(method) && params?.threadId) {
       const binding = conversations.threadBinding(params.threadId);
       if (binding && ['thread/resume', 'turn/start'].includes(method)) {
@@ -595,14 +722,12 @@ app.whenReady().then(async () => {
     if (shared.enabled && method === 'project/list' && !params?.cursor) conversations.nativeProjects.clear();
     let result;
     const searchPreview = context?.searchPreview;
-    let includeShared = !params?.cursor;
     const searchContext = method === 'thread/list' && typeof params?.searchTerm === 'string' && Number.isSafeInteger(searchPreview)
       ? { ...context, onSearchTitles: rows => {
         if (event.sender.isDestroyed() || shared.key !== rpcSyncKey || scheduleMachine() !== rpcMachine || connection.session !== rpcSession) return;
         try {
-          if (!includeShared && !rows.length) return;
-          const threads = conversations.threads(rows, params.projectId, params.searchTerm, { capture: false, includeShared });
-          includeShared = false;
+          if (!rows.length) return;
+          const threads = conversations.threads(rows, params.projectId, params.searchTerm, { capture: false, includeShared: false });
           if (threads.length) event.sender.send('notification', { method: 'thread/search/titles', params: { searchPreview, threads } });
         } catch (error) { diagnostic.write('threads.search-preview.failed', { error: error.message }); }
       } } : context;
@@ -611,52 +736,89 @@ app.whenReady().then(async () => {
       ...(method === 'turn/start' ? { allowOffline: true } : {}),
       ...(method === 'review/start' ? { delivery: params.delivery } : {})
     }) : null;
-    try { result = await connection.call(method, params, undefined, searchContext); }
+    if (startsWork && (pausing || quitting || connection.session !== rpcSession)) {
+      if (reservation) await conversations.history.end(params.threadId, reservation).catch(error => conversations.sync.failed(error));
+      throw new Error(pausing || quitting ? 'The application is closing.' : 'Conversation connection changed. Try again.');
+    }
+    const candidate = settings.mode === 'local' && ['turn/start', 'thread/edit'].includes(method) && context?.resumeOnQuit
+      ? { provider: connection.providerFor(params, context), settings: { ...context.resumeOnQuit } } : null;
+    if (candidate?.provider === 'zcode') {
+      const commandId = randomUUID();
+      params = { ...params, commandId };
+      candidate.settings.sourceCommandId = agentId(candidate.provider, 'turn', commandId);
+    }
+    if (candidate) startingRuns.set(params.threadId, candidate);
+    else if (startsWork) forgetStart(params.threadId);
+    try {
+      result = shared.enabled && method === 'thread/list'
+        ? await conversations.threadPage(params, searchContext, () => shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession)
+        : await connection.call(method, params, undefined, searchContext);
+    }
     catch (error) {
+      const uncertain = error.uncertain || /timeout|timed out|did not publish its conversation state in time/i.test(error.message);
+      if (!uncertain && candidate && startingRuns.get(params.threadId) === candidate) forgetStart(params.threadId);
       if (error.providerErrors?.length && ['model/list', 'collaborationMode/list', 'thread/list', 'project/list'].includes(method)) {
         return { data: [], nextCursor: null, errors: error.providerErrors, failed: true };
       }
       if (reservation) {
         conversations.history.uncertain(params.threadId, reservation);
-        if (connection.ready && !/timeout|timed out|connection|closed|disconnect/i.test(error.message)) await conversations.history.end(params.threadId, reservation).catch(failure => conversations.sync.failed(failure));
+        if (connection.ready && !uncertain && !/connection|closed|disconnect/i.test(error.message)) await conversations.history.end(params.threadId, reservation).catch(failure => conversations.sync.failed(failure));
       }
       if (shared.enabled && params?.threadId && conversations.catalog('thread', params.threadId) && /not found|does not exist|no such|unknown thread/i.test(error.message)) throw new Error(conversations.history.enabled ? 'This conversation’s history has not finished syncing. Keep its owning computer open and try again.' : 'This coding agent’s history is on another computer. Connect to its shared server to continue it.');
       throw error;
     }
+    if (candidate && result.turn?.status === 'inProgress' && result.turn.id && ownsTurn(candidate, result.turn)) confirmRun(params.threadId, candidate, result.turn);
+    else if (candidate && startingRuns.get(params.threadId) === candidate) forgetStart(params.threadId);
     if (reservation) await conversations.history.started(params.threadId, reservation, result).catch(error => conversations.sync.failed(error));
-    if (method === 'thread/turns/list' && shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession) {
+    if (shared.key !== rpcSyncKey || scheduleMachine() !== rpcMachine || connection.session !== rpcSession) return result;
+    if (method === 'thread/turns/list') {
       for (const turn of result.data || []) if (turn.status === 'failed') conversations.history.observeError(params.threadId, turn.error);
     }
-    if (shared.enabled && shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession) {
-      try {
-        if (method === 'project/list') result.data = result.nextCursor ? result.data.map(project => conversations.captureProject(project)) : conversations.projects(result.data);
-        if (result.project) result.project = conversations.captureProject(result.project, true);
-        if (method === 'thread/list') result.data = conversations.threads(result.data, params?.projectId, params?.searchTerm);
-        if (result.thread) {
-          result.thread = conversations.captureThread(result.thread);
-          const record = conversations.catalog('thread', result.thread.id), binding = record?.project && conversations.binding(record.project);
-          if (binding) result.thread = { ...result.thread, cwd: binding.root, projectId: binding.nativeId };
-        }
-      } catch (error) { conversations.sync.failed(error); }
-    } else if (shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession && ['project/create', 'project/update'].includes(method) && result?.project) {
-      try { result.project = conversations.captureProject(result.project, true); }
-      catch (error) { conversations.sync.failed(error); }
-    }
-    if (!shared.enabled && method === 'thread/list' && shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession) result.data = conversations.threads(result.data, params?.projectId, params?.searchTerm);
+    try {
+      if (shared.enabled && method === 'project/list') result.data = result.nextCursor ? result.data.map(project => conversations.captureProject(project)) : conversations.projects(result.data);
+      if (result?.project && (shared.enabled || ['project/create', 'project/update'].includes(method))) result.project = conversations.captureProject(result.project, true);
+      if (method === 'thread/metadata/update' && typeof params.projectId === 'string') conversations.captureThreadProject(params.threadId, params.projectId);
+      if (method === 'thread/name/set') conversations.captureThreadName(params.threadId, result?.thread?.name ?? params.name);
+      else if (shared.enabled && result?.thread) {
+        result.thread = conversations.captureThread(result.thread, undefined, observed);
+        const record = conversations.threadRecord(result.thread.id), binding = record?.project && conversations.binding(record.project);
+        if (binding) result.thread = { ...result.thread, cwd: binding.root, projectId: binding.nativeId };
+      }
+    } catch (error) { conversations.sync.failed(error); }
+    if (!shared.enabled && method === 'thread/list') result.data = conversations.threads(result.data, params?.projectId, params?.searchTerm);
     return result;
   });
-  ipcMain.handle('title', (event, threadId, prompt) => {
+  const workflowChecks = new Map();
+  const abortWorkflowChecks = () => {
+    for (const controller of workflowChecks.values()) controller.abort();
+  };
+  ipcMain.on('cancel-workflow-check', (event, id) => {
+    try { checkSender(event); workflowChecks.get(id)?.abort(); }
+    catch (error) { diagnostic.write('workflow.cancel.rejected', { error: error.message }); }
+  });
+  ipcMain.handle('workflow-verdict', async (event, condition, reply, options, id) => {
+    checkSender(event);
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || workflowChecks.has(id)) throw new Error('Invalid workflow check ID.');
+    const controller = new AbortController();
+    workflowChecks.set(id, controller);
+    try {
+      return await workflowVerdict(condition, reply, titleKey(app.getPath('userData'), safeStorage), options, fetch,
+        details => diagnostic.write('workflow.verdict', details), controller.signal);
+    } finally { workflowChecks.delete(id); }
+  });
+  ipcMain.handle('title', (event, threadId, prompt, alternate) => {
     checkSender(event);
     if (typeof threadId !== 'string' || !threadId || threadId.length > 200 || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) throw new Error('Invalid title request.');
     const options = settings;
     const nameKey = JSON.stringify([options.provider, options.mode, options.host, options.port, threadId]);
-    const current = () => connection.ready && settings === options && !manualNames.has(nameKey);
+    const current = () => connection.ready && settings === options && !manualNames.has(nameKey) && !conversations.hasManualTitle(threadId);
     const task = titleQueue.catch(() => {}).then(async () => {
       if (!current()) return null;
       const before = await readThreadForTitle(connection, threadId, current);
       if (!before || !current()) return null;
       if (before.thread.name) return before.thread.name;
-      const name = await generateTitle(prompt, titleKey(app.getPath('userData'), safeStorage));
+      const name = await generateTitle(prompt, titleKey(app.getPath('userData'), safeStorage), undefined, alternate === true);
+      if (!name) return { rejected: true };
       if (!current()) return null;
       const latest = await readThreadForTitle(connection, threadId, current);
       if (!latest || !current()) return null;
@@ -679,12 +841,63 @@ app.whenReady().then(async () => {
       if (message.method === 'error') conversations.history.observeError(params.threadId, params.error || params.message);
       if (message.method === 'turn/completed' && params.turn?.status === 'failed') conversations.history.observeError(params.threadId, params.turn.error);
     }
-    if (message.method === 'turn/started') rememberRun(machine, message.provider || 'codex', params.threadId, params.turn?.id);
-    if (message.method === 'turn/completed') {
-      try { preferences.finishRun(machine, params.threadId, params.turn?.id, message.provider || 'codex'); }
-      catch (error) { diagnostic.write('runs.finish.failed', { threadId: params.threadId, error: error.message }); }
+    if (message.provider === 'zcode' && params.turn?.sourceCommandId &&
+        (message.method === 'turn/started' || message.method === 'turn/commandUpdated')) {
+      const { threadId, turn } = params;
+      const run = restartable.get(threadId);
+      if (run?.turnId === turn.id && run.settings.historyEpoch === turn.historyEpoch &&
+          run.settings.sourceCommandId !== turn.sourceCommandId) {
+        restartable.delete(threadId);
+        pausing?.revoke(threadId, run);
+      }
     }
-    if (['connection/closed', 'provider/closed'].includes(message.method)) shared.receiptChecks.clear();
+    if (message.method === 'turn/started') {
+      rememberRun(machine, message.provider || 'codex', params.threadId, params.turn?.id);
+      const candidate = startingRuns.get(params.threadId);
+      if (candidate && params.turn?.id) {
+        const fresh = restartable.get(params.threadId)?.turnId !== params.turn.id;
+        candidate.pendingHeader = fresh && candidate.provider === 'zcode' ? params.turn : null;
+        if (fresh && candidate.settings.sourceCommandId === params.turn.sourceCommandId) confirmRun(params.threadId, candidate, params.turn);
+      }
+    }
+    if (message.method === 'turn/commandUpdated' && message.provider === 'zcode') {
+      const { threadId, turn } = params;
+      const candidate = startingRuns.get(threadId), header = candidate?.pendingHeader;
+      if (header && header.id === turn.id && header.historyEpoch === turn.historyEpoch) {
+        candidate.pendingHeader = turn;
+        if (candidate.settings.sourceCommandId === turn.sourceCommandId) confirmRun(threadId, candidate, turn);
+      }
+      return;
+    }
+    if ((message.method === 'item/started' || message.method === 'item/completed') && params.item?.type === 'userMessage' && params.sourceCommandId) {
+      const candidate = startingRuns.get(params.threadId), header = candidate?.pendingHeader;
+      if (header && !header.sourceCommandId && header.id === params.turnId && header.historyEpoch === params.item.historyEpoch) {
+        // Only the first prompt can supply the missing command ID. Later prompts may be steering.
+        candidate.pendingHeader = { ...header, sourceCommandId: params.sourceCommandId };
+        if (candidate.settings.sourceCommandId === params.sourceCommandId) confirmRun(params.threadId, candidate, header);
+      }
+    }
+    if (message.method === 'turn/completed') {
+      const start = startingRuns.get(params.threadId);
+      if (start?.settings.sourceCommandId && start.settings.sourceCommandId === params.turn?.sourceCommandId) forgetStart(params.threadId);
+      else if (start?.pendingHeader && start.pendingHeader.id === params.turn?.id) start.pendingHeader = null;
+      const candidate = restartable.get(params.threadId);
+      if (candidate && candidate.turnId === params.turn?.id) restartable.delete(params.threadId);
+      const requested = params.turn?.id && pausing?.pending.get(params.threadId) === params.turn.id;
+      const changedOwner = candidate?.provider === 'zcode' && params.turn?.sourceCommandId && candidate.settings.sourceCommandId !== params.turn.sourceCommandId;
+      if (!requested || params.turn.status !== 'interrupted' || changedOwner) {
+        if (requested) pausing.stopReplies.delete(params.threadId);
+        try { preferences.finishRun(machine, params.threadId, params.turn?.id, message.provider || 'codex'); }
+        catch (error) { diagnostic.write('runs.finish.failed', { threadId: params.threadId, error: error.message }); }
+      }
+      if (requested && pausing.waiting.delete(params.threadId)) pausing.check();
+    }
+    if (['connection/closed', 'provider/closed'].includes(message.method)) {
+      shared.receiptChecks.clear();
+      for (const runs of [startingRuns, restartable]) {
+        for (const [id, candidate] of runs) if (message.method === 'connection/closed' || candidate.provider === message.provider) runs.delete(id);
+      }
+    }
     if (message.method === 'connection/closed') releaseEditors();
     if (message.method === 'provider/closed') releaseEditors(message.provider);
     if (message.method === 'turn/completed' && shared.enabled) { shared.completed(message.params); conversations.history.completed(message.params).catch(error => conversations.sync.failed(error)); setImmediate(tickSchedules); }
@@ -707,8 +920,12 @@ app.whenReady().then(async () => {
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     window.webContents.on('render-process-gone', () => releaseEditors());
+    window.webContents.on('render-process-gone', abortWorkflowChecks);
+    window.webContents.on('did-start-loading', abortWorkflowChecks);
+    window.on('close', event => { if (!quitting) pauseForExit(event); });
+    window.on('closed', abortWorkflowChecks);
     window.loadFile(path.join(__dirname, 'index.html'));
-    window.on('closed', () => { releaseEditors(); connection.disconnect(); window = null; });
+    window.on('closed', () => { startingRuns.clear(); restartable.clear(); releaseEditors(); connection.disconnect(); window = null; });
   };
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ label: 'Remote Codex', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'quit' }] }] : []),
@@ -716,8 +933,12 @@ app.whenReady().then(async () => {
     { label: 'View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }] }
   ]));
   createWindow();
-  app.on('activate', () => { if (!window) createWindow(); });
+  app.on('activate', () => {
+    if (window) return;
+    try { interruptedRuns = preferences.recoverInterruptedRuns(); }
+    catch (error) { diagnostic.write('runs.recovery.failed', { error: error.message }); }
+    createWindow();
+  });
   if (smoke) require('./test/desktop.cjs')({ app, window });
 }).catch(error => { console.error(error); app.exit(1); });
-app.on('before-quit', () => connection.disconnect());
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' || smoke) app.quit(); });

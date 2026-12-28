@@ -1,0 +1,867 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { EventEmitter } = require('node:events');
+const { randomUUID } = require('node:crypto');
+const { execFile, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
+const readline = require('node:readline');
+const { connectionOptions: machineOptions, executableDirectories, findExecutable, localCliLaunch } = require('./agent-launch.cjs');
+const { rawThreadTitle, matchesTitleText } = require('./title-icons.js');
+const { readClaudeTokenUsage } = require('./token-usage.cjs');
+const { ThreadList } = require('./thread-list.cjs');
+
+const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile'];
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const maxImageBytes = 20 * 1024 * 1024;
+const historyCacheLimit = 4;
+const historyCacheBytes = 64 * 1024 * 1024;
+const steeringAckTimeoutMs = 90000;
+const steeringResultGraceMs = 10000;
+const pendingHistorySaves = new Map();
+const configDirectory = () => path.join(os.homedir(), '.config', 'remote-codex');
+const seconds = ms => Math.floor(ms / 1000);
+const timestamp = value => Number.isFinite(Date.parse(value)) ? Date.parse(value) : Date.now();
+const textOf = value => typeof value === 'string' ? value : (Array.isArray(value) ? value.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '');
+const blocksOf = value => typeof value === 'string' ? [{ type: 'text', text: value }] : Array.isArray(value) ? value.filter(part => typeof part?.type === 'string') : [];
+
+function sessionMetadata(json, threadId) {
+  const record = JSON.parse(json);
+  if (record?.id !== threadId || typeof record.cwd !== 'string' || 'index' in record || 'loadingIndex' in record ||
+      record.turns !== undefined && !Array.isArray(record.turns)) throw new Error('Invalid Claude Code metadata.');
+  return record;
+}
+
+function connectionOptions(value = {}) {
+  const { codexPath, ...options } = machineOptions({ ...value, codexPath: '', executablePath: '' });
+  const executablePath = String(value.executablePath || '').trim();
+  if (executablePath && (!path.isAbsolute(executablePath) || executablePath.includes('\0'))) throw new Error('Use an absolute path to the Claude Code executable.');
+  return { ...options, executablePath };
+}
+
+function launch(options, directory) {
+  const directories = executableDirectories([path.join(os.homedir(), '.local/bin'), '/usr/local/bin', '/opt/homebrew/bin']);
+  const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  const files = options.executablePath ? [options.executablePath] : directories.flatMap(dir => names.map(name => path.join(dir, name)));
+  const executable = findExecutable(files);
+  if (!executable) throw new Error('Claude Code executable not found. Install Claude Code or set its executable path in Settings.');
+  const { command, args, env } = localCliLaunch(executable, directories, 'node_modules/@anthropic-ai/claude-code/cli.js', 'Claude Code');
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+  try {
+    const file = path.join(directory, 'claude-code.json');
+    const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const name of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL']) {
+      if (settings[name] === undefined) continue;
+      if (typeof settings[name] !== 'string' || !settings[name].trim() || settings[name].includes('\0')) throw new Error('Invalid Claude Code configuration.');
+      env[name] = settings[name];
+    }
+    if (settings.ANTHROPIC_BASE_URL && new URL(settings.ANTHROPIC_BASE_URL).protocol !== 'https:') throw new Error('Use an HTTPS Claude Code gateway.');
+    if (settings.ANTHROPIC_AUTH_TOKEN) delete env.ANTHROPIC_API_KEY;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error('Invalid private Claude Code configuration.');
+  }
+  return { command, args, env };
+}
+
+function page(data, params, defaultLimit = 50) {
+  const offset = params.cursor ? Number(params.cursor) : 0, limit = params.limit ?? defaultLimit;
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error('Invalid Claude Code history page.');
+  return { data: data.slice(offset, offset + limit), nextCursor: offset + limit < data.length ? String(offset + limit) : null };
+}
+
+function userContent(content) {
+  return blocksOf(content).flatMap(part => {
+    if (part.type === 'text') return [{ type: 'text', text: part.text }];
+    if (part.type === 'image' && part.source?.type === 'base64') return [{ type: 'image', url: 'data:' + part.source.media_type + ';base64,' + part.source.data }];
+    return [];
+  });
+}
+function nativeInput(input) {
+  return input.flatMap(part => {
+    if (part.type === 'text') return [{ type: 'text', text: part.text }];
+    if (part.type === 'skill') return [];
+    if (part.type !== 'image') throw new Error('Claude Code does not support this attachment type.');
+    const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/=]+)$/.exec(part.url || '');
+    if (!match || match[2].length > Math.ceil(maxImageBytes / 3) * 4) throw new Error('Claude Code requires a supported image of at most 20 MB.');
+    return [{ type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } }];
+  });
+}
+function assistantItem(id, part, at, status = 'completed') {
+  const base = { id, startedAtMs: at };
+  if (part.type === 'text') return { ...base, type: 'agentMessage', text: part.text || '' };
+  if (part.type === 'thinking') return { ...base, type: 'reasoning', summary: [part.thinking || ''] };
+  if (part.type !== 'tool_use') return null;
+  const input = part.input || {};
+  if (part.name === 'Bash') return { ...base, type: 'commandExecution', command: input.command || 'Bash', aggregatedOutput: '', status };
+  return { ...base, type: 'mcpToolCall', server: 'Claude Code', tool: part.name, arguments: input, status };
+}
+function toolResult(item, part, detail) {
+  if (!item) return;
+  const output = textOf(part.content), status = part.is_error ? 'failed' : 'completed';
+  if (status === 'completed' && ['Edit', 'Write'].includes(item.tool) && typeof detail?.filePath === 'string') {
+    const { filePath, structuredPatch } = detail;
+    if (Array.isArray(structuredPatch) && structuredPatch.length && structuredPatch.every(hunk => Array.isArray(hunk.lines))) {
+      const diff = structuredPatch.map(hunk => `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@\n${hunk.lines.join('\n')}`).join('\n');
+      return { id: item.id, startedAtMs: item.startedAtMs, type: 'fileChange', status, changes: [{ path: filePath, kind: { type: 'update' }, diff }] };
+    }
+    if (item.tool === 'Write' && detail.type === 'create' && typeof item.arguments?.content === 'string') {
+      return { id: item.id, startedAtMs: item.startedAtMs, type: 'fileChange', status, changes: [{ path: filePath, kind: { type: 'add' }, diff: item.arguments.content }] };
+    }
+  }
+  return item.type === 'commandExecution' ? { ...item, aggregatedOutput: output, status, exitCode: part.is_error ? 1 : 0 }
+    : { ...item, result: { content: blocksOf(part.content) }, status };
+}
+
+async function nativeTurns(file) {
+  const turns = [], tools = new Map();
+  let turn;
+  if (!file) return turns;
+  const stream = fs.createReadStream(file);
+  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (!event?.uuid || event.isSidechain) continue;
+      const content = blocksOf(event.message?.content), at = timestamp(event.timestamp);
+      if (event.type === 'user') {
+        for (const part of content.filter(part => part.type === 'tool_result')) {
+          const ref = tools.get(part.tool_use_id);
+          if (ref) ref.turn.items[ref.index] = toolResult(ref.turn.items[ref.index], part, event.toolUseResult || event.tool_use_result);
+        }
+        const prompt = userContent(content);
+        if (!prompt.length || event.isMeta || event.isCompactSummary || event.isVisibleInTranscriptOnly) continue;
+        turn = { id: event.uuid, status: 'completed', items: [{ id: event.uuid, type: 'userMessage', content: prompt, startedAtMs: at }] };
+        turns.push(turn);
+      } else if (event.type === 'attachment' && event.attachment?.type === 'queued_command' && event.attachment.source_uuid && !event.attachment.isMeta) {
+        const id = event.attachment.source_uuid, prompt = userContent(event.attachment.prompt);
+        if (prompt.length) {
+          turn = { id, status: 'completed', items: [{ id, type: 'userMessage', content: prompt, startedAtMs: at }] };
+          turns.push(turn);
+        }
+      } else if (event.type === 'assistant' && turn) {
+        content.forEach((part, index) => {
+          const item = assistantItem(part.type === 'tool_use' ? part.id : event.uuid + ':' + index, part, at, part.type === 'tool_use' ? 'inProgress' : 'completed');
+          if (!item || turn.items.some(entry => entry.id === item.id)) return;
+          if (part.type === 'tool_use') tools.set(part.id, { turn, index: turn.items.length });
+          turn.items.push(item);
+        });
+      }
+    }
+  } finally { lines.close(); stream.destroy(); }
+  return turns;
+}
+
+function workspace(folder) {
+  if (!path.isAbsolute(folder)) throw new Error('Choose an absolute Claude Code workspace.');
+  const cwd = fs.realpathSync(folder);
+  if (!fs.statSync(cwd).isDirectory()) throw new Error('Choose a valid Claude Code workspace.');
+  return cwd;
+}
+
+function recoveredTurn(native, saved) {
+  if (!native || !['interrupted', 'failed'].includes(saved.status)) return saved;
+  const used = new Set();
+  const text = item => item.type === 'agentMessage' ? item.text : item.type === 'reasoning' ? item.summary?.join('\n') : undefined;
+  const items = native.items.map(item => {
+    const nativeText = text(item);
+    const match = saved.items.find(entry => {
+      if (used.has(entry)) return false;
+      if (entry.id === item.id) return true;
+      const savedText = text(entry);
+      return entry.type === item.type && nativeText && savedText && (nativeText.startsWith(savedText) || savedText.startsWith(nativeText));
+    });
+    if (!match) return item;
+    used.add(match);
+    if (match.type === 'userMessage' || (text(match)?.length || 0) > (nativeText?.length || 0) || match.status === 'completed' && item.status === 'inProgress') return match;
+    return { ...item, id: match.id, startedAtMs: match.startedAtMs };
+  });
+  return { ...saved, items: [...items, ...saved.items.filter(item => !used.has(item))] };
+}
+
+class ClaudeCodeConnection extends EventEmitter {
+  constructor(spawnProcess = spawn, { directory = configDirectory() } = {}) {
+    super();
+    this.spawnProcess = spawnProcess;
+    this.directory = directory;
+    this.store = path.join(directory, 'claude-sessions');
+    this.sessions = new Map();
+    this.native = new Map();
+    this.nativeMetadata = new Map();
+    this.tokenUsageCache = new Map();
+    this.threadList = new ThreadList();
+    this.historyCache = new Map();
+    this.historyReads = new Map();
+    this.runs = new Map();
+    this.starting = new Set();
+    this.pendingSaves = new Map();
+    this.discoverySequence = 0;
+    this.appliedDiscovery = 0;
+    this.requests = new Map();
+    this.sequence = 0;
+    this.receivedSequence = 0;
+    this.ready = false;
+  }
+  async connect(value) {
+    this.disconnect();
+    this.pendingSaves = pendingHistorySaves.get(this.store) || this.pendingSaves;
+    this.options = connectionOptions(value);
+    if (this.options.mode !== 'local') throw new Error('Claude Code currently supports local workspaces.');
+    const session = this.session = {};
+    this.launch = launch(this.options, this.directory);
+    this.secrets = [...new Set([this.launch.env.ANTHROPIC_AUTH_TOKEN, this.launch.env.ANTHROPIC_API_KEY].filter(Boolean))];
+    try { await promisify(execFile)(this.launch.command, [...this.launch.args, '--version'], { env: this.launch.env, timeout: 10000, windowsHide: true }); }
+    catch (error) {
+      if (this.session !== session) throw new Error('Claude Code connection changed.');
+      throw new Error(this.redact(error.message));
+    }
+    if (this.session !== session) throw new Error('Claude Code connection changed.');
+    this.flushSaves();
+    this.sessions.clear();
+    fs.mkdirSync(this.store, { recursive: true, mode: 0o700 });
+    for (const file of await fs.promises.readdir(this.store)) {
+      if (!file.endsWith('.json') || !uuid.test(file.slice(0, -5))) continue;
+      const threadId = file.slice(0, -5);
+      try {
+        const record = sessionMetadata(await fs.promises.readFile(path.join(this.store, file), 'utf8'), threadId);
+        if (this.session !== session) throw new Error('Claude Code connection changed.');
+        // Migrate the old session snapshot only after every turn is saved separately.
+        if (record.turns?.length) {
+          for (const turn of record.turns) {
+            if (!Array.isArray(turn?.items) || !turn.items.length) throw new Error('Invalid Claude Code turn.');
+            if (!fs.existsSync(this.turnFile(record.id, turn.id))) this.saveTurn(record.id, turn);
+          }
+          record.indexStamp = null;
+          this.saveMetadata(record);
+        }
+        delete record.turns;
+        this.sessions.set(record.id, record);
+      } catch (error) {
+        if (this.session !== session) throw new Error('Claude Code connection changed.');
+        this.emit('diagnostic', { event: 'claude.session.load.failed', details: { threadId, reason: error.code || 'invalid snapshot' } });
+      }
+    }
+    for (const [id, pending] of this.pendingSaves) { pending.reported = false; this.sessions.set(id, pending.record); }
+    await this.discover();
+    if (this.session !== session) throw new Error('Claude Code connection changed.');
+    this.ready = true;
+    this.flushSaves();
+  }
+  notify(method, params, id) {
+    if (!this.ready) return;
+    params = this.redact(params);
+    this.emit('notification', { method, params, ...(id === undefined ? {} : { id }), receivedSequence: ++this.receivedSequence });
+  }
+  redact(value) {
+    if (typeof value === 'string') {
+      for (const secret of this.secrets || []) value = value.replaceAll(secret, '[redacted]');
+      return value;
+    }
+    if (Array.isArray(value)) return value.map(entry => this.redact(entry));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [this.redact(key), this.redact(entry)]));
+    return value;
+  }
+  writeJson(file, value) {
+    fs.writeFileSync(file + '.tmp', JSON.stringify(this.redact(value)), { mode: 0o600 });
+    fs.renameSync(file + '.tmp', file);
+  }
+  saveMetadata(record) {
+    const { turns, index, loadingIndex, ...metadata } = record;
+    if (index) {
+      metadata.turnIndex = [...index.values()];
+      if (this.pendingSaves.get(record.id)?.turns.size) metadata.indexStamp = null;
+    }
+    // The original Claude adapter requires a turns array to recognize saved metadata.
+    this.writeJson(path.join(this.store, record.id + '.json'), { ...metadata, turns: [] });
+  }
+  turnFile(id, turnId) {
+    if (!uuid.test(id) || !uuid.test(turnId)) throw new Error('Invalid Claude Code turn identity.');
+    return path.join(this.store, id, turnId + '.json');
+  }
+  saveTurn(id, turn) {
+    const file = this.turnFile(id, turn.id);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.writeJson(file, turn);
+  }
+  saveIndexedTurn(record, turn) {
+    const current = record.indexStamp === this.indexStamp(record.id);
+    this.saveTurn(record.id, turn);
+    return current ? this.indexStamp(record.id) : null;
+  }
+  indexStamp(id) {
+    try {
+      const stat = fs.statSync(path.join(this.store, id));
+      return `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+    } catch (error) { if (error.code === 'ENOENT') return 'missing'; throw error; }
+  }
+  header(turn) {
+    const steeredIds = turn.items.filter(item => item.type === 'userMessage' && item.id !== turn.id).map(item => item.id);
+    return { id: turn.id, status: turn.status, startedAtMs: turn.items[0].startedAtMs, hasReply: turn.items.some(item => item.type !== 'userMessage'), ...(steeredIds.length && { steeredIds }), ...(turn.error ? { error: turn.error } : {}) };
+  }
+  async readSavedTurn(id, turnId) {
+    const turn = JSON.parse(await fs.promises.readFile(this.turnFile(id, turnId), 'utf8'));
+    if (turn.id !== turnId || !Array.isArray(turn.items) || !turn.items.length) throw new Error('Invalid saved Claude Code turn.');
+    if (turn.status === 'inProgress') turn.status = 'interrupted';
+    return turn;
+  }
+  async loadIndex(record) {
+    let stamp = this.indexStamp(record.id);
+    if (record.index && record.indexStamp === stamp) return record.index;
+    const session = this.session;
+    if (!record.loadingIndex) record.loadingIndex = (async () => {
+      let headers = record.turnIndex;
+      const rebuild = record.indexStamp !== stamp || !Array.isArray(headers) || headers.some(entry => !uuid.test(entry?.id || '') || !Number.isFinite(entry.startedAtMs));
+      while (rebuild) {
+        let files;
+        try { files = await fs.promises.readdir(path.join(this.store, record.id)); }
+        catch (error) { if (error.code === 'ENOENT') files = []; else throw error; }
+        const ids = files.filter(file => file.endsWith('.json') && uuid.test(file.slice(0, -5))).map(file => file.slice(0, -5));
+        headers = [];
+        for (let offset = 0; offset < ids.length; offset += 32) {
+          const turns = await Promise.all(ids.slice(offset, offset + 32).map(id => this.readSavedTurn(record.id, id)));
+          headers.push(...turns.map(turn => this.header(turn)));
+        }
+        const updated = this.indexStamp(record.id);
+        if (updated === stamp || this.session !== session) break;
+        stamp = updated;
+      }
+      if (this.session !== session) throw new Error('Claude Code connection changed.');
+      record.indexStamp = stamp;
+      delete record.turnIndex;
+      record.index = new Map(headers.map(entry => [entry.id, entry.status === 'inProgress' ? { ...entry, status: 'interrupted' } : entry]));
+      record.turns ||= new Map();
+      for (const turn of record.turns.values()) record.index.set(turn.id, this.header(turn));
+      if (rebuild && this.sessions.get(record.id) === record && !this.pendingSaves.has(record.id)) {
+        // A peer may have renamed or archived the chat during the scan.
+        try {
+          const file = path.join(this.store, record.id + '.json');
+          const { turns, turnIndex, indexStamp, ...latest } = sessionMetadata(fs.readFileSync(file, 'utf8'), record.id);
+          Object.assign(record, latest);
+          if (!turns?.length && !record.archived) this.saveMetadata({ ...latest, index: record.index, indexStamp: stamp });
+        } catch (error) {
+          this.emit('diagnostic', { event: 'claude.index.save.failed', details: { threadId: record.id, reason: error.code || 'invalid snapshot' } });
+        }
+      }
+      return record.index;
+    })().finally(() => { delete record.loadingIndex; });
+    return record.loadingIndex;
+  }
+  persist(record, turn) {
+    let pending = this.pendingSaves.get(record.id);
+    if (!pending) {
+      this.pendingSaves.set(record.id, pending = { record, turns: new Map() });
+      pendingHistorySaves.set(this.store, this.pendingSaves);
+    }
+    if (turn) {
+      this.sessions.set(record.id, record);
+      record.index.set(turn.id, this.header(turn));
+      record.turns.set(turn.id, turn);
+      pending.turns.set(turn.id, this.redact(turn));
+    }
+    this.flushSaves(record.id);
+  }
+  flushSaves(id) {
+    for (const [threadId, pending] of this.pendingSaves) {
+      if (id && threadId !== id) continue;
+      let failure;
+      for (const [turnId, turn] of pending.turns) {
+        try {
+          pending.record.indexStamp = this.saveIndexedTurn(pending.record, turn);
+          pending.turns.delete(turnId);
+          if (turn.status !== 'inProgress') pending.record.turns.delete(turnId);
+        } catch (error) { failure ||= error; }
+      }
+      try { this.saveMetadata(pending.record); }
+      catch (error) { failure ||= error; }
+      if (!failure) this.pendingSaves.delete(threadId);
+      else if (!pending.reported) {
+        pending.reported = true;
+        this.notify('error', { threadId, willRetry: true, error: { message: 'Could not save Claude Code conversation history. Retrying: ' + failure.message } });
+      }
+    }
+    if (this.pendingSaves.size && this.ready && !this.saveRetry) {
+      this.saveRetry = setTimeout(() => { this.saveRetry = null; this.flushSaves(); }, 1000);
+      this.saveRetry.unref();
+    }
+    if (!this.pendingSaves.size) {
+      if (pendingHistorySaves.get(this.store) === this.pendingSaves) pendingHistorySaves.delete(this.store);
+      clearTimeout(this.saveRetry); this.saveRetry = null;
+    }
+  }
+  async discover(threadId) {
+    const known = this.native.get(threadId);
+    if (known && (await fs.promises.lstat(known.file).catch(() => null))?.isFile()) return this.native;
+    const session = this.session, sequence = ++this.discoverySequence;
+    const root = path.join(this.launch.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+    let directories;
+    try { directories = await fs.promises.readdir(root, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') directories = []; else throw error; }
+    const native = new Map(), metadata = new Map();
+    for (const directory of directories.filter(entry => entry.isDirectory())) {
+      const folder = path.join(root, directory.name);
+      for (const entry of await fs.promises.readdir(folder, { withFileTypes: true }).catch(() => [])) {
+        const id = entry.name.slice(0, -6);
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl') || !uuid.test(id)) continue;
+        const file = path.join(folder, entry.name), stat = await fs.promises.stat(file).catch(() => null);
+        if (!stat || (native.get(id)?.mtime || 0) > stat.mtimeMs) continue;
+        native.set(id, { file, mtime: stat.mtimeMs, createdAt: stat.birthtimeMs });
+      }
+    }
+    for (const [id, entry] of native) {
+      if (this.sessions.has(id)) continue;
+      const existing = this.nativeMetadata.get(id);
+      if (existing?.file === entry.file) { metadata.set(id, existing); continue; }
+      let stream, lines;
+      try {
+        stream = fs.createReadStream(entry.file);
+        lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        for await (const line of lines) {
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (row?.sessionId !== id || typeof row.cwd !== 'string' || !path.isAbsolute(row.cwd)) continue;
+          metadata.set(id, { id, cwd: row.cwd, file: entry.file, createdAt: seconds(entry.createdAt), name: '', preview: textOf(row.message?.content).slice(0, 180), model: this.defaultModel(), nativeHistory: true });
+          break;
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') this.emit('diagnostic', { event: 'claude.native.load.failed', details: { threadId: id, reason: error.code || 'invalid history' } });
+      } finally { lines?.close(); stream?.destroy(); }
+    }
+    if (this.session !== session) throw new Error('Claude Code connection changed.');
+    if (sequence > this.appliedDiscovery) {
+      this.appliedDiscovery = sequence;
+      this.native = native;
+      this.nativeMetadata = metadata;
+    }
+    return this.native;
+  }
+  defaultModel() { return this.launch.env.ANTHROPIC_MODEL || 'sonnet'; }
+  models() { return this.launch.env.ANTHROPIC_MODEL ? [this.defaultModel()] : ['sonnet', 'opus', 'haiku']; }
+  model(value) {
+    const model = value || this.defaultModel();
+    if (!this.models().includes(model)) throw new Error('Choose an available Claude Code model.');
+    return model;
+  }
+  record(id) {
+    if (!uuid.test(id || '')) throw new Error('Invalid Claude Code conversation identity.');
+    const record = this.sessions.get(id) || this.nativeMetadata.get(id);
+    if (!record || record.archived) throw new Error('Claude Code conversation not found.');
+    return record;
+  }
+  thread(record) {
+    return { id: record.id, cwd: record.cwd, name: record.name, preview: record.preview, model: record.model, createdAt: record.createdAt,
+      updatedAt: Math.max(record.updatedAt || record.createdAt, seconds(this.native.get(record.id)?.mtime || 0)),
+      status: { type: this.runs.has(record.id) ? 'active' : 'idle' }, historyMode: 'paginated' };
+  }
+  async list(params) {
+    const session = this.session, current = () => this.ready && this.session === session;
+    return this.threadList.list(params, async ({ search, sort, direction }) => {
+      await this.discover();
+      if (!current()) throw new Error('Claude Code connection changed.');
+      const data = [...new Map([...this.nativeMetadata, ...this.sessions]).values()].filter(record => !record.archived).map(record => this.thread(record))
+        .filter(thread => !search || (thread.name + ' ' + thread.preview + ' ' + thread.id).toLowerCase().includes(search) || matchesTitleText(rawThreadTitle(thread), search));
+      return data.sort((a, b) => direction * (a[sort] - b[sort]) || a.id.localeCompare(b.id));
+    }, current, 1000);
+  }
+  async readNativeHistory(file, current) {
+    try {
+      const stat = await fs.promises.stat(file);
+      current();
+      const key = `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`;
+      const cached = this.historyCache.get(file);
+      if (cached?.key === key) {
+        this.historyCache.delete(file); this.historyCache.set(file, cached);
+        return cached.turns;
+      }
+      let reading = this.historyReads.get(file);
+      if (reading?.key !== key) {
+        const pending = { key };
+        pending.promise = (async () => {
+          const parsed = await nativeTurns(file);
+          current();
+          const turns = this.redact(parsed);
+          // Only the latest read may replace the cached version.
+          if (this.historyReads.get(file) === pending) {
+            this.historyCache.delete(file);
+            if (stat.size > historyCacheBytes) return turns;
+            this.historyCache.set(file, { key, turns, bytes: stat.size });
+            let bytes = [...this.historyCache.values()].reduce((total, value) => total + value.bytes, 0);
+            while (this.historyCache.size > historyCacheLimit || bytes > historyCacheBytes) {
+              const oldest = this.historyCache.keys().next().value;
+              bytes -= this.historyCache.get(oldest).bytes;
+              this.historyCache.delete(oldest);
+            }
+          }
+          return turns;
+        })().finally(() => { if (this.historyReads.get(file) === pending) this.historyReads.delete(file); });
+        this.historyReads.set(file, pending);
+        reading = pending;
+      }
+      const turns = await reading.promise;
+      current();
+      return turns;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; return []; }
+  }
+  async turns(record, params) {
+    const session = this.session;
+    const current = () => { if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.'); };
+    const entry = this.native.get(record.id);
+    const historic = entry ? await this.readNativeHistory(entry.file, current) : [];
+    // Only running and unsaved turns live beyond this page request.
+    const loaded = new Map();
+    for (;;) {
+      current();
+      record = this.record(record.id);
+      if (!record.index || record.indexStamp !== this.indexStamp(record.id)) { await this.loadIndex(record); continue; }
+      const groups = new Map([...record.index.values()].flatMap(header => (header.steeredIds || []).map(id => [id, header.id])));
+      const running = this.runs.get(record.id);
+      for (const id of running?.steering.keys() || []) groups.set(id, running.turn.id);
+      const native = new Map();
+      for (const turn of historic) {
+        const id = groups.get(turn.id) || turn.id;
+        const previous = native.get(id);
+        native.set(id, previous ? { ...previous, items: [...previous.items, ...turn.items] } : { ...turn, id });
+      }
+      const merged = new Map([...native.values()].map(turn => [turn.id, this.header(turn)]));
+      for (const header of record.index.values()) merged.set(header.id, header);
+      const ordered = [...merged.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
+      if (params.sortDirection !== 'asc') ordered.reverse();
+      const offset = params.cursor ? ordered.findIndex(turn => turn.id === params.cursor) + 1 : 0;
+      if (params.cursor && !offset) throw new Error('Claude Code history changed. Reload the conversation.');
+      const result = page(ordered, { ...params, cursor: String(offset) });
+      const nextCursor = result.nextCursor ? result.data.at(-1).id : null;
+      if (params.itemsView !== 'notLoaded') {
+        const missing = result.data.filter(header => record.index.has(header.id) && !record.turns.has(header.id) && !loaded.has(header));
+        if (missing.length) {
+          await Promise.all(missing.map(async header => loaded.set(header, await this.readSavedTurn(record.id, header.id))));
+          continue;
+        }
+      }
+      const data = result.data.map(header => {
+        if (params.itemsView === 'notLoaded') {
+          const { startedAtMs, hasReply, steeredIds, ...summary } = header;
+          return { ...summary, items: [] };
+        }
+        const saved = record.turns.get(header.id) || loaded.get(header);
+        if (!saved) return native.get(header.id);
+        const recovered = recoveredTurn(native.get(header.id), saved);
+        if (recovered !== saved && JSON.stringify(recovered.items) !== JSON.stringify(saved.items)) {
+          record.nativeHistory = true;
+          this.persist(record, recovered);
+        }
+        return recovered;
+      });
+      // Build the page and capture its notification boundary without yielding.
+      return this.redact({ data, nextCursor, receivedSequence: this.receivedSequence });
+    }
+  }
+  async call(method, params = {}) {
+    const requestId = ++this.sequence;
+    this.emit('rpc', { phase: 'started', requestId, method, threadId: params.threadId });
+    let result;
+    try { result = await this.operation(method, params); if (method !== 'thread/turns/list') result = this.redact(result); return result; }
+    finally { this.emit('rpc', { phase: 'finished', requestId, method, threadId: params.threadId, result }); }
+  }
+  async operation(method, params) {
+    if (!this.ready) throw new Error('Connect to Claude Code first.');
+    if (!methods.includes(method)) throw new Error('Claude Code does not support ' + method + '.');
+    if (method === 'model/list') {
+      return { data: this.models().map(model => ({ model, displayName: model, isDefault: model === this.defaultModel(), supportedReasoningEfforts: [] })), nextCursor: null };
+    }
+    if (method === 'collaborationMode/list') return { data: [{ mode: 'default', name: 'Default' }, { mode: 'plan', name: 'Plan' }], nextCursor: null };
+    if (method === 'fs/readDirectory') {
+      const dir = params.path || params.directory || this.options.localCwd;
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      return { entries: entries.map(entry => ({ fileName: entry.name, isDirectory: entry.isDirectory(), path: path.join(dir, entry.name) })) };
+    }
+    if (method === 'fs/readFile') {
+      const stat = await fs.promises.stat(params.path);
+      if (!stat.isFile() || stat.size > maxImageBytes) throw new Error('File exceeds 20 MB.');
+      return { dataBase64: (await fs.promises.readFile(params.path)).toString('base64') };
+    }
+    if (method === 'thread/list') return this.list(params);
+    if (method === 'thread/start') {
+      if (params.sandbox === 'read-only') throw new Error('Claude Code does not provide a read-only filesystem sandbox. Choose Ask before changes.');
+      const cwd = workspace(params.cwd || this.options.localCwd);
+      const record = { id: randomUUID(), cwd, name: '', preview: '', model: this.model(params.model), createdAt: seconds(Date.now()), updatedAt: seconds(Date.now()), turns: new Map(), index: new Map(), indexStamp: 'missing' };
+      this.saveMetadata(record); this.sessions.set(record.id, record);
+      return { thread: this.thread(record) };
+    }
+    const record = this.record(params.threadId);
+    if (method === 'thread/read' || method === 'thread/resume') return { thread: this.thread(record) };
+    if (method === 'thread/turns/list') return this.turns(record, params);
+    if (method === 'thread/tokenUsage/read') {
+      if (!this.native.has(record.id)) await this.discover();
+      return { total: await readClaudeTokenUsage(this.native.get(record.id)?.file, this.tokenUsageCache), recorded: true };
+    }
+    if (method === 'thread/name/set' || method === 'thread/archive') {
+      if (method === 'thread/archive' && (this.runs.has(record.id) || this.starting.has(record.id))) throw new Error('Stop Claude Code before archiving this conversation.');
+      const patch = method === 'thread/name/set' ? { name: String(params.name || '').slice(0, 500) } : { archived: true };
+      this.saveMetadata({ ...record, ...patch });
+      Object.assign(record, patch); this.sessions.set(record.id, record); return {};
+    }
+    if (method === 'turn/start') return this.start(record, params);
+    if (method === 'turn/steer') return this.steer(record, params);
+    if (method === 'turn/interrupt') {
+      const run = this.runs.get(record.id);
+      if (!run || run.turn.id !== params.turnId) throw new Error('This Claude Code turn already finished.');
+      this.interrupt(run); return {};
+    }
+    throw new Error('Unsupported Claude Code operation.');
+  }
+  async start(record, params) {
+    if (this.runs.has(record.id) || this.starting.has(record.id)) throw new Error('This Claude Code conversation is already running.');
+    const mode = params.sandboxPolicy?.type;
+    if (mode === 'readOnly') throw new Error('Claude Code does not provide a read-only filesystem sandbox. Choose Ask before changes or Plan mode.');
+    const content = nativeInput(params.input || []);
+    if (!content.length) throw new Error('Enter a Claude Code message.');
+    const session = this.session, threadId = record.id;
+    this.starting.add(threadId);
+    try {
+      await this.discover(threadId);
+      if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.');
+      record = this.record(threadId);
+      await this.loadIndex(record);
+      if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.');
+      if (record.archived) throw new Error('Claude Code conversation not found.');
+      this.flushSaves(threadId);
+      const native = this.native.get(threadId), resume = Boolean(native);
+      if (!resume && (record.nativeHistory || record.file || [...record.index.values()].some(turn => turn.status === 'completed' || turn.hasReply))) {
+        throw new Error('Native Claude Code history is missing. Restore this conversation’s JSONL history before continuing.');
+      }
+      const cwd = workspace(params.cwd || record.cwd);
+      const id = randomUUID(), model = this.model(params.model || record.model), at = Date.now();
+      const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: userContent(content), startedAtMs: at }] };
+      const permission = params.collaborationMode?.mode === 'plan' ? 'plan' : mode === 'dangerFullAccess' ? 'bypassPermissions' : 'default';
+      const args = [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(resume ? ['--resume', native.file] : ['--session-id', threadId])];
+      const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(content).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
+      const child = this.spawnProcess(this.launch.command, args, { cwd, env: this.launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const run = { record, turn, child, streams: new Map(), steering: new Map(), stopped: false, result: null, stderr: '' };
+      try {
+        patch.indexStamp = this.saveIndexedTurn(record, turn);
+        this.saveMetadata({ ...record, ...patch });
+      } catch (error) {
+        child.once('error', () => {}); child.kill();
+        fs.rmSync(this.turnFile(threadId, id), { force: true });
+        throw error;
+      }
+      Object.assign(record, patch);
+      record.turns.set(id, turn);
+      this.sessions.set(threadId, record);
+      this.runs.set(threadId, run);
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { run.stderr = (run.stderr + chunk).slice(-8192); });
+      child.stdin.on('error', error => this.fail(run, 'Claude Code input closed: ' + error.message));
+      child.once('error', error => this.fail(run, 'Could not launch Claude Code: ' + error.message));
+      child.once('close', code => this.finish(run, code));
+      const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      lines.on('line', line => {
+        if (this.runs.get(threadId) !== run) return;
+        try { this.event(run, JSON.parse(line)); }
+        catch { this.fail(run, 'Claude Code returned an invalid stream message.'); }
+      });
+      this.notify('turn/started', { threadId, turn: { id, status: 'inProgress' } });
+      this.notify('item/completed', { threadId, turnId: id, item: turn.items[0] });
+      child.stdin.write(JSON.stringify({ type: 'user', uuid: id, session_id: threadId, parent_tool_use_id: null, message: { role: 'user', content } }) + '\n');
+      return { turn: { id, status: 'inProgress', items: [turn.items[0]] } };
+    } finally { this.starting.delete(threadId); }
+  }
+  steer(record, params) {
+    const run = this.runs.get(record.id);
+    if (!run || run.turn.id !== params.expectedTurnId || run.stopped || run.result || !run.child.stdin.writable || run.child.stdin.writableEnded) throw new Error('This Claude Code turn already finished.');
+    const content = nativeInput(params.input || []);
+    if (!content.length) throw new Error('Enter a Claude Code message.');
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      const pending = { item: { id, type: 'userMessage', content: userContent(content), startedAtMs: Date.now() }, resolve, reject };
+      run.steering.set(id, pending);
+      pending.timeout = setTimeout(() => {
+        if (run.steering.get(id) === pending) this.expireSteering(run);
+      }, steeringAckTimeoutMs);
+      pending.timeout.unref();
+      try {
+        run.child.stdin.write(JSON.stringify({ type: 'user', uuid: id, session_id: record.id, parent_tool_use_id: null, priority: 'now', message: { role: 'user', content } }) + '\n');
+      } catch (error) { clearTimeout(pending.timeout); run.steering.delete(id); reject(error); }
+    });
+  }
+  item(run, item, completed = true) {
+    item = this.redact(item);
+    const index = run.turn.items.findIndex(entry => entry.id === item.id);
+    if (index < 0) run.turn.items.push(item); else run.turn.items[index] = item;
+    this.notify(completed ? 'item/completed' : 'item/started', { threadId: run.record.id, turnId: run.turn.id, item });
+  }
+  streamText(run, block, delta = '', final = false) {
+    if (!block || block.confirmed) return;
+    const item = run.turn.items.find(entry => entry.id === block.id);
+    if (!item) return;
+    const value = this.redact(block.pending + delta);
+    let keep = 0;
+    // Keep a suffix that could become a credential when the next chunk arrives.
+    if (!final) for (const secret of this.secrets) {
+      for (let length = Math.min(secret.length - 1, value.length); length > keep; length--) {
+        if (value.endsWith(secret.slice(0, length))) { keep = length; break; }
+      }
+    }
+    block.pending = keep ? value.slice(-keep) : '';
+    const safe = keep ? value.slice(0, -keep) : value;
+    if (!safe) return;
+    const reasoning = item.type === 'reasoning';
+    if (reasoning) item.summary[0] += safe; else item.text += safe;
+    this.notify(reasoning ? 'item/reasoning/summaryTextDelta' : 'item/agentMessage/delta', { threadId: run.record.id, turnId: run.turn.id, itemId: item.id, ...(reasoning && { summaryIndex: 0 }), delta: safe });
+  }
+  event(run, event) {
+    if (run.steeringResultTimeout && !event.parent_tool_use_id && (event.type === 'control_request' || event.type === 'assistant' || event.type === 'stream_event' && event.event?.type === 'message_start')) {
+      clearTimeout(run.steeringResultTimeout); run.steeringResultTimeout = null;
+    }
+    if (event.type === 'control_request') { this.approval(run, event); return; }
+    if (event.type === 'control_cancel_request') {
+      for (const [id, request] of this.requests) if (request.run === run && request.nativeId === event.request_id) this.resolveRequest(id, run);
+      return;
+    }
+    if (event.parent_tool_use_id) return;
+    if (event.type === 'stream_event') {
+      const stream = event.event;
+      if (stream.type === 'message_start') {
+        for (const block of run.streams.values()) this.streamText(run, block, '', true);
+        run.streams.clear(); run.messageId = stream.message.id;
+      } else if (stream.type === 'content_block_start') {
+        const part = stream.content_block;
+        if (part.type === 'text' || part.type === 'thinking') {
+          const id = run.messageId + ':' + stream.index;
+          const block = { part: part.type, id, confirmed: false, pending: '' };
+          const item = assistantItem(id, { ...part, text: '', thinking: '' }, Date.now(), 'inProgress');
+          run.streams.set(stream.index, block);
+          this.item(run, item, false);
+          this.streamText(run, block, part.text || part.thinking || '');
+        }
+      } else if (stream.type === 'content_block_delta') {
+        const delta = stream.delta?.text || stream.delta?.thinking;
+        if (typeof delta === 'string') this.streamText(run, run.streams.get(stream.index), delta);
+      } else if (stream.type === 'content_block_stop') {
+        this.streamText(run, run.streams.get(stream.index), '', true);
+      }
+      return;
+    }
+    if (event.type === 'assistant') {
+      blocksOf(event.message?.content).forEach((part, index) => {
+        const streamed = [...run.streams.values()].find(block => !block.confirmed && block.part === part.type);
+        if (streamed) { streamed.confirmed = true; streamed.pending = ''; }
+        const id = part.type === 'tool_use' ? part.id : streamed?.id || event.uuid + ':' + index;
+        const item = assistantItem(id, part, Date.now(), part.type === 'tool_use' ? 'inProgress' : 'completed');
+        if (item) this.item(run, item, part.type !== 'tool_use');
+      });
+    } else if (event.type === 'user') {
+      const steering = event.isReplay && run.steering.get(event.uuid);
+      if (steering) {
+        this.item(run, steering.item);
+        this.persist(run.record, run.turn);
+        clearTimeout(steering.timeout);
+        run.steering.delete(event.uuid);
+        if (!run.steering.size) { clearTimeout(run.steeringResultTimeout); run.steeringResultTimeout = null; }
+        steering.resolve({ turnId: run.turn.id });
+      }
+      for (const part of blocksOf(event.message?.content).filter(part => part.type === 'tool_result')) {
+        const updated = toolResult(run.turn.items.find(item => item.id === part.tool_use_id), part, event.tool_use_result);
+        if (updated) this.item(run, updated);
+      }
+    } else if (event.type === 'result') {
+      for (const block of run.streams.values()) this.streamText(run, block, '', true);
+      if (run.steering.size && !run.stopped) {
+        // Interrupting the previous query can report a result before the replay arrives.
+        if (!run.steeringResultTimeout) {
+          run.steeringResultTimeout = setTimeout(() => this.expireSteering(run, event), steeringResultGraceMs);
+          run.steeringResultTimeout.unref();
+        }
+        return;
+      }
+      run.result = event;
+      if (!event.is_error && event.result && !run.turn.items.some(item => item.type === 'agentMessage')) this.item(run, { id: randomUUID(), type: 'agentMessage', text: event.result, startedAtMs: Date.now() });
+      const usage = event.modelUsage?.[run.record.model];
+      if (usage?.contextWindow && event.usage) this.notify('thread/tokenUsage/updated', { threadId: run.record.id, tokenUsage: { modelContextWindow: usage.contextWindow, last: { totalTokens: (event.usage.input_tokens || 0) + (event.usage.cache_read_input_tokens || 0) + (event.usage.cache_creation_input_tokens || 0) } } });
+      run.child.stdin.end();
+      clearTimeout(run.timeout);
+      run.timeout = setTimeout(() => run.child.kill(), 5000); run.timeout.unref();
+    }
+  }
+  approval(run, event) {
+    const request = event.request;
+    if (request?.subtype !== 'can_use_tool') {
+      run.child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: event.request_id, error: 'Unsupported Claude Code request.' } }) + '\n');
+      return;
+    }
+    const id = randomUUID(), question = request.tool_name === 'AskUserQuestion' && Array.isArray(request.input?.questions);
+    this.requests.set(id, { run, request, nativeId: event.request_id, question });
+    const params = { threadId: run.record.id, turnId: run.turn.id, itemId: request.tool_use_id, reason: request.tool_name };
+    if (question) params.questions = request.input.questions.map((entry, index) => ({ id: String(index), question: entry.question, options: entry.options || [] }));
+    else params.command = request.tool_name + '\n' + (request.tool_name === 'Bash' ? request.input?.command || '' : JSON.stringify(request.input || {}, null, 2));
+    this.notify(question ? 'item/tool/requestUserInput' : 'item/commandExecution/requestApproval', params, id);
+  }
+  async respond(id, result) {
+    const entry = this.requests.get(id);
+    if (!entry || this.runs.get(entry.run.record.id) !== entry.run) throw new Error('Claude Code request is no longer pending.');
+    const { run, request, question, nativeId } = entry;
+    let response = { behavior: 'deny', message: 'The user declined this action.' };
+    if (question && result.answers) {
+      const answers = Object.fromEntries(request.input.questions.map((entry, index) => [entry.question, (result.answers[String(index)]?.answers || []).join(', ')]));
+      if (Object.values(answers).some(answer => !answer)) throw new Error('Answer each question before sending.');
+      response = { behavior: 'allow', updatedInput: { ...request.input, answers } };
+    } else if (!question && result.decision === 'accept') response = { behavior: 'allow', updatedInput: request.input || {} };
+    run.child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: nativeId, response } }) + '\n');
+    this.resolveRequest(id, run);
+  }
+  resolveRequest(id, run) {
+    if (this.requests.delete(id)) this.notify('serverRequest/resolved', { requestId: id, threadId: run.record.id });
+  }
+  rejectRequest(id) { return this.respond(id, {}); }
+  interrupt(run) {
+    if (run.stopped || run.result) return;
+    run.stopped = true;
+    clearTimeout(run.steeringResultTimeout); run.steeringResultTimeout = null;
+    run.child.stdin.write(JSON.stringify({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'interrupt' } }) + '\n');
+    run.timeout = setTimeout(() => run.child.kill(), 5000); run.timeout.unref();
+  }
+  fail(run, message) { run.failure = message; run.child.kill(); }
+  expireSteering(run, result) {
+    if (this.runs.get(run.record.id) !== run || !run.steering.size) return;
+    if (result) run.result = result;
+    run.failure = `Claude Code ${result ? 'returned a result' : 'timed out'} before confirming the steering message. Check the conversation before retrying.`;
+    run.child.kill('SIGKILL');
+    this.finish(run, null);
+  }
+  finish(run, code) {
+    if (this.runs.get(run.record.id) !== run) return;
+    clearTimeout(run.timeout);
+    clearTimeout(run.steeringResultTimeout);
+    for (const block of run.streams.values()) this.streamText(run, block, '', true);
+    this.runs.delete(run.record.id);
+    for (const pending of run.steering.values()) {
+      clearTimeout(pending.timeout);
+      pending.reject(new Error('Claude Code ended before confirming the steering message.'));
+    }
+    run.steering.clear();
+    for (const [id, request] of this.requests) if (request.run === run) this.resolveRequest(id, run);
+    const failed = run.failure || run.result?.is_error || !run.result || code !== 0 && code !== null;
+    run.turn.status = run.stopped ? 'interrupted' : failed ? 'failed' : 'completed';
+    if (run.turn.status === 'failed') {
+      const detail = Array.isArray(run.result?.errors) ? run.result.errors.filter(error => typeof error === 'string').join('\n') : run.result?.is_error && typeof run.result.result === 'string' ? run.result.result : '';
+      const diagnostics = this.redact(detail || run.stderr.trim()).slice(-2000);
+      const message = run.failure || ('Claude Code did not finish successfully' + (run.result?.api_error_status ? ' (HTTP ' + run.result.api_error_status + ')' : '') + '.');
+      run.turn.error = { message: this.redact(message) + (diagnostics ? '\n' + diagnostics : '') };
+    }
+    run.record.updatedAt = seconds(Date.now());
+    run.record.nativeHistory ||= run.turn.status === 'completed' || run.turn.items.some(item => item.type !== 'userMessage');
+    this.persist(run.record, run.turn);
+    this.notify('turn/completed', { threadId: run.record.id, turn: run.turn });
+    this.notify('thread/status/changed', { threadId: run.record.id, status: { type: 'idle' } });
+  }
+  disconnect() {
+    this.ready = false;
+    for (const run of this.runs.values()) { if (!run.result) run.stopped = true; run.child.kill(); this.finish(run, null); }
+    clearTimeout(this.saveRetry); this.saveRetry = null;
+    this.flushSaves();
+    this.pendingSaves = new Map();
+    this.requests.clear(); this.session = null; this.historyCache.clear(); this.historyReads.clear(); this.threadList.clear();
+    this.tokenUsageCache = new Map();
+    this.emit('disconnected');
+  }
+}
+module.exports = { ClaudeCodeConnection, methods, connectionOptions };

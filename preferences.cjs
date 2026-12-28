@@ -1,7 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { validMessagePinOrder } = require('./sync-state.cjs');
+const { isDeepStrictEqual } = require('node:util');
+const { hash, stateKey, validMessagePinOrder } = require('./sync-state.cjs');
+const { validResponseRules } = require('./workflow-rules.js');
 
 const themes = new Set(['system', 'light', 'dark', 'purple', 'claude-code', 'nord', 'midnight']);
 const fileOpeners = new Set(['vscode', 'antigravity', 'gitferry', 'reveal']);
@@ -16,10 +18,46 @@ const validNote = text => typeof text === 'string' && text.length <= 4000 && !te
 const validNotes = notes => notes && typeof notes === 'object' && !Array.isArray(notes) && Object.entries(notes).every(([id, text]) => validPinId(id) && validNote(text) && text.trim());
 const validMessagePin = pin => pin && validPinId(pin.itemId) && validId(pin.turnId) && typeof pin.preview === 'string' && pin.preview.length > 0 && pin.preview.length <= 200 && (pin.pinId === undefined || validId(pin.pinId));
 const validCutoffs = values => values && typeof values === 'object' && !Array.isArray(values) && Object.entries(values).every(([projectId, cutoff]) => validId(projectId) && validCutoff(cutoff));
-const validShortcuts = values => Array.isArray(values) && values.length <= 50 && new Set(values.map(value => value?.id)).size === values.length && values.every(value => validId(value?.id) && typeof value.label === 'string' && value.label.trim() && value.label.length <= 32 && typeof value.prompt === 'string' && value.prompt.trim() && value.prompt.length <= 20000 && (value.mode === undefined || ['send', 'fill'].includes(value.mode)));
+const validPrompt = text => typeof text === 'string' && text.trim() && text.length <= 20000;
+function validShortcut(value) {
+  if (!validId(value?.id) || typeof value.label !== 'string' || !value.label.trim() || value.label.length > 32 || !validPrompt(value.prompt)) return false;
+  if (value.workflow === undefined) return value.mode === undefined || ['send', 'fill'].includes(value.mode);
+  // Older clients can safely fill the check prompt without starting automation.
+  const flow = value.workflow;
+  return value.mode === 'fill' && typeof flow?.condition === 'string' && flow.condition.trim() && flow.condition.length <= 2000 &&
+    (flow.usePreviousReply === undefined || typeof flow.usePreviousReply === 'boolean') &&
+    (!flow.usePreviousReply || validPrompt(flow.previousReplyPrompt)) &&
+    (flow.responseRules === undefined || validResponseRules(flow.responseRules)) &&
+    [flow.previousReplyPrompt, flow.evaluationPrompt].every(text => text === undefined || validPrompt(text) && text.length <= 4000) &&
+    Number.isInteger(flow.maxIterations) && flow.maxIterations >= 1 && flow.maxIterations <= 10 &&
+    Array.isArray(flow.steps) && flow.steps.length >= 1 && flow.steps.length <= 10 && flow.steps.every(validPrompt);
+}
+const validShortcuts = values => Array.isArray(values) && values.length <= 50 && new Set(values.map(value => value?.id)).size === values.length && values.every(validShortcut);
+const messagePinLimit = 50;
+const messagePinSource = (pin, namespace) => ({ namespace, pinId: pin.pinId ?? null, pinOrder: pin.pinOrder ?? null });
+function messagePinValue(value, pinId, pinOrder) {
+  return { itemId: value.itemId, turnId: value.turnId, preview: value.preview, ...(pinId === undefined ? {} : { pinId }), ...(pinOrder === undefined ? {} : { pinOrder }) };
+}
+function syncedMessagePin(value, previous) {
+  const pinId = value.pinId ?? previous?.pinId;
+  const order = validMessagePinOrder(value.pinOrder) ? value.pinOrder : undefined;
+  const pinOrder = order ?? (previous?.pinId === pinId ? previous?.pinOrder : undefined);
+  return messagePinValue(value, pinId, pinOrder);
+}
 function normalizeShortcuts(values) {
   if (!validShortcuts(values)) throw new Error('Invalid prompt shortcuts.');
-  return values.map(({ id, label, prompt, mode }) => ({ id, label: label.trim(), prompt, ...(mode === undefined ? {} : { mode }) }));
+  const shortcuts = values.map(({ id, label, prompt, mode, workflow }) => ({
+    id, label: label.trim(), prompt, ...(mode === undefined ? {} : { mode }),
+    ...(workflow && { workflow: {
+      condition: workflow.condition.trim(), steps: [...workflow.steps], maxIterations: workflow.maxIterations,
+      ...(workflow.usePreviousReply !== undefined && { usePreviousReply: workflow.usePreviousReply }),
+      ...(workflow.previousReplyPrompt && { previousReplyPrompt: workflow.previousReplyPrompt.trim() }),
+      ...(workflow.evaluationPrompt && { evaluationPrompt: workflow.evaluationPrompt.trim() }),
+      ...(workflow.responseRules && { responseRules: structuredClone(workflow.responseRules) })
+    } })
+  }));
+  if (Buffer.byteLength(JSON.stringify(shortcuts)) > 1024 * 1024) throw new Error('Keep saved shortcuts within 1 MiB for sync.');
+  return shortcuts;
 }
 function reorderShortcuts(shortcuts, move) {
   if (!move || !validId(move.id) || !validId(move.targetId) || move.id === move.targetId || typeof move.after !== 'boolean') throw new Error('Invalid shortcut move.');
@@ -39,7 +77,7 @@ function validateMessagePin(value) {
 function repairSavedMessagePins(threads) {
   if (!threads || typeof threads !== 'object' || Array.isArray(threads)) return false;
   for (const [threadId, pins] of Object.entries(threads)) {
-    if (!validPinId(threadId) || !Array.isArray(pins) || pins.length > 50) return false;
+    if (!validPinId(threadId) || !Array.isArray(pins)) return false;
     const itemIds = new Set();
     for (const pin of pins) {
       if (!validMessagePin(pin) || itemIds.has(pin.itemId)) return false;
@@ -49,11 +87,60 @@ function repairSavedMessagePins(threads) {
   }
   return true;
 }
+function insertMessagePin(pins, pin, preceding = []) {
+  const before = pin.pinOrder === undefined ? -1 : pins.findIndex(item => item.pinOrder > pin.pinOrder);
+  pins.splice(before === -1 ? pins.length : before, 0, ...preceding, pin);
+}
+
+function mergeMessagePins(data) {
+  if (!data.messagePinOverflow) return data;
+  const { messagePinOverflow, ...next } = data;
+  const messagePins = { ...next.messagePins };
+  for (const [machine, hidden] of Object.entries(messagePinOverflow)) {
+    const threads = messagePins[machine] = { ...messagePins[machine] };
+    for (const [threadId, overflow] of Object.entries(hidden)) {
+      const visible = threads[threadId] || [], visibleIds = new Set(visible.map(pin => pin.itemId));
+      const merged = overflow.filter(pin => !visibleIds.has(pin.itemId));
+      let unranked = [];
+      for (const pin of visible) {
+        if (pin.pinOrder === undefined) unranked.push(pin);
+        else { insertMessagePin(merged, pin, unranked); unranked = []; }
+      }
+      merged.push(...unranked);
+      if (merged.length) threads[threadId] = merged;
+      else delete threads[threadId];
+    }
+  }
+  return { ...next, messagePins };
+}
+
+function splitMessagePins(data) {
+  let visible = data.messagePins;
+  const messagePinOverflow = {};
+  for (const [machine, threads] of Object.entries(data.messagePins || {})) for (const [threadId, pins] of Object.entries(threads)) {
+    if (pins.length <= messagePinLimit) continue;
+    if (visible === data.messagePins) visible = { ...visible };
+    if (visible[machine] === threads) visible[machine] = { ...threads };
+    visible[machine][threadId] = pins.slice(-messagePinLimit);
+    (messagePinOverflow[machine] ||= {})[threadId] = pins.slice(0, -messagePinLimit);
+  }
+  // Keep the newest fifty visible to older versions, with older bookmarks stored separately.
+  return visible === data.messagePins ? data : { ...data, messagePins: visible, messagePinOverflow };
+}
 
 class PreferencesStore {
   constructor(file) { this.file = file; this.finishedRuns = new Set(); }
 
-  read() {
+  read() { return mergeMessagePins(this.readDisk()); }
+
+  readForList() {
+    const stat = fs.statSync(this.file, { throwIfNoEntry: false });
+    const stamp = stat ? JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]) : null;
+    if (!this.listPreferences || this.listPreferences.stamp !== stamp) this.listPreferences = { stamp, value: this.read() };
+    return this.listPreferences.value;
+  }
+
+  readDisk() {
     let data;
     try { data = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch (error) {
       if (error.code === 'ENOENT') return { theme: 'system', startupProjects: {} };
@@ -73,7 +160,7 @@ class PreferencesStore {
     if (data.skipTestDiffs !== undefined && typeof data.skipTestDiffs !== 'boolean') throw new Error('Invalid test diff preference.');
     if (data.completionVolume !== undefined && !validVolume(data.completionVolume)) throw new Error('Invalid completion volume.');
     if (data.historySyncMinutes !== undefined && ![0, 10].includes(data.historySyncMinutes)) throw new Error('Invalid history sync interval.');
-    if (data.messagePins !== undefined && (!data.messagePins || typeof data.messagePins !== 'object' || Array.isArray(data.messagePins) || Object.entries(data.messagePins).some(([machine, threads]) => !machine.startsWith('access:') || !repairSavedMessagePins(threads)))) throw new Error('Invalid saved message pins.');
+    for (const field of ['messagePins', 'messagePinOverflow']) if (data[field] !== undefined && (!data[field] || typeof data[field] !== 'object' || Array.isArray(data[field]) || Object.entries(data[field]).some(([machine, threads]) => !machine.startsWith('access:') || !repairSavedMessagePins(threads)))) throw new Error('Invalid saved message pins.');
     return data;
   }
 
@@ -89,11 +176,15 @@ class PreferencesStore {
   }
 
   archiveThread(machine, threadId) {
-    if (typeof machine !== 'string' || !machine.startsWith('access:') || machine.length > 300 || !validPinId(threadId)) throw new Error('Invalid archived conversation.');
     const next = this.read();
-    if (next.archivedThreads?.[machine]?.includes(threadId)) return next;
+    return this.markArchived(next, machine, threadId) ? this.write(next) : next;
+  }
+
+  markArchived(next, machine, threadId) {
+    if (typeof machine !== 'string' || !machine.startsWith('access:') || machine.length > 300 || !validPinId(threadId)) throw new Error('Invalid archived conversation.');
+    if (next.archivedThreads?.[machine]?.includes(threadId)) return false;
     next.archivedThreads = { ...next.archivedThreads, [machine]: [...new Set([...next.archivedThreads?.[machine] || [], threadId])] };
-    return this.write(next);
+    return true;
   }
 
   finishRun(machine, threadId, turnId, provider = 'codex') {
@@ -110,14 +201,17 @@ class PreferencesStore {
   }
 
   recoverInterruptedRuns() {
-    const next = this.read(), recovered = [];
+    const stored = this.readDisk(), next = mergeMessagePins(stored), recovered = [];
+    const compatible = splitMessagePins(next);
+    const migratePins = !isDeepStrictEqual(stored.messagePins, compatible.messagePins) || !isDeepStrictEqual(stored.messagePinOverflow, compatible.messagePinOverflow);
     for (const [machine, runs] of Object.entries(next.activeRuns || {})) for (const [threadId, run] of Object.entries(runs)) {
       next.conversationStates ||= {};
       const markers = next.conversationStates[machine] ||= { unread: [], completions: {} };
       markers.completions[threadId] = 'interrupted';
       recovered.push({ machine, threadId, ...run });
     }
-    if (recovered.length) { delete next.activeRuns; this.write(next); }
+    if (recovered.length) delete next.activeRuns;
+    if (recovered.length || migratePins) this.write(next);
     return recovered;
   }
 
@@ -125,7 +219,7 @@ class PreferencesStore {
     const temporary = this.file + '.tmp';
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     try {
-      fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
+      fs.writeFileSync(temporary, JSON.stringify(splitMessagePins(next), null, 2), { mode: 0o600 });
       beforeCommit?.(next);
       fs.renameSync(temporary, this.file);
     } catch (error) {
@@ -139,15 +233,38 @@ class PreferencesStore {
     const shortcuts = result.shortcuts ?? [];
     const reordered = reorderShortcuts(shortcuts, move);
     if (reordered === shortcuts) return result;
-    const next = { ...result, shortcuts: reordered };
+    return this.writeShortcuts({ ...result, shortcuts: reordered }, beforeCommit);
+  }
+
+  writeShortcuts(next, beforeCommit) {
     let queued = false;
     try { return this.write(next, value => { queued = beforeCommit?.(value) === true; }); }
     catch (error) { if (!queued) throw error; return next; }
   }
 
-  update(patch, { fromSync = false } = {}) {
+  batch(callback) {
+    const original = this.read(), next = structuredClone(original);
+    callback({
+      read: () => next,
+      update: (patch, options) => this.applyPatch(next, patch, options),
+      saveMessagePinSource: (key, source) => { (next.messagePinSources ||= {})[key] = source; },
+      archiveThread: (machine, id) => this.markArchived(next, machine, id)
+    }, original);
+    if (!isDeepStrictEqual(original, next)) this.write(next);
+  }
+
+  update(patch, options, saved = this.read()) {
+    return this.write(this.applyPatch(saved, patch, options));
+  }
+
+  saveMessagePinSource(key, source, saved = this.read()) {
+    if (isDeepStrictEqual(saved.messagePinSources?.[key], source)) return;
+    (saved.messagePinSources ||= {})[key] = source;
+    this.write(saved);
+  }
+
+  applyPatch(next, patch, { fromSync = false, messagePinNamespace } = {}) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length || Object.keys(patch).some(key => !['theme', 'startupProject', 'conversationState', 'threadOrder', 'fileOpener', 'shortcuts', 'completionSound', 'completionVolume', 'historySyncMinutes', 'messagePin', 'skipTestDiffs', 'finishedThread', 'conversationNote'].includes(key))) throw new Error('Invalid preferences change.');
-    const next = this.read();
     if ('conversationNote' in patch) {
       const value = patch.conversationNote;
       if (typeof value?.machine !== 'string' || !value.machine.startsWith('access:') || value.machine.length > 300 || !validPinId(value.threadId) || !validNote(value.text) || value.expected !== undefined && !validNote(value.expected)) throw new Error('Invalid conversation note.');
@@ -172,24 +289,33 @@ class PreferencesStore {
       const index = pins.findIndex(pin => pin.itemId === value.itemId);
       if (value.pinned) {
         const previous = pins[index];
-        const pinId = fromSync ? value.pinId ?? previous?.pinId : previous ? previous.pinId : randomUUID();
-        let pinOrder = previous?.pinOrder;
-        if (fromSync) pinOrder = value.pinOrder ?? (previous?.pinId === pinId ? pinOrder : undefined);
-        else if (!previous) {
-          const latest = pins.findLast(pin => pin.pinOrder !== undefined)?.pinOrder ?? 0;
-          pinOrder = Math.max(Date.now(), Math.min(latest, Number.MAX_SAFE_INTEGER - 1) + 1);
+        let pin;
+        if (fromSync) pin = syncedMessagePin(value, previous);
+        else {
+          const pinId = previous ? previous.pinId : randomUUID();
+          let pinOrder = previous?.pinOrder;
+          if (!previous) {
+            const latest = pins.findLast(pin => pin.pinOrder !== undefined)?.pinOrder ?? 0;
+            pinOrder = Math.max(Date.now(), Math.min(latest, Number.MAX_SAFE_INTEGER - 1) + 1);
+          }
+          pin = messagePinValue(value, pinId, pinOrder);
         }
-        const pin = { itemId: value.itemId, turnId: value.turnId, preview: value.preview, ...(pinId === undefined ? {} : { pinId }), ...(pinOrder === undefined ? {} : { pinOrder }) };
-        if (previous && previous.pinId === pinId && previous.pinOrder === pinOrder) pins[index] = pin;
+        if (previous && previous.pinId === pin.pinId && previous.pinOrder === pin.pinOrder) pins[index] = pin;
         else {
           if (previous) pins.splice(index, 1);
-          const before = pinOrder === undefined ? -1 : pins.findIndex(item => item.pinOrder > pinOrder);
-          pins.splice(before === -1 ? pins.length : before, 0, pin);
+          insertMessagePin(pins, pin);
         }
       } else if (index >= 0) pins.splice(index, 1);
-      if (pins.length > 50) throw new Error('Pin up to 50 messages per conversation.');
+      if (!fromSync && value.pinned && index < 0 && pins.length > messagePinLimit) throw new Error('Pin up to 50 messages per conversation.');
       next.messagePins[value.machine] = { ...threads, [value.threadId]: pins };
       if (!pins.length) delete next.messagePins[value.machine][value.threadId];
+      if (messagePinNamespace !== undefined) {
+        const key = stateKey('messagePin', value.machine, JSON.stringify([value.threadId, value.itemId]));
+        const pin = value.pinned ? pins.find(pin => pin.itemId === value.itemId) : null;
+        if (pin) (next.messagePinSources ||= {})[key] = messagePinSource(pin, hash(messagePinNamespace));
+        else if (next.messagePinSources) delete next.messagePinSources[key];
+        if (!fromSync) next.messagePinChanges = { ...next.messagePinChanges, [key]: { namespace: messagePinNamespace, opId: randomUUID(), value: pin } };
+      }
     }
     if ('completionSound' in patch) {
       if (typeof patch.completionSound !== 'boolean') throw new Error('Invalid completion sound preference.');
@@ -242,8 +368,8 @@ class PreferencesStore {
         next.threadOrderCutoffs[value.machine] = { ...next.threadOrderCutoffs[value.machine], [value.projectId]: value.ids === undefined && previous !== undefined ? previous : value.cutoff };
       }
     }
-    return this.write(next);
+    return next;
   }
 }
 
-module.exports = { PreferencesStore, normalizeShortcuts, reorderShortcuts, validateMessagePin };
+module.exports = { PreferencesStore, normalizeShortcuts, reorderShortcuts, validateMessagePin, messagePinSource, syncedMessagePin };

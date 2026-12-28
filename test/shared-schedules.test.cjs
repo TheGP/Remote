@@ -3,9 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { SharedSchedules } = require('../shared-schedules.cjs');
+const { SharedSchedules, serverKey } = require('../shared-schedules.cjs');
 const { SharedScheduleDatabase, leaseMs } = require('../shared-schedules-host.cjs');
 const { ScheduleStore } = require('../scheduler.cjs');
+const { ConversationSync } = require('../conversation-sync.cjs');
 
 const initialTime = Date.UTC(2026, 10, 15, 12);
 const machine = 'access:local';
@@ -148,6 +149,118 @@ test('a missed completion event recovers from an idle status without waiting for
   a.connection.turns[0].status = 'completed'; await a.shared.tick();
   assert.equal(histories(a).length, 1); assert.equal(sends(a).length, 1);
   assert.equal(f.request('list')[0].active, false); assert.equal(a.shared.state.receipts.length, 0);
+});
+
+function paginatedConnection(owner) {
+  const connection = nativeConnection(owner), call = connection.call.bind(connection);
+  connection.queuedMessageCount = 0;
+  connection.history = ({ cursor }) => ({ data: structuredClone(connection.turns), nextCursor: null });
+  connection.call = async (method, params) => {
+    if (method === 'thread/turns/list') {
+      connection.calls.push({ method, params });
+      return connection.history(params);
+    }
+    if (method === 'thread/read' || method === 'thread/resume') {
+      const result = await call(method, params);
+      if (result.thread) {
+        result.thread.historyMode = 'paginated';
+        delete result.thread.turns;
+      }
+      return { ...result, queuedMessageCount: connection.queuedMessageCount };
+    }
+    return call(method, params);
+  };
+  return connection;
+}
+
+test('a paginated provider recovers a missing completion from an older page after reconnect', async t => {
+  const f = fixture(t), task = f.seed('paginated-first');
+  f.seed('paginated-second');
+  const connection = paginatedConnection('computer-a'), a = f.client('computer-a', connection);
+  liveStatus(a);
+  await a.shared.configure(options); f.clock.value += 3600000; await a.shared.tick();
+  assert.equal(sends(a).length, 1);
+  connection.turns[0].status = 'completed';
+  connection.session = {};
+  connection.history = ({ cursor }) => cursor === 'older'
+    ? { data: [connection.turns[0]], nextCursor: null }
+    : { data: [{ id: 'unrelated-turn', status: 'completed' }], nextCursor: 'older' };
+  await a.shared.tick();
+  assert.equal(f.database.get(task.id).active, false);
+  assert.equal(sends(a).length, 2);
+  assert.equal(histories(a).length, 0);
+  assert.deepEqual(connection.calls.filter(call => call.method === 'thread/turns/list').map(call => call.params.cursor), [undefined, 'older']);
+});
+
+test('a queued native acknowledgement matches the eventual provider turn, and idle misses are throttled', async t => {
+  const f = fixture(t), first = f.seed('queued-ack-first'), second = f.seed('queued-ack-second');
+  const connection = paginatedConnection('computer-a'), a = f.client('computer-a', connection);
+  const call = connection.call.bind(connection);
+  connection.call = async (method, params) => {
+    if (method === 'turn/start' && !sends(a).length) {
+      connection.calls.push({ method, params });
+      connection.queuedMessageCount = 1;
+      return { turn: { id: 'native-command', status: 'queued' } };
+    }
+    return call(method, params);
+  };
+  liveStatus(a);
+  await a.shared.configure(options); f.clock.value += 3600000; await a.shared.tick();
+  assert.equal(f.database.get(first.id).turnId, 'native-command');
+  assert.equal(f.database.get(second.id).status, 'pending');
+  for (let index = 0; index < 3; index++) {
+    f.clock.value += 1000;
+    await a.shared.tick();
+  }
+  assert.equal(connection.calls.filter(call => call.method === 'thread/turns/list').length, 1);
+  assert.equal(sends(a).length, 1);
+  assert.equal(a.shared.locks.size, 1);
+  connection.queuedMessageCount = 0;
+  connection.history = ({ cursor }) => cursor === 'header'
+    ? { data: [{ id: 'native-turn', status: 'inProgress' }], nextCursor: null }
+    : { data: [{ id: 'native-turn', sourceCommandId: 'native-command', status: 'completed', statusKnown: false }], nextCursor: 'header' };
+  await a.shared.tick();
+  assert.equal(f.database.get(first.id).active, true);
+  assert.equal(sends(a).length, 1);
+  connection.history = ({ cursor }) => cursor === 'header'
+    ? { data: [{ id: 'native-turn', status: 'completed' }], nextCursor: null }
+    : { data: [{ id: 'native-turn', sourceCommandId: 'native-command', status: 'completed', statusKnown: false }], nextCursor: 'header' };
+  await a.shared.tick();
+  assert.equal(f.database.get(first.id).active, false);
+  assert.equal(sends(a).length, 2);
+});
+
+test('an idle provider with native queued messages does not claim another schedule', async t => {
+  const f = fixture(t), task = f.seed('waiting-native-queue');
+  const connection = paginatedConnection('computer-a'), a = f.client('computer-a', connection);
+  connection.queuedMessageCount = 1;
+  await a.shared.configure(options); f.clock.value += 3600000; await a.shared.tick();
+  assert.equal(f.database.get(task.id).status, 'pending');
+  assert.equal(sends(a).length, 0);
+  connection.queuedMessageCount = 0;
+  await a.shared.tick();
+  assert.equal(sends(a).length, 1);
+});
+
+for (const partial of [false, true]) test(`an accepted ${partial ? 'partial' : 'missing'} turn without confirmed status becomes reviewable without resending`, async t => {
+  const f = fixture(t), first = f.seed('missing-turn-first'), second = f.seed('missing-turn-second');
+  const connection = paginatedConnection('computer-a'), a = f.client('computer-a', connection);
+  liveStatus(a);
+  await a.shared.configure(options); f.clock.value += 3600000; await a.shared.tick();
+  connection.turns = partial ? [{ ...connection.turns[0], status: 'completed', statusKnown: false }] : [];
+  await a.shared.tick();
+  assert.equal(a.shared.locks.size, 1);
+  f.clock.value += 30000; await a.shared.renew();
+  f.clock.value += 30000; await a.shared.tick();
+  assert.equal(a.shared.locks.size, 0);
+  f.clock.value += leaseMs + 1;
+  await a.shared.tick();
+  assert.equal(f.database.get(first.id).needsReview, true);
+  assert.equal(f.database.get(second.id).status, 'pending');
+  assert.equal(sends(a).length, 1);
+  f.request('dismiss', { id: first.id }, 'computer-a');
+  await a.shared.tick();
+  assert.equal(sends(a).length, 2);
 });
 
 test('stale active status gets a bounded history fallback, and reconnect or wake forces recovery immediately', async t => {
@@ -408,6 +521,38 @@ test('settings expose the folder and storage info, and a folder change cannot or
   assert.equal(a.shared.settings().folder, '/srv/shared schedules');
 });
 
+test('changing the sync destination rechecks a waiting rename after settling schedule receipts', async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  await a.shared.configure(options);
+  const task = f.seed('completed-delivery');
+  const original = a.shared.key, destination = { ...options, folder: '/srv/other-server' };
+  const sync = new ConversationSync({ directory: path.join(f.directory, 'conversation-sync'), shared: a.shared, apply() {} });
+  sync.soon = () => {};
+  t.after(() => sync.close());
+  const id = 'waiting-catalog';
+  sync.capture('threadName', machine, id, { name: 'New title' });
+  f.request('state-push', { operations: [{ kind: 'thread', machine, id, opId: 'peer-catalog', base: 0, value: { id, name: 'Old title', updatedAt: 10 } }] }, 'peer');
+  f.clock.value += 3600000;
+  const claim = f.request('claim', { id: task.id }, 'computer-a');
+  f.request('begin', { id: task.id, token: claim.token }, 'computer-a');
+  a.shared.state.receipts.push({ id: task.id, token: claim.token, status: 'sent', turnId: 'completed-turn', completed: true, threadId: task.threadId, machine, cwd: task.cwd, server: original });
+  a.shared.save();
+  a.bridge.before = async method => { if (method === 'finish') await sync.tick(); };
+  const checkChange = next => {
+    if (serverKey(next) !== a.shared.key && sync.pending({ excludeWaitingTitles: true })) throw new Error('Finish syncing conversation changes.');
+  };
+  assert.equal(sync.pending({ excludeWaitingTitles: true }), false);
+  await assert.rejects(a.shared.configure(destination, checkChange), /Finish syncing conversation changes/);
+  assert.equal(a.shared.key, original);
+  assert.equal(serverKey(JSON.parse(fs.readFileSync(a.file, 'utf8')).options), original);
+  assert.equal(a.shared.state.receipts.length, 0);
+  assert.equal(sync.pending({ excludeWaitingTitles: true }), true);
+  await sync.tick();
+  assert.equal(f.request('state-get', { kind: 'thread', machine, id }).value.name, 'New title');
+  await a.shared.configure(destination, checkChange);
+  assert.equal(a.shared.key, serverKey(destination));
+});
+
 for (const failure of ['before', 'after']) test(`an interrupted upload ${failure} server acceptance blocks destination changes across restart`, async t => {
   const f = fixture(t), a = f.client('computer-a');
   await a.shared.configure(options);
@@ -521,6 +666,33 @@ test('send now reconciles a pending outbox entry and advances only its schedule 
   await assert.rejects(a.shared.runNow(selected.id, machine), /no longer pending/);
 });
 
+test('Send now accepts a rewritten creation timestamp only for a verified conversation history', async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  for (const id of ['rewritten', 'unverified', 'wrong-folder', 'wrong-id']) {
+    const input = message(id, `Scheduled ${id}`);
+    input.thread.createdAt = 100;
+    f.request('create', { id, message: input, hours: 1 });
+  }
+  a.shared.hasVerifiedHistory = id => id !== 'unverified';
+  a.connection.lookup = (method, params) => ({
+    id: method === 'thread/resume' && params.threadId === 'wrong-id' ? 'other-chat' : params.threadId,
+    cwd: params.threadId === 'wrong-folder' ? '/wrong/project' : '/work/project',
+    createdAt: 200, status: { type: 'idle' }
+  });
+  await a.shared.configure(options);
+  f.clock.value += 3600000;
+  await a.shared.runNow('rewritten', machine);
+  await a.shared.tick();
+  assert.deepEqual(sends(a).map(call => call.params.threadId), ['rewritten']);
+  assert.equal(f.database.get('rewritten').status, 'sent');
+  for (const id of ['unverified', 'wrong-folder', 'wrong-id']) assert.equal(f.database.get(id).status, 'pending');
+  assert.deepEqual([...a.shared.locks.values()].map(lease => lease.threadId), ['rewritten']);
+  a.connection.turns[0].status = 'completed';
+  a.shared.completed({ threadId: 'rewritten', turn: a.connection.turns[0] });
+  await a.shared.tick();
+  assert.equal(a.shared.locks.size, 0);
+});
+
 test('missing chats, mismatched local folders and a changed resume identity never start a scheduled turn', async t => {
   const f = fixture(t);
   for (const id of ['missing', 'wrong-folder', 'wrong-resume', 'wrong-resume-id']) f.seed(id, id);
@@ -589,6 +761,44 @@ test('a lost finish acknowledgment replays its durable receipt after restart wit
   assert.equal(sends(reopened).length, 1); assert.equal(f.request('list')[0].active, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(reopened.file, 'utf8')).receipts, []);
   assert.ok(reopened.bridge.calls.filter(call => call.method === 'finish').length >= 2);
+});
+
+for (const legacy of [false, true]) test(`a ${legacy ? 'stranded older' : 'late'} receipt after lease expiry is reviewable without resending`, async t => {
+  const f = fixture(t), first = f.seed('late-finish-first'), second = f.seed('late-finish-second');
+  const a = f.client('computer-a'); await a.shared.configure(options); f.clock.value += 3600000;
+  a.bridge.before = method => { if (method === 'finish') throw new Error('Connection lost before saving finish'); };
+  await a.shared.tick();
+  assert.equal(sends(a).length, 1);
+  assert.equal(f.database.get(first.id).status, 'sending');
+  const receipt = JSON.parse(fs.readFileSync(a.file, 'utf8')).receipts[0];
+  assert.equal(receipt.turnId, a.connection.turns[0].id);
+  a.shared.close();
+  f.clock.value += leaseMs + 1;
+  assert.equal(f.request('list').find(task => task.id === first.id).status, 'unconfirmed');
+  let sentAt;
+  if (legacy) {
+    const stranded = f.request('finish', receipt, 'computer-a');
+    sentAt = stranded.sentAt;
+    f.database.put({ ...stranded, needsReview: false, error: null }, f.clock.value);
+    assert.throws(() => f.request('finish', receipt, 'other-computer'), /own the delivery receipt/);
+    assert.throws(() => f.request('finish', { ...receipt, token: 'wrong-token' }, 'computer-a'), /own the delivery receipt/);
+    assert.throws(() => f.request('finish', { ...receipt, turnId: 'wrong-turn' }, 'computer-a'), /does not match/);
+    assert.equal(f.database.get(first.id).needsReview, false);
+  }
+  a.connection.turns = [];
+  const reopened = f.client('computer-a', a.connection);
+  await reopened.shared.tick();
+  const recovered = f.database.get(first.id);
+  assert.equal(recovered.status, 'sent'); assert.equal(recovered.active, true); assert.equal(recovered.needsReview, true);
+  assert.equal(recovered.turnId, receipt.turnId); assert.equal(recovered.message, null);
+  if (legacy) assert.equal(recovered.sentAt, sentAt);
+  assert.equal(f.database.get(second.id).status, 'pending');
+  assert.equal(sends(reopened).length, 1);
+  await reopened.shared.mutation('dismiss', { id: first.id });
+  assert.equal(f.database.get(first.id).dismissed, true);
+  await reopened.shared.tick();
+  assert.equal(sends(reopened).length, 2);
+  assert.equal(f.database.get(second.id).status, 'sent');
 });
 
 test('a restarted coordinator recovers its orphaned edit lock without allowing duplicate local editors', async t => {

@@ -27,6 +27,7 @@ class PinStore {
     const data = this.read();
     const key = this.key(options);
     const ids = new Set(data[key] || []);
+    if (ids.has(threadId) === pinned && ids.size === (data[key]?.length || 0)) return [...ids];
     if (pinned) ids.add(threadId); else ids.delete(threadId);
     data[key] = [...ids];
     fs.mkdirSync(path.dirname(this.file), { recursive: true });

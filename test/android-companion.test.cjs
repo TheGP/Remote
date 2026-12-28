@@ -318,6 +318,28 @@ test('Android drafts from before revision tracking can be consumed without delet
   assert.equal(agent.draft(destination).text, 'First send');
 });
 
+test('Android keeps pending sends separate from follow-ups across restarts', () => {
+  const storage = new Map(), target = { machine: 'access:android', kind: 'composer', threadId: 'chat', cwd: '/' };
+  const agent = mobileBridge([], storage).window.agent;
+  const revision = agent.saveDraft(target, { text: 'Original' });
+  const recovery = { previousTurnId: 'prior', speed: 'priority', skills: [{ type: 'skill', name: 'cr', path: '/cr' }] };
+  assert.equal(agent.consumeDraft(target, revision, 'turn', recovery), true);
+  agent.saveDraft(target, { text: 'Follow-up' });
+  const reopened = mobileBridge([], storage).window.agent;
+  assert.deepEqual(Array.from(reopened.composerDraft(target).turns, row => [row.turnId, row.previousTurnId]), [['turn', 'prior']]);
+  assert.equal(reopened.settleDraft(target, 'turn', 'restore').text, 'Original');
+  assert.equal(reopened.draft(target).text, 'Follow-up');
+  reopened.clearDraft(target);
+  reopened.settleDraft(target, 'turn', 'restore');
+  assert.equal(reopened.draft(target).text, 'Original');
+  assert.equal(reopened.draft(target).recovery.skills[0].path, '/cr');
+  assert.equal(reopened.draft(target).recovery.speed, 'priority');
+  reopened.consumeDraft(target, revision, 'retry');
+  reopened.settleDraft(target, 'retry', 'confirm');
+  assert.equal(reopened.draft(target), undefined);
+  assert.equal(reopened.composerDraft(target).turns.length, 0);
+});
+
 test('Android preserves the companion startup failure across SSH channel closure', async () => {
   const sent = [], notices = [];
   const { bridge, window } = mobileBridge(sent);

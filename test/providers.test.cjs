@@ -28,10 +28,10 @@ function fixture() {
   return { adapters, registry, connection };
 }
 
-test('Codex and ZCode expose their supported capabilities without launch internals', () => {
+test('Coding agents expose their supported capabilities without launch internals', () => {
   const connection = new AgentConnection();
-  const [provider, zcode] = connection.listProviders();
-  assert.equal(connection.listProviders().length, 2);
+  const [provider, zcode, claude] = connection.listProviders();
+  assert.equal(connection.listProviders().length, 3);
   assert.deepEqual(Object.keys(provider).sort(), ['id', 'methods', 'name']);
   assert.equal(provider.id, 'codex'); assert.equal(provider.name, 'Codex');
   assert.ok(provider.methods.includes('thread/revert'));
@@ -40,15 +40,19 @@ test('Codex and ZCode expose their supported capabilities without launch interna
   assert.equal(zcode.id, 'zcode'); assert.equal(zcode.name, 'ZCode');
   assert.ok(zcode.methods.includes('turn/start') && zcode.methods.includes('thread/read'));
   assert.ok(!zcode.methods.includes('thread/revert') && !zcode.methods.includes('fs/readFile'));
+  assert.equal(claude.id, 'claude'); assert.equal(claude.name, 'Claude Code');
+  assert.ok(claude.methods.includes('turn/start') && claude.methods.includes('turn/interrupt') && claude.methods.includes('thread/archive'));
+  assert.ok(claude.methods.includes('turn/steer') && !claude.methods.includes('thread/revert'));
   provider.methods.length = 0;
   assert.ok(connection.describe().methods.length > 0);
 });
 
-test('settings register ZCode but keep it disabled by default', () => {
+test('settings register optional providers disabled by default', () => {
   const catalog = providerSettings();
   assert.deepEqual(catalog.map(({ id, available, defaultEnabled }) => ({ id, available, defaultEnabled })), [
     { id: 'codex', available: true, defaultEnabled: true },
-    { id: 'zcode', available: true, defaultEnabled: false }
+    { id: 'zcode', available: true, defaultEnabled: false },
+    { id: 'claude', available: true, defaultEnabled: false }
   ]);
   assert.ok(catalog[1].methods.includes('model/list'));
   assert.deepEqual(catalog[1].permissionOptions, [{ value: 'workspace-write', label: 'Ask before changes' }, { value: 'danger-full-access', label: 'Full access' }]);
@@ -56,7 +60,7 @@ test('settings register ZCode but keep it disabled by default', () => {
   assert.deepEqual(metadata.permissionOptions, catalog[1].permissionOptions);
   metadata.permissionOptions[0].label = 'Changed';
   assert.equal(new AgentConnection().describe('zcode').permissionOptions[0].label, 'Ask before changes');
-  assert.deepEqual(new AgentConnection().listProviders().map(agent => agent.id), ['codex', 'zcode']);
+  assert.deepEqual(new AgentConnection().listProviders().map(agent => agent.id), ['codex', 'zcode', 'claude']);
 });
 
 test('old connection files default to Codex and migrate the executable path without changing machines', () => {
@@ -65,7 +69,7 @@ test('old connection files default to Codex and migrate the executable path with
   assert.equal(local.codexPath, undefined);
   assert.deepEqual(connectionOptions(local), local);
   assert.equal(connectionOptions({ host: 'root@warmer' }).mode, 'ssh');
-  for (const provider of ['claude', '__proto__', '../transport.cjs', '']) {
+  for (const provider of ['unknown', '__proto__', '../transport.cjs', '']) {
     assert.throws(() => connectionOptions({ provider }), /Unsupported coding agent/);
   }
 });

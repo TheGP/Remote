@@ -4,62 +4,22 @@ const { Duplex } = require('node:stream');
 const WebSocket = require('ws');
 const { EventEmitter } = require('node:events');
 const os = require('node:os');
-const fs = require('node:fs');
+const { connectionOptions, executableDirectories, findExecutable, findNode, localCliLaunch } = require('./agent-launch.cjs');
 const path = require('node:path');
 const { version } = require('./package.json');
 const { stderrDiagnostic } = require('./diagnostics.cjs');
-
-function connectionOptions(value = {}) {
-  const mode = value.mode ?? 'ssh';
-  if (!['local', 'ssh'].includes(mode)) throw new Error('Choose Local or SSH.');
-  const host = String(value.host || 'root@warmer').trim();
-  const port = Number(value.port ?? 22);
-  const key = String(value.key || '').trim();
-  const cwd = String(value.cwd || '/root').trim();
-  const localCwd = String(value.localCwd || os.homedir()).trim();
-  const codexPath = String(value.executablePath ?? value.codexPath ?? '').trim();
-  if (value.sharedServer !== undefined && typeof value.sharedServer !== 'boolean') throw new Error('Invalid shared server setting.');
-  const sharedServer = value.sharedServer ?? false;
-  if (mode === 'ssh') {
-    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.@:\[\]-]*$/.test(host)) throw new Error('Enter an SSH host such as root@warmer.');
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SSH port must be between 1 and 65535.');
-    if (!cwd.startsWith('/') || cwd.includes('\0')) throw new Error('Use an absolute folder on the server.');
-    if (key.includes('\0')) throw new Error('Invalid SSH key path.');
-  } else {
-    if (!path.isAbsolute(localCwd) || localCwd.includes('\0')) throw new Error('Use an absolute local workspace folder.');
-    if (codexPath && (!path.isAbsolute(codexPath) || codexPath.includes('\0'))) throw new Error('Use an absolute path to the Codex executable.');
-  }
-  return { mode, host, port, key, cwd, localCwd, codexPath, sharedServer };
-}
+const { tokenTotals, sumTokenTotals, readCodexTokenUsage } = require('./token-usage.cjs');
 
 function localLaunch(options) {
-  const directories = (process.env.PATH || '').split(path.delimiter).filter(dir => path.isAbsolute(dir));
-  directories.push(path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin');
-  for (const root of [path.join(os.homedir(), '.local/share/nvm'), path.join(os.homedir(), '.nvm/versions/node')]) {
-    try {
-      for (const version of fs.readdirSync(root).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) directories.push(path.join(root, version, 'bin'));
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  }
-  if (process.platform === 'win32' && process.env.APPDATA) directories.push(path.join(process.env.APPDATA, 'npm'));
+  const directories = executableDirectories([path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']);
   const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex'];
   const managedCodex = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'packages/app-server-daemon/current/bin', names[0]);
   const candidates = options.codexPath ? [options.codexPath] : [managedCodex, ...directories.flatMap(dir => names.map(name => path.join(dir, name)))];
-  const executable = candidates.find(candidate => {
-    try { fs.accessSync(candidate, process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK); return fs.statSync(candidate).isFile(); } catch { return false; }
-  });
+  const executable = findExecutable(candidates);
   if (!executable) throw new Error('Local Codex executable not found. Set its absolute path in connection settings.');
-  let entry = fs.realpathSync(executable);
-  if (/\.cmd$/i.test(entry)) entry = path.join(path.dirname(entry), 'node_modules/@openai/codex/bin/codex.js');
-  const env = { ...process.env, PATH: [path.dirname(executable), ...directories].join(path.delimiter) };
-  if (/\.m?js$/i.test(entry)) {
-    fs.accessSync(entry, fs.constants.R_OK);
-    const node = [path.dirname(executable), ...directories].map(dir => path.join(dir, process.platform === 'win32' ? 'node.exe' : 'node')).find(candidate => {
-      try { fs.accessSync(candidate, fs.constants.X_OK); return fs.statSync(candidate).isFile(); } catch { return false; }
-    });
-    if (!node) throw new Error('Node.js is required by this Codex installation but was not found.');
-    return { command: node, args: [entry, 'app-server', '--listen', 'stdio://'], env };
-  }
-  return { command: entry, args: ['app-server', '--listen', 'stdio://'], env };
+  const launch = localCliLaunch(executable, directories, 'node_modules/@openai/codex/bin/codex.js', 'Codex');
+  launch.args.push('app-server', '--listen', 'stdio://');
+  return launch;
 }
 
 class CodexConnection extends EventEmitter {
@@ -67,6 +27,8 @@ class CodexConnection extends EventEmitter {
     super();
     this.pending = new Map();
     this.requests = new Map();
+    this.tiers = new Map();
+    this.reviewTiers = new Map();
     this.sequence = 0;
     this.receivedSequence = 0;
     this.child = null;
@@ -88,6 +50,7 @@ class CodexConnection extends EventEmitter {
   async open(options, schedulerMcp, localProxy) {
     options = connectionOptions(options);
     this.disconnect();
+    this.options = options;
     let command, args, env, cwd;
     if (options.mode === 'local') {
       ({ command, args, env } = localLaunch(options));
@@ -141,6 +104,7 @@ class CodexConnection extends EventEmitter {
       if (this.child === child) this.emit('diagnostic', { event: 'process.exited', details: { exitCode: code, signal, count: droppedWarnings } });
       fail(new Error(stderr.trim() || `${options.mode === 'local' ? 'Local Codex' : 'SSH connection'} closed (${code}).`));
     });
+    const tierVersions = new Map();
     const receive = line => {
       if (this.child !== child || !line.trim()) return;
       let message;
@@ -150,10 +114,32 @@ class CodexConnection extends EventEmitter {
       if (message.method) {
         if (message.id !== undefined) this.requests.set(message.id, message);
         if (message.method === 'serverRequest/resolved') this.requests.delete(message.params.requestId);
+        const { threadId, threadSettings, turn } = message.params || {};
+        if (message.method === 'thread/settings/updated' && threadSettings && Object.hasOwn(threadSettings, 'serviceTier')) {
+          tierVersions.set(threadId, { read: this.sequence, write: this.sequence });
+          this.tiers.set(threadId, threadSettings.serviceTier);
+        }
+        if (message.method === 'turn/completed' && this.reviewTiers.has(threadId)) {
+          const review = this.reviewTiers.get(threadId);
+          if (!review.turnId) review.completed = turn?.id;
+          else if (review.turnId === turn?.id) this.restoreReviewTier(threadId, review);
+        }
         this.emit('notification', { ...message, receivedSequence });
       } else if (this.pending.has(message.id)) {
         const request = this.pending.get(message.id);
         this.pending.delete(message.id);
+        const threadId = message.result?.thread?.id ?? request.threadId;
+        const tier = message.result?.thread?.id && Object.hasOwn(message.result, 'serviceTier')
+          ? message.result.serviceTier : request.serviceTier;
+        if (!message.error && threadId && tier !== undefined) {
+          const version = tierVersions.get(threadId) ?? { read: 0, write: 0 };
+          const isWrite = request.serviceTier !== undefined;
+          if (message.id > (isWrite ? version.write : version.read)) {
+            // A confirmed write supersedes outstanding reads, but newer writes can still succeed.
+            tierVersions.set(threadId, isWrite ? { read: this.sequence, write: message.id } : { ...version, read: message.id });
+            this.tiers.set(threadId, tier);
+          }
+        }
         clearTimeout(request.timer);
         this.emit('diagnostic', { event: message.error ? 'rpc.failed' : 'rpc.completed', details: { ...request.diagnostic, durationMs: Date.now() - request.startedAt, status: message.result?.turn?.status || message.result?.thread?.status?.type, error: message.error?.message } });
         this.emit('rpc', { phase: 'finished', requestId: message.id, method: request.method, threadId: request.threadId, result: message.result });
@@ -204,7 +190,71 @@ class CodexConnection extends EventEmitter {
     else this.child.stdin.write(JSON.stringify(message) + '\n');
   }
 
+  async readTokenUsage(threadId, timeout) {
+    timeout = Math.min(timeout, 10000);
+    if (this.options.mode === 'local') {
+      const { thread } = await this.call('thread/read', { threadId, includeTurns: false }, timeout);
+      return { total: thread?.id === threadId ? await readCodexTokenUsage(thread.path) : null };
+    }
+    const { threadUsage } = await this.call('account/usage/read', { threadId }, timeout);
+    const total = threadUsage?.threadId === threadId && Array.isArray(threadUsage.groups)
+      ? sumTokenTotals(threadUsage.groups.map(group => tokenTotals(group.inputTokens, group.outputTokens, group.cachedInputTokens, group.totalTokens))) : null;
+    return { total, estimated: true };
+  }
+
+  // review/start has no per-turn tier in the Codex protocol.
+  async startReview({ serviceTierForTurn, ...params }, timeout) {
+    const { threadId } = params;
+    const pending = this.reviewTiers.get(threadId);
+    if (pending?.restoring) {
+      const session = this.session;
+      await pending.restoring;
+      if (session !== this.session) throw new Error('The agent connection changed.');
+    }
+    const active = this.reviewTiers.get(threadId);
+    if (active && (active !== pending || !active.restoring)) throw new Error('A review is already running in this conversation.');
+    const tier = serviceTierForTurn === 'default' ? null : serviceTierForTurn;
+    // A failed restore leaves the temporary tier unconfirmed. Explicitly set the next review's speed.
+    const failed = active && this.tiers.get(threadId) === active.tier;
+    const previous = failed ? active.previous : this.tiers.get(threadId) ?? null;
+    if (!failed && tier === previous) {
+      this.reviewTiers.delete(threadId);
+      return this.call('review/start', params, timeout);
+    }
+    const review = { previous, tier: failed ? active.tier : tier };
+    this.reviewTiers.set(threadId, review);
+    try {
+      await this.call('thread/settings/update', { threadId, serviceTier: tier }, timeout);
+      if (this.reviewTiers.get(threadId) !== review) throw new Error('The agent connection changed.');
+      review.tier = tier;
+      if (this.tiers.get(threadId) !== tier) throw new Error('Review speed changed before the review started. Try again.');
+      const result = await this.call('review/start', params, timeout);
+      review.turnId = result.turn?.id;
+      if (result.turn?.status !== 'inProgress' || review.completed === review.turnId) this.restoreReviewTier(threadId, review);
+      return result;
+    } catch (error) {
+      this.restoreReviewTier(threadId, review);
+      throw error;
+    }
+  }
+
+  restoreReviewTier(threadId, review) {
+    if (this.reviewTiers.get(threadId) !== review || review.restoring) return;
+    if (review.previous === review.tier || this.tiers.get(threadId) !== review.tier) {
+      this.reviewTiers.delete(threadId);
+      return;
+    }
+    review.restoring = this.call('thread/settings/update', { threadId, serviceTier: review.previous }).then(() => {
+      if (this.reviewTiers.get(threadId) !== review) return;
+      this.reviewTiers.delete(threadId);
+    }).catch(error => {
+      this.emit('diagnostic', { event: 'review.speed.restore.failed', details: { threadId, error: error.message } });
+    });
+  }
+
   call(method, params = {}, timeout = 90000) {
+    if (method === 'review/start' && params.serviceTierForTurn !== undefined) return this.startReview(params, timeout);
+    if (method === 'thread/tokenUsage/read') return this.readTokenUsage(params.threadId, timeout);
     return new Promise((resolve, reject) => {
       const id = ++this.sequence;
       const diagnostic = { requestId: id, method, threadId: params?.threadId, turnId: params?.turnId || params?.expectedTurnId };
@@ -217,7 +267,8 @@ class CodexConnection extends EventEmitter {
         this.emit('rpc', { phase: 'finished', requestId: id, method, threadId: params?.threadId });
         reject(new Error(`${method} timed out. Reconnect before retrying; the server may have received the request.`));
       }, timeout);
-      this.pending.set(id, { resolve, reject, timer, method, threadId: params?.threadId, diagnostic, startedAt });
+      const serviceTier = method === 'thread/settings/update' ? params?.serviceTier : undefined;
+      this.pending.set(id, { resolve, reject, timer, method, threadId: params?.threadId, serviceTier, diagnostic, startedAt });
       try { this.write({ id, method, params }); } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -254,8 +305,10 @@ class CodexConnection extends EventEmitter {
     }
     this.pending.clear();
     this.requests.clear();
+    this.tiers.clear();
+    this.reviewTiers.clear();
     this.emit('disconnected');
   }
 }
 
-module.exports = { CodexConnection, connectionOptions, localLaunch };
+module.exports = { CodexConnection, connectionOptions, localLaunch, executableDirectories, findExecutable, findNode, localCliLaunch };

@@ -186,6 +186,58 @@ test('consuming a sent draft is conditional on its text, settings and attachment
   assert.equal(changed.length, 2);
 });
 
+test('pending sends keep their own images and survive newer drafts, restarts and rejected confirmations', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter();
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {});
+  const request = (method, ...args) => {
+    const event = {};
+    ipc.emit(method, event, target, ...args);
+    assert.ifError(event.returnValue.error);
+    return event.returnValue.value;
+  };
+  store.save(target, { text: 'Original', images: [image] });
+  const revision = store.read(target).revision;
+  assert.equal(request('consume-draft', '0'.repeat(64), 'wrong'), false);
+  const recovery = { previousTurnId: 'prior', speed: 'priority', skills: [{ type: 'skill', name: 'cr', path: '/skills/cr/SKILL.md' }] };
+  assert.equal(request('consume-draft', revision, 'first', recovery), true);
+  assert.deepEqual(store.list(), []);
+  const restarted = new DraftStore(store.directory);
+  assert.deepEqual(restarted.pendingTurns(target), [{ turnId: 'first', previousTurnId: 'prior' }]);
+  assert.deepEqual(restarted.pendingTurns({ ...target, machine: 'access:other' }), []);
+  restarted.save(target, { text: 'Follow-up' });
+  assert.deepEqual(restarted.read(target).images, []);
+  const original = request('settle-draft', 'first', 'restore');
+  assert.equal(original.text, 'Original');
+  assert.deepEqual(original.recovery, recovery);
+  assert.equal(original.images[0].url, image.url);
+  assert.equal(restarted.read(target).text, 'Follow-up');
+  assert.equal(request('consume-draft', restarted.read(target).revision, 'second'), true);
+  request('settle-draft', 'second', 'confirm');
+  assert.deepEqual(restarted.pendingTurns(target), [{ turnId: 'first', previousTurnId: 'prior' }]);
+  request('settle-draft', 'first', 'restore');
+  assert.equal(restarted.read(target).revision, revision);
+  assert.deepEqual(restarted.read(target).recovery, recovery);
+  restarted.save(target, { text: 'Changed' });
+  assert.equal(restarted.read(target).recovery, undefined);
+  assert.deepEqual(restarted.pendingTurns(target), []);
+});
+
+test('reopened ZCode sends retain their prompt and log version without reading attachments', t => {
+  const store = fixture(t), chat = { ...target, threadId: 'agent:zcode:thread:held' };
+  store.save(chat, { text: '  Original question\n', images: [image] });
+  store.hold(chat, 'first', store.read(chat).revision, { historyEpoch: 'old', sourceCommandId: 'original' });
+  const restarted = new DraftStore(store.directory);
+  restarted.readImages = () => assert.fail('Listing held drafts loaded an attachment');
+  const [held] = restarted.pendingTurns(chat);
+  assert.equal(held.text, 'Original question');
+  assert.equal(held.historyEpoch, 'old');
+  assert.equal(held.sourceCommandId, 'original');
+  assert.equal(held.attachmentCount, 1);
+});
+
 test('moving a composer draft checks its revision and preserves existing destination drafts', t => {
   const { EventEmitter } = require('node:events');
   const { registerDraftIpc } = require('../drafts.cjs');

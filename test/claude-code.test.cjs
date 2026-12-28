@@ -1,0 +1,770 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { ClaudeCodeConnection } = require('../claude-code.cjs');
+
+const model = 'test-gateway-model';
+const token = 'test-private-gateway-token';
+async function fixture(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-claude-test-'));
+  fs.writeFileSync(path.join(directory, 'claude-code.json'), JSON.stringify({ ANTHROPIC_BASE_URL: 'https://example.invalid/api', ANTHROPIC_AUTH_TOKEN: token, ANTHROPIC_MODEL: model }), { mode: 0o600 });
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = path.join(directory, 'native');
+  const children = [], notifications = [];
+  const connection = new ClaudeCodeConnection((command, args, options) => {
+    const child = new EventEmitter();
+    Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), command, args, options, messages: [] });
+    child.stdin.on('data', chunk => child.messages.push(...chunk.toString().trim().split('\n').map(JSON.parse)));
+    child.send = message => child.stdout.write(JSON.stringify(message) + '\n');
+    child.close = code => { if (!child.closed) { child.closed = true; child.stdout.end(); child.emit('close', code); } };
+    child.kill = () => child.close(null);
+    children.push(child);
+    return child;
+  }, { directory });
+  connection.on('notification', message => notifications.push(message));
+  const options = { mode: 'local', executablePath: process.execPath, localCwd: directory };
+  t.after(() => {
+    connection.disconnect();
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  await connection.connect(options);
+  const thread = async () => (await connection.call('thread/start', { cwd: directory, model })).thread;
+  const start = async (thread, text = 'Hello') => (await connection.call('turn/start', { threadId: thread.id, model, input: [{ type: 'text', text }], sandboxPolicy: { type: 'workspaceWrite' } })).turn;
+  return { connection, directory, options, children, notifications, thread, start };
+}
+
+function reply(child, text) {
+  child.send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'message-' + randomUUID() } } });
+  child.send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+  child.send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { text } } });
+  child.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'text', text }] } });
+  child.send({ type: 'result', subtype: 'success', is_error: false, result: text });
+  child.close(0);
+}
+
+test('Claude Code startup errors redact configured credentials from version checks', async t => {
+  const f = await fixture(t);
+  const executable = path.join(f.directory, 'failing-version.js');
+  fs.writeFileSync(executable, 'console.error("Version check failed: " + process.env.ANTHROPIC_AUTH_TOKEN); process.exit(1);', { mode: 0o700 });
+  await assert.rejects(f.connection.connect({ ...f.options, executablePath: executable }), error => {
+    assert.match(error.message, /Version check failed: \[redacted\]/);
+    assert.ok(!error.message.includes(token));
+    assert.equal(error.stderr, undefined);
+    return true;
+  });
+});
+
+test('Claude Code skips damaged session snapshots without exposing their contents or disabling other chats', async t => {
+  const f = await fixture(t), c = f.connection, valid = await f.thread(), diagnostics = [];
+  c.disconnect();
+  const invalid = randomUUID(), legacy = randomUUID();
+  const files = new Map([
+    [invalid, '{broken ' + token],
+    [legacy, JSON.stringify({ ...valid, id: legacy, turns: [{ id: randomUUID(), items: [] }] })]
+  ]);
+  for (const [id, data] of files) fs.writeFileSync(path.join(c.store, id + '.json'), data);
+  c.on('diagnostic', entry => diagnostics.push(entry));
+  await c.connect(f.options);
+  assert.deepEqual((await c.call('thread/list')).data.map(thread => thread.id), [valid.id]);
+  assert.deepEqual(new Set(diagnostics.map(entry => entry.details.threadId)), new Set(files.keys()));
+  assert.ok(!JSON.stringify(diagnostics).includes(token));
+  for (const [id, data] of files) assert.equal(fs.readFileSync(path.join(c.store, id + '.json'), 'utf8'), data);
+});
+
+test('Claude Code accepts inline images and rejects local paths for both sends and steering', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const file = path.join(f.directory, 'text.png');
+  fs.writeFileSync(file, 'not an image');
+  const local = { threadId: thread.id, input: [{ type: 'localImage', path: file }] };
+  await assert.rejects(c.call('turn/start', local), /attachment type/);
+  assert.equal(f.children.length, 0);
+  const url = 'data:image/png;base64,iVBORw0KGgo=';
+  const { turn } = await c.call('turn/start', { threadId: thread.id, input: [{ type: 'image', url }] });
+  assert.equal(turn.items[0].content[0].url, url);
+  await assert.rejects(c.call('turn/steer', { ...local, expectedTurnId: turn.id }), /attachment type/);
+  assert.equal(f.children[0].messages.length, 1);
+});
+
+test('Claude Code searches literal and rendered titles within its own catalog', async t => {
+  const f = await fixture(t), c = f.connection;
+  const a = await f.thread(), b = await f.thread();
+  await c.call('thread/name/set', { threadId: a.id, name: ':red_circle: Regression :warning:' });
+  await c.call('thread/name/set', { threadId: b.id, name: '🔴 Regression ⚠' });
+  for (const searchTerm of ['🔴 Regression ⚠️', ':red_circle: Regression :warning:']) {
+    const result = await c.call('thread/list', { searchTerm });
+    assert.deepEqual(new Set(result.data.map(thread => thread.id)), new Set([a.id, b.id]));
+  }
+});
+
+test('Claude Code shares concurrent catalog loads and preserves a page after activity changes', async t => {
+  const f = await fixture(t), c = f.connection;
+  const threads = [];
+  for (let i = 0; i < 4; i++) {
+    const thread = await f.thread();
+    c.sessions.get(thread.id).updatedAt = 100 - i;
+    threads.push(thread.id);
+  }
+  let scans = 0;
+  const discover = c.discover.bind(c);
+  c.discover = () => { scans++; return discover(); };
+  const query = { sortKey: 'updated_at' };
+  const [first, single] = await Promise.all([c.call('thread/list', { ...query, limit: 2 }), c.call('thread/list', { ...query, limit: 1 })]);
+  assert.equal(scans, 1);
+  assert.deepEqual(first.data.map(row => row.id), threads.slice(0, 2));
+  assert.equal(single.data[0].id, threads[0]);
+  c.sessions.get(threads[2]).updatedAt = 101;
+  const fresh = await c.call('thread/list', { ...query, limit: 2 });
+  assert.equal(fresh.data[0].id, threads[2]);
+  const rest = await c.call('thread/list', { ...query, cursor: first.nextCursor, limit: 2 });
+  assert.deepEqual(rest.data.map(row => row.id), threads.slice(2));
+  assert.equal(rest.nextCursor, null);
+  assert.equal(scans, 2);
+  await assert.rejects(c.call('thread/list', { ...query, cursor: single.nextCursor, searchTerm: 'different' }), error => error.code === 'CONVERSATION_LIST_EXPIRED');
+  c.disconnect(); await c.connect(f.options);
+  await assert.rejects(c.call('thread/list', { ...query, cursor: single.nextCursor }), error => error.code === 'CONVERSATION_LIST_EXPIRED');
+});
+
+test('configured Claude Code model streams a turn, resumes the native session, and reloads paginated history', async t => {
+  const f = await fixture(t);
+  const { connection: c } = f;
+  const catalog = await c.call('model/list');
+  assert.deepEqual(catalog.data.map(entry => entry.model), [model]);
+  assert.ok(!JSON.stringify(catalog).includes(token));
+  const thread = await f.thread(), first = await f.start(thread);
+  const child = f.children[0];
+  assert.equal(child.options.env.ANTHROPIC_AUTH_TOKEN, token);
+  assert.equal(child.options.env.ANTHROPIC_BASE_URL, 'https://example.invalid/api');
+  assert.equal(child.args[child.args.indexOf('--permission-mode') + 1], 'default');
+  assert.equal(child.args[child.args.indexOf('--session-id') + 1], thread.id);
+  assert.equal(child.messages[0].uuid, first.id);
+  await c.call('thread/name/set', { threadId: thread.id, name: 'Renamed while working' });
+  reply(child, 'Hello there');
+  const native = path.join(f.directory, 'native', 'projects', 'workspace');
+  fs.mkdirSync(native, { recursive: true });
+  fs.writeFileSync(path.join(native, thread.id + '.jsonl'), JSON.stringify({ type: 'user', uuid: first.id, sessionId: thread.id, cwd: thread.cwd, timestamp: new Date().toISOString(), message: { content: 'Hello' } }) + '\n');
+  const second = await f.start(thread, 'Again');
+  assert.equal(f.children[1].args[f.children[1].args.indexOf('--resume') + 1], path.join(f.directory, 'native', 'projects', 'workspace', thread.id + '.jsonl'));
+  reply(f.children[1], 'Second response');
+  const brief = await c.call('thread/turns/list', { threadId: thread.id, limit: 1, itemsView: 'notLoaded' });
+  assert.equal(brief.data[0].id, second.id);
+  assert.deepEqual(brief.data[0].items, []);
+  const older = await c.call('thread/turns/list', { threadId: thread.id, cursor: brief.nextCursor, limit: 1 });
+  assert.equal(older.data[0].id, first.id);
+  assert.deepEqual(older.data[0].items.map(item => item.type), ['userMessage', 'agentMessage']);
+  assert.equal(older.data[0].items[1].text, 'Hello there');
+  c.disconnect(); await c.connect(f.options);
+  const restored = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(restored.data[0].items[1].text, 'Second response');
+  assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.name, 'Renamed while working');
+  await c.call('thread/archive', { threadId: thread.id });
+  assert.equal((await c.call('thread/list')).data.length, 0);
+});
+
+test('Claude Code approvals and stop commands stay scoped to their running conversation', async t => {
+  const f = await fixture(t), c = f.connection;
+  const first = await f.thread(), second = await f.thread();
+  const turn = await f.start(first); await f.start(second);
+  const [a, b] = f.children;
+  a.send({ type: 'control_request', request_id: 'tool-request', parent_tool_use_id: 'subagent', request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tool', input: { command: 'printf test' } } });
+  const approval = f.notifications.find(message => message.method.endsWith('/requestApproval'));
+  assert.equal(approval.params.threadId, first.id);
+  assert.match(approval.params.command, /printf test/);
+  await c.respond(approval.id, { decision: 'accept' });
+  assert.equal(a.messages.at(-1).response.response.behavior, 'allow');
+  assert.equal(b.messages.length, 1);
+  b.send({ type: 'control_request', request_id: 'question-request', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Which option?', options: [{ label: 'First' }] }] } } });
+  const question = f.notifications.find(message => message.method.endsWith('/requestUserInput'));
+  assert.equal(question.params.threadId, second.id);
+  await c.respond(question.id, { answers: { '0': { answers: ['First'] } } });
+  assert.deepEqual(b.messages.at(-1).response.response.updatedInput.answers, { 'Which option?': 'First' });
+  await c.call('turn/interrupt', { threadId: first.id, turnId: turn.id });
+  assert.equal(a.messages.at(-1).request.subtype, 'interrupt');
+  a.close(null);
+  assert.equal((await c.call('thread/read', { threadId: second.id })).thread.status.type, 'active');
+  b.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'tool_use', id: 'edit-tool', name: 'Edit', input: { file_path: '/tmp/sample.txt', old_string: 'hello', new_string: 'greetings' } }] } });
+  b.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'edit-tool', content: 'File updated' }] }, tool_use_result: { filePath: '/tmp/sample.txt', structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-hello', '+greetings'] }] } });
+  reply(b, 'Finished ' + token);
+  assert.ok(!JSON.stringify(f.notifications).includes(token));
+  const endings = f.notifications.filter(message => message.method === 'turn/completed');
+  assert.deepEqual(endings.map(message => message.params.turn.status), ['interrupted', 'completed']);
+  const change = endings[1].params.turn.items.find(item => item.type === 'fileChange');
+  assert.equal(change.changes[0].diff, '@@ -1,1 +1,1 @@\n-hello\n+greetings');
+  await assert.rejects(c.call('turn/start', { threadId: first.id, input: [{type:'text', text:'test'}], sandboxPolicy:{type:'readOnly'} }), /read-only/);
+  await assert.rejects(c.call('thread/start', { cwd: f.directory, model: '--invalid' }), /available Claude Code model/);
+});
+
+test('Claude Code steering interrupts the active query, confirms native delivery, and reloads as one turn', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), turn = await f.start(thread), child = f.children[0];
+  const other = await f.thread(); await f.start(other);
+  await assert.rejects(c.call('turn/steer', { threadId: thread.id, expectedTurnId: randomUUID(), input: [{ type: 'text', text: 'Wrong turn' }] }), /already finished/);
+  assert.equal(child.messages.length, 1);
+  const approval = { type: 'control_request', request_id: 'approval-in-each-process', request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tool', input: { command: 'printf test' } } };
+  child.send(approval); f.children[1].send(approval);
+  const requests = f.notifications.filter(event => event.method.endsWith('/requestApproval'));
+  const canceled = requests.find(event => event.params.threadId === thread.id).id;
+  const unaffected = requests.find(event => event.params.threadId === other.id).id;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const steering = c.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Change direction' }] });
+  const input = child.messages.at(-1);
+  assert.equal(input.priority, 'now');
+  assert.ok(child.args.includes('--replay-user-messages'));
+  assert.equal(f.children[1].messages.length, 1);
+  child.send({ type: 'control_cancel_request', request_id: approval.request_id });
+  child.send({ type: 'control_cancel_request', request_id: approval.request_id });
+  assert.equal(f.notifications.filter(event => event.method === 'serverRequest/resolved' && event.params.requestId === canceled).length, 1);
+  assert.ok(c.requests.has(unaffected));
+  await assert.rejects(c.respond(canceled, { decision: 'accept' }), /no longer pending/);
+  child.send({ type: 'result', subtype: 'error_during_execution', is_error: true });
+  assert.equal(child.stdin.writableEnded, false);
+  assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.status.type, 'active');
+  child.send({ ...input, isReplay: true });
+  assert.equal((await steering).turnId, turn.id);
+  t.mock.timers.tick(90001);
+  assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.status.type, 'active');
+  child.send({ ...input, isReplay: true });
+  nativePrompt(f, thread, turn.id, 'Hello');
+  nativePrompt(f, thread, input.uuid, 'Change direction', 'Changed');
+  reply(child, 'Changed');
+  reply(f.children[1], 'Other reply');
+  c.disconnect(); await c.connect(f.options);
+  const history = (await c.call('thread/turns/list', { threadId: thread.id })).data;
+  assert.equal(history.length, 1);
+  assert.equal(history[0].status, 'completed');
+  assert.deepEqual(history[0].items.map(item => item.type), ['userMessage', 'userMessage', 'agentMessage']);
+  assert.equal(history[0].items[1].id, input.uuid);
+  assert.equal(history[0].items[2].text, 'Changed');
+});
+
+test('a closed Claude Code process rejects unconfirmed steering for safe queue recovery', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), turn = await f.start(thread);
+  const steering = c.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Still queued' }] });
+  const rejected = assert.rejects(steering, /before confirming/);
+  f.children[0].close(1);
+  await rejected;
+  const history = (await c.call('thread/turns/list', { threadId: thread.id })).data[0];
+  assert.equal(history.status, 'failed');
+  assert.equal(history.items.length, 1);
+});
+
+test('Claude Code terminal results settle missing steering acknowledgements even without a child close event', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), turn = await f.start(thread), child = f.children[0];
+  const input = [{ type: 'text', text: 'Still queued' }];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const steering = c.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input });
+  const rejected = assert.rejects(steering, /before confirming/);
+  const signals = [];
+  child.kill = signal => signals.push(signal);
+  const result = { type: 'result', subtype: 'error_during_execution', is_error: true };
+  child.send(result);
+  t.mock.timers.tick(9000);
+  child.send({ type: 'control_request', parent_tool_use_id: 'subagent', request_id: 'late-tool', request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tool', input: { command: 'true' } } });
+  child.send(result);
+  t.mock.timers.tick(1000);
+  await rejected;
+  assert.deepEqual(signals, ['SIGKILL']);
+  assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.status.type, 'idle');
+  const history = (await c.call('thread/turns/list', { threadId: thread.id })).data[0];
+  assert.equal(history.status, 'failed');
+  assert.match(history.error.message, /before confirming the steering message/);
+  assert.equal(history.items.length, 1);
+  child.close(0);
+  assert.equal(f.notifications.filter(event => event.method === 'turn/completed').length, 1);
+});
+
+test('Claude Code steering acknowledgements have a deadline even without a terminal result or after new activity', async t => {
+  for (const hasResult of [false, true]) await t.test(hasResult ? 'interim result' : 'no result', async t => {
+    const f = await fixture(t), c = f.connection;
+    const thread = await f.thread(), turn = await f.start(thread), child = f.children[0];
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const steering = c.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Unconfirmed' }] });
+    const rejected = assert.rejects(steering, /before confirming/);
+    const sent = child.messages.at(-1), signals = [];
+    child.kill = signal => signals.push(signal);
+    if (hasResult) child.send({ type: 'result', subtype: 'error_during_execution', is_error: true });
+    t.mock.timers.tick(5000);
+    child.send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'new-message' } } });
+    t.mock.timers.tick(84999);
+    assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.status.type, 'active');
+    t.mock.timers.tick(1);
+    await rejected;
+    assert.deepEqual(signals, ['SIGKILL']);
+    child.send({ ...sent, isReplay: true });
+    child.close(0);
+    assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.status.type, 'idle');
+    const history = (await c.call('thread/turns/list', { threadId: thread.id })).data[0];
+    assert.equal(history.status, 'failed');
+    assert.match(history.error.message, /timed out before confirming/);
+    assert.equal(history.items.length, 1);
+    assert.equal(f.notifications.filter(event => event.method === 'turn/completed').length, 1);
+  });
+});
+
+test('native Claude Code history is imported without starting a turn', async t => {
+  const f = await fixture(t), c = f.connection;
+  const root = path.join(f.directory, 'native/projects/workspace'), id = randomUUID(), user = randomUUID(), answer = randomUUID();
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, id + '.jsonl'), [
+    { type: 'user', uuid: user, sessionId: id, cwd: f.directory, timestamp: new Date().toISOString(), message: { content: 'Native question' } },
+    { type: 'assistant', uuid: answer, sessionId: id, cwd: f.directory, timestamp: new Date().toISOString(), message: { id: 'native-answer', content: [{ type: 'text', text: 'Native answer' }], usage: { input_tokens: 80, output_tokens: 20, cache_read_input_tokens: 100 } } }
+  ].map(JSON.stringify).join('\n') + '\n');
+  const threads = await c.call('thread/list'); assert.equal(threads.data[0].id, id);
+  assert.deepEqual(await c.call('thread/tokenUsage/read', { threadId: id }), { total: { totalTokens: 200, inputTokens: 180, outputTokens: 20, cachedInputTokens: 100 }, recorded: true });
+  const history = await c.call('thread/turns/list', { threadId: id });
+  assert.equal(history.data[0].items[1].text, 'Native answer'); assert.equal(f.children.length, 0);
+});
+
+function nativePrompt(f, thread, turnId, prompt, replyText) {
+  const folder = path.join(f.directory, 'native', 'projects', 'workspace');
+  fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, thread.id + '.jsonl');
+  const common = { sessionId: thread.id, cwd: thread.cwd, timestamp: new Date().toISOString() };
+  const rows = [{ ...common, type: 'user', uuid: turnId, message: { content: prompt } }];
+  if (replyText) rows.push({ ...common, type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'text', text: replyText }] } });
+  fs.appendFileSync(file, rows.map(JSON.stringify).join('\n') + '\n');
+  return file;
+}
+
+test('Claude Code skips unreadable native files and malformed rows without blocking healthy chats', async t => {
+  const f = await fixture(t), c = f.connection, diagnostics = [];
+  const healthy = { id: randomUUID(), cwd: f.directory }, damaged = { id: randomUUID(), cwd: f.directory };
+  const file = nativePrompt(f, healthy, randomUUID(), [null, { type: 'text', text: 'Readable' }]);
+  fs.writeFileSync(file, 'null\n' + JSON.stringify({ sessionId: healthy.id, cwd: {} }) + '\n' + fs.readFileSync(file, 'utf8'));
+  const denied = nativePrompt(f, damaged, randomUUID(), 'Unreadable');
+  const read = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (name, ...args) => {
+    if (name !== denied) return read(name, ...args);
+    const stream = new PassThrough();
+    process.nextTick(() => stream.destroy(Object.assign(new Error(token), { code: 'EACCES' })));
+    return stream;
+  });
+  c.on('diagnostic', event => diagnostics.push(event));
+  await c.connect(f.options);
+  const threads = await c.call('thread/list');
+  assert.deepEqual(threads.data.map(thread => thread.id), [healthy.id]);
+  assert.equal(threads.data[0].preview, 'Readable');
+  const history = await c.call('thread/turns/list', { threadId: healthy.id });
+  assert.equal(history.data[0].items[0].content[0].text, 'Readable');
+  await f.start(healthy);
+  assert.ok(diagnostics.some(event => event.details.threadId === damaged.id && event.details.reason === 'EACCES'));
+  assert.ok(!JSON.stringify(diagnostics).includes(token));
+});
+
+test('Claude Code shares oversized history reads without retaining the result or evicting smaller chats', async t => {
+  const f = await fixture(t), c = f.connection, small = await f.thread(), large = await f.thread();
+  const smallFile = nativePrompt(f, small, randomUUID(), 'Small'), largeFile = nativePrompt(f, large, randomUUID(), 'Large');
+  await c.discover();
+  const history = thread => c.call('thread/turns/list', { threadId: thread.id });
+  await history(small); await history(large);
+  const stat = fs.promises.stat, read = fs.createReadStream;
+  t.mock.method(fs.promises, 'stat', async file => {
+    const info = await stat(file);
+    if (file === largeFile) info.size = 65 * 1024 * 1024;
+    return info;
+  });
+  let reads = 0;
+  t.mock.method(fs, 'createReadStream', (file, ...args) => {
+    if (file === largeFile) reads++;
+    return read(file, ...args);
+  });
+  const pages = await Promise.all([history(large), history(large)]);
+  assert.equal(pages[0].data[0].items[0].content[0].text, 'Large');
+  assert.equal(reads, 1);
+  assert.deepEqual([...c.historyCache.keys()], [smallFile]);
+});
+
+test('Claude Code reuses native histories across switches, invalidates changes and evicts old histories', async t => {
+  const f = await fixture(t), c = f.connection;
+  const threads = [], files = [];
+  for (let i = 0; i < 5; i++) {
+    const thread = await f.thread(); threads.push(thread);
+    files.push(nativePrompt(f, thread, randomUUID(), 'Prompt ' + i, 'Reply ' + i));
+  }
+  await c.discover();
+  const reads = [], createReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (file, ...args) => {
+    if (files.includes(file)) reads.push(file);
+    return createReadStream(file, ...args);
+  });
+  const history = index => c.call('thread/turns/list', { threadId: threads[index].id });
+  await history(0); await history(1); await history(0);
+  assert.deepEqual(reads, [files[0], files[1]]);
+  const added = randomUUID(); nativePrompt(f, threads[0], added, 'New prompt', 'New reply');
+  assert.ok((await history(0)).data.some(turn => turn.id === added));
+  assert.deepEqual(reads, [files[0], files[1], files[0]]);
+  await history(2); await history(3); await history(4);
+  assert.equal(c.historyCache.size, 4);
+  assert.ok(!c.historyCache.has(files[1]));
+  await history(1);
+  assert.equal(reads.filter(file => file === files[1]).length, 2);
+  c.disconnect(); assert.equal(c.historyCache.size, 0);
+});
+
+test('concurrent Claude history reads share a file version and an older read cannot replace a newer cache', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), originalId = randomUUID();
+  const file = nativePrompt(f, thread, originalId, 'Original prompt', 'Original reply');
+  await c.discover();
+  const entered = deferred(), release = deferred(), statsReady = deferred();
+  let reads = 0, stats = 0;
+  const createReadStream = fs.createReadStream, stat = fs.promises.stat;
+  t.mock.method(fs, 'createReadStream', (name, ...args) => {
+    if (name === file && ++reads === 1) {
+      const stream = new PassThrough(), contents = fs.readFileSync(file);
+      entered.resolve(); release.promise.then(() => stream.end(contents));
+      return stream;
+    }
+    return createReadStream(name, ...args);
+  });
+  t.mock.method(fs.promises, 'stat', async (name, ...args) => {
+    const result = await stat(name, ...args);
+    if (name === file && ++stats === 3) statsReady.resolve();
+    return result;
+  });
+  const history = () => c.call('thread/turns/list', { threadId: thread.id });
+  const first = history(); await entered.promise;
+  const second = history(), third = history();
+  try {
+    await statsReady.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reads, 1);
+    const added = randomUUID(); nativePrompt(f, thread, added, 'New prompt', 'New reply');
+    const latest = await history();
+    assert.ok(latest.data.some(turn => turn.id === added));
+    assert.equal(reads, 2);
+    release.resolve();
+    for (const result of await Promise.all([first, second, third])) assert.deepEqual(result.data.map(turn => turn.id), [originalId]);
+    assert.ok((await history()).data.some(turn => turn.id === added));
+    assert.equal(reads, 2);
+    assert.equal(c.historyReads.size, 0);
+  } finally { release.resolve(); await Promise.allSettled([first, second, third]); }
+});
+
+test('legacy interrupted turns recover native replies and migrate without rewriting older turns', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), id = randomUUID(), at = Date.now();
+  const replyId = randomUUID();
+  const record = { ...thread, turns: [{ id, status: 'inProgress', items: [{ id, type: 'userMessage', content: [{ type: 'text', text: 'Original' }], startedAtMs: at }, { id: replyId, type: 'agentMessage', text: 'Reply saved', startedAtMs: at + 1 }] }] };
+  c.disconnect();
+  const sessionFile = path.join(f.directory, 'claude-sessions', thread.id + '.json');
+  fs.writeFileSync(sessionFile, JSON.stringify(record));
+  const native = nativePrompt(f, thread, id, 'Original', 'Reply saved by native Claude before the crash');
+  await c.connect(f.options);
+  const history = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(history.data[0].status, 'interrupted');
+  assert.equal(history.data[0].items.length, 2);
+  assert.equal(history.data[0].items[1].id, replyId);
+  assert.equal(history.data[0].items[1].text, 'Reply saved by native Claude before the crash');
+  assert.deepEqual(JSON.parse(fs.readFileSync(sessionFile)).turns, []);
+  const oldTurnFile = path.join(f.directory, 'claude-sessions', thread.id, id + '.json');
+  const before = fs.readFileSync(oldTurnFile, 'utf8');
+  const next = await f.start(thread, 'Continue');
+  reply(f.children[0], 'Follow-up');
+  assert.equal(fs.readFileSync(oldTurnFile, 'utf8'), before);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(oldTurnFile), next.id + '.json'))).status, 'completed');
+  c.disconnect(); await c.connect(f.options);
+  assert.equal(c.sessions.get(thread.id).turns, undefined);
+  fs.unlinkSync(native);
+  await c.call('thread/list');
+  const restored = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(restored.data.find(turn => turn.id === id).items[1].text, 'Reply saved by native Claude before the crash');
+});
+
+test('Claude Code refuses to silently replace missing native history but permits a failed first prompt to retry', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), first = await f.start(thread);
+  f.children[0].close(1);
+  const second = await f.start(thread, 'Retry first prompt');
+  assert.ok(f.children[1].args.includes('--session-id'));
+  reply(f.children[1], 'Completed response');
+  const native = nativePrompt(f, thread, second.id, 'Retry first prompt', 'Completed response');
+  await c.call('thread/list'); fs.unlinkSync(native);
+  await assert.rejects(f.start(thread, 'Follow-up'), /Native Claude Code history is missing/);
+  assert.equal(f.children.length, 2);
+  const history = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(history.data.find(turn => turn.id === first.id).status, 'failed');
+  assert.equal(history.data.find(turn => turn.id === second.id).items[1].text, 'Completed response');
+});
+
+test('Claude Code resumes a known native file without scanning unrelated conversations', async t => {
+  const f = await fixture(t), thread = await f.thread(), first = await f.start(thread);
+  nativePrompt(f, thread, first.id, 'Hello', 'First response');
+  reply(f.children[0], 'First response');
+  await f.connection.discover();
+  const scans = t.mock.method(fs.promises, 'readdir');
+  await f.start(thread, 'Continue');
+  assert.ok(f.children[1].args.includes('--resume'));
+  assert.ok(!scans.mock.calls.some(call => call.arguments[0] === path.join(f.directory, 'native', 'projects')));
+  reply(f.children[1], 'Done');
+});
+
+test('Claude Code reserves the conversation before discovering history and runs resumed turns in the mapped workspace', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), discover = c.discover.bind(c);
+  let release;
+  c.discover = () => new Promise(resolve => { release = resolve; });
+  const pending = f.start(thread, 'First');
+  await assert.rejects(f.start(thread, 'Concurrent'), /already running/);
+  await assert.rejects(c.call('thread/archive', { threadId: thread.id }), /Stop Claude Code/);
+  release(); const first = await pending;
+  c.discover = discover;
+  nativePrompt(f, thread, first.id, 'First', 'First response');
+  reply(f.children[0], 'First response');
+  const mapped = path.join(f.directory, 'mapped'); fs.mkdirSync(mapped);
+  const second = (await c.call('turn/start', { threadId: thread.id, cwd: mapped, model, input: [{ type: 'text', text: 'Second' }] })).turn;
+  assert.equal(f.children[1].options.cwd, fs.realpathSync(mapped));
+  assert.equal(f.children[1].args[f.children[1].args.indexOf('--resume') + 1], path.join(f.directory, 'native', 'projects', 'workspace', thread.id + '.jsonl'));
+  reply(f.children[1], 'Second response');
+  const history = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.deepEqual(new Set(history.data.map(turn => turn.id)), new Set([first.id, second.id]));
+  assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.cwd, fs.realpathSync(mapped));
+});
+
+test('Claude Code redacts credentials split across streaming chunks and reports useful stderr on failure', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(); await f.start(thread);
+  const child = f.children[0];
+  const stream = event => child.send({ type: 'stream_event', event });
+  stream({ type: 'message_start', message: { id: 'm' } });
+  stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Before ' + token.slice(0, 5) } });
+  stream({ type: 'content_block_delta', index: 0, delta: { text: token.slice(5, 12) } });
+  const partial = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(partial.data[0].items[1].text, 'Before ');
+  stream({ type: 'content_block_delta', index: 0, delta: { text: token.slice(12) + ' after t' } });
+  stream({ type: 'content_block_stop', index: 0 });
+  const text = f.notifications.filter(event => event.method === 'item/agentMessage/delta').map(event => event.params.delta).join('');
+  assert.equal(text, 'Before [redacted] after t');
+  child.stderr.write('Gateway rejected ' + token.slice(0, 8)); child.stderr.write(token.slice(8));
+  child.close(1);
+  const turn = f.notifications.find(event => event.method === 'turn/completed').params.turn;
+  assert.equal(turn.status, 'failed');
+  assert.match(turn.error.message, /Gateway rejected \[redacted\]/);
+  assert.ok(!JSON.stringify(f.notifications).includes(token));
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('an older native discovery cannot erase history found by a newer send', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), first = await f.start(thread);
+  reply(f.children[0], 'Completed');
+  const folder = path.join(f.directory, 'native', 'projects', 'workspace');
+  fs.mkdirSync(folder, { recursive: true });
+  const original = fs.promises.readdir, oldScan = deferred(), releaseScan = deferred();
+  let hold = true;
+  fs.promises.readdir = async function(dir, ...options) {
+    const entries = await original.call(this, dir, ...options);
+    if (hold && dir === folder) { hold = false; oldScan.resolve(); await releaseScan.promise; }
+    return entries;
+  };
+  try {
+    const listing = c.call('thread/list');
+    await oldScan.promise;
+    const file = nativePrompt(f, thread, first.id, 'Hello', 'Completed');
+    const originalLoad = c.loadIndex.bind(c), starting = deferred(), releaseStart = deferred();
+    c.loadIndex = async record => { const index = await originalLoad(record); starting.resolve(); await releaseStart.promise; return index; };
+    const send = f.start(thread, 'Continue');
+    await starting.promise;
+    releaseScan.resolve(); await listing;
+    releaseStart.resolve(); await send;
+    assert.equal(c.native.get(thread.id).file, file);
+    assert.equal(f.children[1].args[f.children[1].args.indexOf('--resume') + 1], file);
+    reply(f.children[1], 'Continued');
+  } finally { fs.promises.readdir = original; releaseScan.resolve(); }
+});
+
+test('history snapshots include a turn started while an older page is loading', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), first = await f.start(thread);
+  reply(f.children[0], 'First reply');
+  nativePrompt(f, thread, first.id, 'Hello', 'First reply');
+  c.disconnect(); await c.connect(f.options);
+  const entered = deferred(), release = deferred(), original = c.readSavedTurn.bind(c);
+  c.readSavedTurn = async (id, turnId) => { entered.resolve(); await release.promise; return original(id, turnId); };
+  const pending = c.call('thread/turns/list', { threadId: thread.id, limit: 1 });
+  await entered.promise;
+  const second = await f.start(thread, 'Second prompt');
+  const started = f.notifications.find(message => message.method === 'turn/started' && message.params.turn.id === second.id);
+  release.resolve();
+  const history = await pending;
+  assert.equal(history.data[0].id, second.id);
+  assert.equal(history.data[0].items[0].content[0].text, 'Second prompt');
+  assert.ok(history.receivedSequence >= started.receivedSequence);
+  reply(f.children[1], 'Second reply');
+  assert.equal(history.data[0].status, 'inProgress');
+  assert.equal(history.data[0].items.length, 1);
+});
+
+test('a disconnected history read cannot overwrite a replacement connection turn index', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), id = randomUUID(), at = Date.now();
+  const sessionFile = path.join(f.directory, 'claude-sessions', thread.id + '.json');
+  c.disconnect();
+  fs.writeFileSync(sessionFile, JSON.stringify({ ...thread, turns: [{ id, status: 'interrupted', items: [{ id, type: 'userMessage', startedAtMs: at, content: [{ type: 'text', text: 'Old prompt' }] }] }] }));
+  nativePrompt(f, thread, id, 'Old prompt', 'Recovered reply');
+  await c.connect(f.options);
+  await c.call('thread/turns/list', { threadId: thread.id, itemsView: 'notLoaded' });
+  const entered = deferred(), release = deferred(), read = c.readSavedTurn.bind(c);
+  c.readSavedTurn = async (...args) => { entered.resolve(); await release.promise; return read(...args); };
+  const rejected = assert.rejects(c.call('thread/turns/list', { threadId: thread.id }), /connection changed/);
+  await entered.promise;
+  c.disconnect();
+  const replacement = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  try {
+    await replacement.connect(f.options);
+    const next = (await replacement.call('turn/start', { threadId: thread.id, model, input: [{ type: 'text', text: 'New failed message' }] })).turn;
+    f.children.at(-1).close(1);
+    release.resolve(); await rejected;
+    const metadata = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+    assert.ok(metadata.turnIndex.some(turn => turn.id === next.id));
+    replacement.disconnect(); await replacement.connect(f.options);
+    const history = (await replacement.call('thread/turns/list', { threadId: thread.id })).data;
+    assert.equal(history.find(turn => turn.id === next.id).status, 'failed');
+    assert.equal(history.find(turn => turn.id === id).items[1].text, 'Recovered reply');
+  } finally { release.resolve(); replacement.disconnect(); }
+});
+
+test('a failed completed-turn write retries while idle and survives reopening', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), turn = await f.start(thread);
+  const original = c.saveTurn.bind(c), retried = deferred();
+  let failed = false;
+  c.saveTurn = (id, value) => {
+    if (value.id === turn.id && value.status === 'completed') {
+      if (!failed) { failed = true; throw new Error('Transient write failure'); }
+      original(id, value); retried.resolve(); return;
+    }
+    return original(id, value);
+  };
+  reply(f.children[0], 'Saved on retry');
+  assert.equal(c.pendingSaves.size, 1);
+  const retryError = f.notifications.find(message => message.method === 'error');
+  assert.equal(retryError.params.willRetry, true);
+  let timeout;
+  try { await Promise.race([retried.promise, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('History was not retried while idle')), 3000); })]); }
+  finally { clearTimeout(timeout); }
+  assert.equal(c.pendingSaves.size, 0);
+  c.disconnect(); await c.connect(f.options);
+  const saved = (await c.call('thread/turns/list', { threadId: thread.id })).data[0];
+  assert.equal(saved.status, 'completed');
+  assert.equal(saved.items[1].text, 'Saved on retry');
+});
+
+test('dirty completed turns survive replacing a disconnected provider in the same process', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), turn = await f.start(thread);
+  const save = c.saveTurn.bind(c);
+  c.saveTurn = (id, value) => { if (value.id === turn.id && value.status === 'completed') throw new Error('Temporary disk error'); return save(id, value); };
+  reply(f.children[0], 'Retained across reconnect');
+  c.disconnect();
+  const replacement = new ClaudeCodeConnection(undefined, { directory: f.directory });
+  try {
+    await replacement.connect(f.options);
+    const saved = (await replacement.call('thread/turns/list', { threadId: thread.id })).data[0];
+    assert.equal(saved.status, 'completed');
+    assert.equal(saved.items[1].text, 'Retained across reconnect');
+    assert.equal(replacement.pendingSaves.size, 0);
+  } finally { replacement.disconnect(); }
+});
+
+test('a valid turn index reads only the requested page and detects history written by an older adapter', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), record = c.sessions.get(thread.id), at = Date.now();
+  const turns = Array.from({ length: 80 }, (_, n) => { const id = randomUUID(); return { id, status: 'completed', items: [{ id, type: 'userMessage', startedAtMs: at + n, content: [{ type: 'text', text: String(n) }] }] }; });
+  for (const turn of turns) { record.indexStamp = c.saveIndexedTurn(record, turn); record.index.set(turn.id, c.header(turn)); }
+  c.saveMetadata(record);
+  c.disconnect(); await c.connect(f.options);
+  const read = c.readSavedTurn.bind(c), reads = [];
+  c.readSavedTurn = async (id, turnId) => { reads.push(turnId); return read(id, turnId); };
+  const brief = await c.call('thread/turns/list', { threadId: thread.id, limit: 1, itemsView: 'notLoaded' });
+  assert.equal(brief.data[0].id, turns.at(-1).id);
+  assert.equal(reads.length, 0);
+  const latest = await c.call('thread/turns/list', { threadId: thread.id, limit: 1 });
+  assert.equal(latest.data[0].id, turns.at(-1).id);
+  assert.deepEqual(reads, [turns.at(-1).id]);
+  const older = await c.call('thread/turns/list', { threadId: thread.id, cursor: latest.nextCursor, limit: 79 });
+  assert.deepEqual(older.data.map(turn => turn.id), turns.slice(0, -1).reverse().map(turn => turn.id));
+  assert.equal(c.sessions.get(thread.id).turns.size, 0);
+  // The previous version writes turns without updating the index.
+  const id = randomUUID(), extra = { id, status: 'completed', items: [{ id, type: 'userMessage', startedAtMs: at + 100, content: [{ type: 'text', text: 'Older adapter' }] }] };
+  c.disconnect(); c.saveTurn(thread.id, extra);
+  await c.connect(f.options);
+  const updated = await c.call('thread/turns/list', { threadId: thread.id, limit: 1, itemsView: 'notLoaded' });
+  assert.equal(updated.data[0].id, extra.id);
+  const disk = JSON.parse(fs.readFileSync(path.join(f.directory, 'claude-sessions', thread.id + '.json'), 'utf8'));
+  assert.deepEqual(disk.turns, []);
+  assert.equal(disk.turnIndex.length, turns.length + 1);
+  c.disconnect(); await c.connect(f.options);
+  reads.length = 0;
+  assert.equal((await c.call('thread/turns/list', { threadId: thread.id, limit: 1 })).data[0].id, extra.id);
+  assert.deepEqual(reads, [extra.id]);
+});
+
+test('renaming a Claude chat cannot mark an outdated index current after an external write', async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread();
+  const add = () => {
+    const id = randomUUID();
+    c.saveTurn(thread.id, { id, status: 'completed', items: [{ id, type: 'userMessage', startedAtMs: Date.now(), content: [] }] });
+    return id;
+  };
+  const history = async () => (await c.call('thread/turns/list', { threadId: thread.id })).data.map(turn => turn.id);
+  const first = add();
+  assert.deepEqual(await history(), [first]);
+  const second = add();
+  await c.call('thread/name/set', { threadId: thread.id, name: 'Renamed' });
+  c.disconnect(); await c.connect(f.options);
+  assert.deepEqual(new Set(await history()), new Set([first, second]));
+});
+
+for (const archived of [false, true]) test('a Claude index rebuild respects a concurrent ' + (archived ? 'archive' : 'rename'), async t => {
+  const f = await fixture(t), c = f.connection, thread = await f.thread(), id = randomUUID();
+  c.saveTurn(thread.id, { id, status: 'completed', items: [{ id, type: 'userMessage', startedAtMs: Date.now(), content: [] }] });
+  const file = path.join(c.store, thread.id + '.json'), read = c.readSavedTurn.bind(c);
+  t.mock.method(c, 'readSavedTurn', async (...args) => {
+    const metadata = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...metadata, name: 'Peer name', archived, updatedAt: 123 }));
+    return read(...args);
+  });
+  const page = c.call('thread/turns/list', { threadId: thread.id, itemsView: 'notLoaded' });
+  if (archived) await assert.rejects(page, /not found/);
+  else assert.equal((await page).data[0].id, id);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.name, 'Peer name');
+  assert.equal(saved.archived, archived);
+  assert.equal(saved.updatedAt, 123);
+  assert.deepEqual((await c.call('thread/list')).data.map(row => row.name), archived ? [] : ['Peer name']);
+});
+
+test('a dirty turn does not prevent subsequent turns from being persisted', async t => {
+  const f = await fixture(t), c = f.connection;
+  const thread = await f.thread(), first = await f.start(thread), save = c.saveTurn.bind(c);
+  c.saveTurn = (id, turn) => { if (turn.id === first.id && turn.status === 'completed') throw new Error('First turn cannot be saved yet'); return save(id, turn); };
+  reply(f.children[0], 'First reply');
+  nativePrompt(f, thread, first.id, 'Hello', 'First reply');
+  const second = await f.start(thread, 'Next');
+  reply(f.children[1], 'Second reply');
+  const folder = path.join(f.directory, 'claude-sessions', thread.id);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(folder, second.id + '.json'), 'utf8')).status, 'completed');
+  assert.equal(c.pendingSaves.get(thread.id).turns.size, 1);
+  const record = c.sessions.get(thread.id);
+  assert.deepEqual([...record.turns.keys()], [first.id]);
+  const page = await c.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(page.data.find(turn => turn.id === first.id).items[1].text, 'First reply');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory, 'claude-sessions', thread.id + '.json'), 'utf8')).indexStamp, null);
+  c.saveTurn = save; c.flushSaves();
+  assert.equal(record.turns.size, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(folder, first.id + '.json'), 'utf8')).status, 'completed');
+  assert.equal(c.pendingSaves.size, 0);
+});

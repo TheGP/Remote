@@ -131,10 +131,12 @@ test('idle history polling skips work for synced snapshots and still publishes a
   const revision = a.state.sync.state.sequence;
   assert.ok(threads.every(thread => a.state.catalog('history', thread.id)));
   a.calls.length = 0; a.bridgeCalls.length = 0;
+  const read = t.mock.method(a.state.preferences, 'read');
   await a.history.tick();
   assert.deepEqual(a.calls.map(call => call.method), ['thread/list']);
   assert.deepEqual(a.bridgeCalls.map(call => call.method), ['history-owners']);
   assert.equal(a.state.sync.state.sequence, revision);
+  assert.equal(read.mock.callCount(), 1);
   const [changed] = threads;
   const before = a.state.catalog('history', changed.id);
   fs.appendFileSync(changed.path, encode([question(2, 'Edited in another client')]));
@@ -144,6 +146,17 @@ test('idle history polling skips work for synced snapshots and still publishes a
   const after = a.state.catalog('history', changed.id);
   assert.notEqual(after.digest, before.digest);
   assert.deepEqual(after.chunks.slice(0, -1), before.chunks);
+});
+
+test('a temporary history initialization failure does not leave synchronization running forever', async t => {
+  const { a } = fixture(t), context = a.history.context.bind(a.history);
+  let fail = true;
+  t.mock.method(a.history, 'context', () => { if (fail) throw new Error('Temporary history cache failure'); return context(); });
+  await assert.rejects(a.history.tick(), /Temporary history cache failure/);
+  assert.equal(Boolean(a.history.running), false);
+  fail = false;
+  await a.history.tick();
+  assert.ok(a.calls.some(call => call.method === 'thread/list'));
 });
 
 test('queued unchanged histories are checked once and leave the export budget available', async t => {
@@ -751,6 +764,74 @@ test('failed history export observes its cooldown, retries queued entries after 
   assert.equal(a.state.sync.error, null); assert.equal(a.state.status().historyErrors.some(error => error.id === thread.id), false);
 });
 
+test('a missing segment backs off and retries immediately when its recovery storage changes or the user retries', async t => {
+  const f = fixture(t), { a } = f, thread = f.create(a);
+  const previous = fs.readFileSync(thread.path);
+  const oldMetadata = JSON.parse(previous.toString().split('\n')[0]);
+  const base = { thread_id: thread.id, end_ordinal_exclusive: 2, end_byte_offset: previous.length };
+  const continuation = path.join(path.dirname(thread.path), 'rollout-' + thread.id + '_' + randomUUID() + '.jsonl');
+  fs.unlinkSync(thread.path);
+  thread.path = continuation;
+  fs.writeFileSync(continuation, encode([{ ...oldMetadata, ordinal: 2, payload: { ...oldMetadata.payload, history_base: base } }, question(3, 'New question')]));
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  await a.history.tick();
+  assert.equal(a.history.errors.get(thread.id).retryAt, now + 900000);
+  const reads = () => a.calls.filter(call => call.method === 'thread/read' && call.params.threadId === thread.id).length;
+  const attempts = reads();
+  now += 899999;
+  a.history.observe(thread); await a.history.tick();
+  assert.equal(reads(), attempts);
+  a.history.retry(thread.id); await a.history.tick();
+  assert.equal(reads(), attempts + 1);
+  assert.equal(a.history.errors.get(thread.id).retryAt, now + 900000);
+  const recoveryRoot = path.join(a.state.sync.directory, 'history-recovery');
+  fs.mkdirSync(recoveryRoot, { recursive: true });
+  fs.writeFileSync(path.join(recoveryRoot, 'rollout-' + thread.id + '_' + randomUUID() + '.jsonl'), previous);
+  await a.history.tick();
+  assert.equal(a.history.errors.has(thread.id), false);
+  assert.ok(a.state.catalog('history', thread.id));
+});
+
+test('a recovered same-thread predecessor survives publishing, cache cleanup and another append after restart', async t => {
+  const f = fixture(t), { a } = f, thread = f.create(a);
+  await a.history.tick();
+  const original = a.state.catalog('history', thread.id);
+  const previous = fs.readFileSync(thread.path), metadata = JSON.parse(previous.toString().split('\n')[0]);
+  const base = { thread_id: thread.id, end_ordinal_exclusive: 2, end_byte_offset: previous.length };
+  fs.writeFileSync(thread.path, encode([{ ...metadata, ordinal: 2, payload: { ...metadata.payload, history_base: base } }, question(3, 'Continuation')]));
+  a.history.observe(thread); await a.history.tick();
+  assert.equal(a.state.catalog('history', thread.id).sourceBoundary.endOrdinalExclusive, 4);
+  const { sync } = a.state;
+  sync.pruneBlobs(Date.now() + 2 * 3600000);
+  assert.ok(original.blobs.every(blob => fs.existsSync(sync.blobFile(blob.hash))));
+  sync.state = sync.readState(sync.file);
+  const restarted = new HistoryManager(a.state); a.state.history = restarted;
+  fs.appendFileSync(thread.path, encode([question(4, 'Another question')]));
+  restarted.observe(thread); await restarted.tick();
+  assert.equal(restarted.errors.get(thread.id), undefined);
+  assert.equal(a.state.catalog('history', thread.id).sourceBoundary.endOrdinalExclusive, 5);
+  assert.equal(restarted.record(thread.id).preservedSnapshots.length, 1);
+});
+
+test('missing predecessors restored in a different session directory recover on a bounded periodic retry', async t => {
+  const f = fixture(t), { a } = f, thread = f.create(a), previous = fs.readFileSync(thread.path);
+  const metadata = JSON.parse(previous.toString().split('\n')[0]);
+  const olderPath = path.join(f.home, 'archived_sessions', path.basename(thread.path));
+  fs.mkdirSync(path.dirname(olderPath), { recursive: true });
+  fs.writeFileSync(thread.path, encode([{ ...metadata, ordinal: 2, payload: { ...metadata.payload, history_base: { thread_id: thread.id, end_ordinal_exclusive: 2, end_byte_offset: previous.length } } }, question(3, 'New question')]));
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  await a.history.tick();
+  assert.equal(a.history.errors.get(thread.id).retryAt, now + 900000);
+  now += 900000; await a.history.tick();
+  assert.equal(a.history.errors.get(thread.id).retryAt, now + 900000);
+  fs.writeFileSync(olderPath, previous);
+  now += 899999; await a.history.tick();
+  assert.ok(a.history.errors.has(thread.id));
+  now++; await a.history.tick();
+  assert.equal(a.history.errors.has(thread.id), false);
+  assert.ok(a.state.catalog('history', thread.id));
+});
+
 test('background history authorization backs off until the source or explicit retry changes', async t => {
   const f = fixture(t), { a } = f, thread = f.create(a);
   await a.history.tick();
@@ -824,8 +905,8 @@ test('a replacement native history path retries immediately while the unchanged 
   assert.deepEqual(fs.readFileSync(originalPath), bytes); assert.equal(a.history.stamp(originalPath), stamp);
 });
 
-test('failed codec exports cannot write thread errors or snapshots after namespace, machine or session replacement', async t => {
-  for (const change of ['namespace', 'machine', 'session', 'provider-session']) await t.test(change, async t => {
+test('failed codec exports cannot write thread errors or snapshots after namespace, machine or session replacement or close', async t => {
+  for (const change of ['namespace', 'machine', 'session', 'provider-session', 'closed']) await t.test(change, async t => {
     const f = fixture(t), { a } = f, thread = f.create(a);
     fs.appendFileSync(thread.path, '{invalid-json\n');
     a.state.captureThread(thread); await a.state.sync.tick(); a.history.scanned = true;
@@ -839,7 +920,8 @@ test('failed codec exports cannot write thread errors or snapshots after namespa
     if (change === 'namespace') a.shared.key = 'history-fixture:/replaced-during-export';
     else if (change === 'machine') a.switchMachine('access:other-machine:22');
     else if (change === 'session') a.connection.session = {};
-    else codex.session = {};
+    else if (change === 'provider-session') codex.session = {};
+    else a.history.close();
     a.history.context(); waiting.release();
     await assert.doesNotReject(exporting);
     assert.equal(a.history.errors.has(thread.id), false);
