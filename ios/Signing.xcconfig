@@ -1,0 +1,5 @@
+// Put your own team and identifier in ios/Local.xcconfig, which git ignores:
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   REMOTE_CODEX_BUNDLE_ID = com.example.remotecodex
+REMOTE_CODEX_BUNDLE_ID = com.thegp.remotecodex
+#include? "Local.xcconfig"

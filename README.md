@@ -4,6 +4,8 @@ A desktop GUI for running Codex locally or on your server over SSH. Conversation
 
 [Download the latest release](https://github.com/TheGP/RemoteCodex/releases/latest)
 
+Use it from a phone with the [iPhone app](ios/README.md), which adapts to iPhone Duo, or the [Android app](android/README.md).
+
 ## Screenshots
 
 **Workspace**
