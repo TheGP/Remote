@@ -3,7 +3,7 @@ const path = require('node:path');
 const { defaultFolder, spawnSsh } = require('./shared-schedules.cjs');
 
 const companionFiles = [
-  'android/companion/server.cjs', 'android/companion/relay.cjs', 'android/companion/remote-codex-android.service',
+  'android/companion/server.cjs', 'android/companion/codex-app.cjs', 'android/companion/claude.cjs', 'android/companion/relay.cjs', 'android/companion/remote-codex-android.service',
   'agent-launch.cjs', 'agent-pool.cjs', 'claude-code.cjs', 'diagnostics.cjs', 'package.json', 'preferences.cjs', 'providers.cjs', 'queues.cjs',
   'remote-agent.cjs', 'scheduler.cjs', 'shared-schedules-host.cjs', 'shared-schedules.cjs', 'sync-state.cjs', 'thread-list.cjs', 'title-icons.js', 'token-usage.cjs', 'transport.cjs', 'workflow-rules.js', 'zcode.cjs'
 ];
@@ -59,4 +59,4 @@ async function ensureAndroidCompanion(options, sharing, spawn = spawnSsh) {
   return status.status === 'missing' ? invoke(spawn, options, installer, { ...profile, files: bundledFiles() }) : status;
 }
 
-module.exports = { ensureAndroidCompanion };
+module.exports = { ensureAndroidCompanion, bundledFiles };

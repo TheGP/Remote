@@ -138,4 +138,4 @@ class AgentConnection extends EventEmitter {
   }
 }
 
-module.exports = { AgentConnection, connectionOptions, connectionKey, rendererMethods, providerSettings };
+module.exports = { AgentConnection, connectionOptions, connectionKey, providers, rendererMethods, providerSettings };

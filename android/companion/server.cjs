@@ -1,16 +1,19 @@
 const fs = require('node:fs');
+const os = require('node:os');
 const net = require('node:net');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 const { AgentPool } = require('../../agent-pool.cjs');
-const { rendererMethods, connectionKey } = require('../../providers.cjs');
+const { providers, rendererMethods, connectionKey } = require('../../providers.cjs');
 const { CodexConnection, connectionOptions } = require('../../transport.cjs');
 const { SharedScheduleDatabase } = require('../../shared-schedules-host.cjs');
 const { SharedSchedules, sharingOptions, serverKey, writePrivate } = require('../../shared-schedules.cjs');
 const { ScheduleStore, scheduleDraftSource } = require('../../scheduler.cjs');
 const { normalizeShortcuts, reorderShortcuts, validateMessagePin } = require('../../preferences.cjs');
 const { stateKey } = require('../../sync-state.cjs');
+const { CodexApp, CodexAppPool } = require('./codex-app.cjs');
+const { SharedClaude, ClaudePhone } = require('./claude.cjs');
 
 const rpcMethods = Object.freeze([
   'thread/list', 'thread/read', 'thread/resume', 'thread/start', 'thread/turns/list', 'thread/tokenUsage/read',
@@ -25,27 +28,42 @@ const maxPendingRequests = 24;
 const editingTtl = 20000;
 const shortcutKey = stateKey('shortcuts', 'access:local', 'shortcuts');
 
-function createAgentPool(config) {
+function localConnection(config) {
+  const connection = new CodexConnection();
+  const open = connection.connectLocalProxy.bind(connection);
+  connection.connect = () => open({ localCwd: config.workspace, executablePath: config.codexPath });
+  return connection;
+}
+
+function createAgentPool(config, { create = () => localConnection(config), claude } = {}) {
   const registry = {
     codex: {
-      id: 'codex', name: 'Codex', methods: [...new Set([...rpcMethods, 'thread/search'])],
+      id: 'codex', name: 'Codex', methods: [...new Set([...rpcMethods, 'thread/search'])], defaultEnabled: config.codex !== false,
       options: value => ({ ...connectionOptions(value), executablePath: config.codexPath || '' }),
-      create: () => {
-        const connection = new CodexConnection();
-        const open = connection.connectLocalProxy.bind(connection);
-        connection.connect = () => open({ localCwd: config.workspace, executablePath: config.codexPath });
-        return connection;
-      }
-    }
+      create
+    },
+    ...(claude && { claude: { ...providers.claude, methods: providers.claude.methods.filter(method => rpcMethods.includes(method)), defaultEnabled: true, create: () => new ClaudePhone(claude) } })
   };
   return new AgentPool(registry);
+}
+
+function connectionFactory(config, claude = config.claude ? new SharedClaude({ workspace: config.workspace, executablePath: config.claudePath }) : null) {
+  let make = () => createAgentPool(config, { claude });
+  if (config.codex !== false && config.codexApp !== false) {
+    const app = new CodexApp({ home: process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), file: path.join(path.dirname(config.runnerFile), 'projects.json') });
+    // The Codex app's other servers run only Codex.
+    make = () => new CodexAppPool(app, create => createAgentPool(config, create ? { create } : { claude }));
+  }
+  return Object.assign(() => make(), { close: () => claude?.close() });
 }
 
 function readConfig(file, socket) {
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   const options = connectionOptions({ mode: 'ssh', host: saved.desktopHost, port: saved.desktopPort, cwd: saved.workspace, sharedServer: true });
   if (!saved.desktopHost || !saved.workspace || !path.isAbsolute(saved.database || '') || !path.isAbsolute(socket || '') ||
-      saved.codexPath && !path.isAbsolute(saved.codexPath) || saved.dispatchSchedules !== undefined && typeof saved.dispatchSchedules !== 'boolean') throw new Error('Invalid companion configuration.');
+      [saved.codexPath, saved.claudePath].some(value => value && !path.isAbsolute(value)) ||
+      [saved.dispatchSchedules, saved.codexApp, saved.codex, saved.claude].some(value => value !== undefined && typeof value !== 'boolean')) throw new Error('Invalid companion configuration.');
+  if (saved.codex === false && !saved.claude) throw new Error('Turn on Codex or Claude Code in the companion configuration.');
   const runnerFile = path.join(path.dirname(path.resolve(file)), 'runner.json');
   return { ...saved, socket, runnerFile, options, workspace: options.cwd, machine: connectionKey(options) };
 }
@@ -63,7 +81,7 @@ function recoverRunner(config) {
   } finally { store.close(); }
 }
 
-function createCompanion(config, makeConnection = () => createAgentPool(config), log = console.error) {
+function createCompanion(config, makeConnection = connectionFactory(config), log = console.error) {
   const store = new SharedScheduleDatabase(config.database);
   const registeredOwner = store.getRunner(config.machine);
   if (registeredOwner && !fs.existsSync(config.runnerFile)) {
@@ -175,20 +193,21 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
         if (initialized || p.protocol !== 1) throw new Error('Unsupported or repeated mobile handshake.');
         initialized = true;
         await connection.connect(config.options);
-        const agent = { id: 'codex', name: 'Codex', enabled: true, available: true, connected: true, methods: rendererMethods.filter(method => rpcMethods.includes(method)) };
+        const agents = connection.listProviders?.().filter(agent => agent.enabled) ?? [{ id: 'codex', name: 'Codex', enabled: true, available: true, connected: true, methods: rendererMethods.filter(method => rpcMethods.includes(method)) }];
         const { host, port, cwd } = config.options;
-        return { protocol: 1, mode: 'ssh', sharedServer: true, host, port, cwd, machine: config.machine, agents: [agent],
+        return { protocol: 1, mode: 'ssh', sharedServer: true, host, port, cwd, machine: config.machine, agents,
           serverScheduling: registered, scheduleRunNow: true, scheduleDraftMatching: true, ...(p.setupCheck === true && { pid: process.pid }) };
       }
-      if (!initialized || !connection.ready) throw new Error('Connect to the shared Codex server first.');
+      if (!initialized || !connection.ready) throw new Error('Connect to the server first.');
       if (method === 'rpc') {
         if (!rpcMethods.includes(p.method) || !p.params || typeof p.params !== 'object' || Array.isArray(p.params)) throw new Error('Unsupported mobile agent operation.');
+        const context = typeof p.provider === 'string' ? { provider: p.provider } : {};
         if (p.method === 'thread/list' && typeof p.params.searchTerm === 'string' && Number.isSafeInteger(p.searchPreview)) {
-          return connection.call(p.method, p.params, undefined, { onSearchTitles: threads => write({ notification: { method: 'thread/search/titles', params: { searchPreview: p.searchPreview, threads } } }) });
+          return connection.call(p.method, p.params, undefined, { ...context, onSearchTitles: threads => write({ notification: { method: 'thread/search/titles', params: { searchPreview: p.searchPreview, threads } } }) });
         }
-        if (p.method !== 'turn/start') return connection.call(p.method, p.params);
+        if (p.method !== 'turn/start') return connection.call(p.method, p.params, undefined, context);
         const token = acquire(p.params.threadId);
-        try { return await connection.call(p.method, p.params); }
+        try { return await connection.call(p.method, p.params, undefined, context); }
         finally { try { release(token); } catch { log('Could not release a mobile sending lease.'); } }
       }
       if (method === 'respond') { await connection.respond(p.id, p.result); return null; }
@@ -319,6 +338,7 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
       for (const socket of sockets) socket.destroy();
       await new Promise(resolve => server.close(resolve));
       workerConnection.disconnect();
+      makeConnection.close?.();
       await ticking;
       runner?.close();
       store.close();
@@ -339,4 +359,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createCompanion, readConfig, recoverRunner };
+module.exports = { createCompanion, readConfig, recoverRunner, connectionFactory };
