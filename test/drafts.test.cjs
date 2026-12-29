@@ -53,21 +53,22 @@ test('drafts stay separate across chats, machines, projects, folders and editor 
   const emptyEditor = targets[6]; store.save(emptyEditor, { text: '' });
   assert.equal(store.read(emptyEditor).text, '', 'An intentionally empty edit reverted to the original message');
   const scheduled = targets.at(-1);
-  store.save(scheduled, { text: 'Unfinished scheduled edit', runAt: '2026-12-01T12:30' });
+  store.save(scheduled, { text: 'Unfinished scheduled edit', runAt: '2026-12-01T12:30', repeatHours: 168 });
   const restored = new DraftStore(store.directory).last(target.machine);
-  assert.equal(restored.target.kind, 'edit-schedule'); assert.equal(restored.draft.runAt, '2026-12-01T12:30');
+  assert.equal(restored.target.kind, 'edit-schedule'); assert.equal(restored.draft.runAt, '2026-12-01T12:30'); assert.equal(restored.draft.repeatHours, 168);
   assert.throws(() => store.save(scheduled, { runAt: 'not a date' }));
 });
 
 test('moving a new-chat draft preserves its contents and images before removing its old copy', t => {
   const store = fixture(t); const fresh = { ...target, threadId: null };
-  store.save(fresh, { text: 'Not accepted yet', images: [image], hours: 24, model: '', effort: '', explicitDefault: true, mode: 'default', access: 'workspace-write' });
+  store.save(fresh, { text: 'Not accepted yet', images: [image], hours: 24, repeatHours: 6, model: '', effort: '', explicitDefault: true, mode: 'default', access: 'workspace-write' });
   assert.equal(new DraftStore(store.directory).read(fresh).explicitDefault, true);
   store.move(fresh, target);
   assert.equal(store.read(fresh), null); assert.equal(store.read(target).text, 'Not accepted yet');
   assert.equal(new DraftStore(store.directory).last(target.machine).target.threadId, target.threadId);
   assert.equal(store.read(target).images[0].url, image.url);
   assert.equal(store.read(target).explicitDefault, true);
+  assert.equal(store.read(target).repeatHours, 6);
   store.save(target, { text: '', images: [] });
   assert.equal(store.read(target), null); assert.equal(fs.existsSync(store.folder(target)), false);
   assert.equal(store.last(target.machine), null);
@@ -80,6 +81,7 @@ test('image replacements clean old assets and invalid images cannot replace a sa
   store.save(target, { images: [{ ...image, url: 'data:image/png;base64,bmV3' }] });
   assert.equal(fs.readdirSync(store.folder(target)).filter(file => file.startsWith('image-')).length, 1);
   assert.throws(() => store.save(target, { hours: 25 }));
+  for (const repeatHours of [-1, 1.5, 25, 192, '24']) assert.throws(() => store.save(target, { repeatHours }));
   assert.throws(() => store.save({ ...target, kind: 'other' }, { text: 'x' }));
   assert.throws(() => store.save(target, { unexpected: 'x' }));
 });
@@ -120,6 +122,10 @@ test('editor IPC keeps stale typed text locally and flags conflicting text or sc
   const scheduled = { ...editor, kind: 'edit-schedule' };
   store.save(scheduled, { text: 'Same text', runAt: '2026-12-01T15:00' });
   ipc.emit('save-draft', {}, scheduled, { text: 'Same text', runAt: '2026-12-02T15:00' }, { text: 'Same text', runAt: '2026-12-01T14:00' });
+  assert.equal(captures.at(-1).stale, true);
+  ipc.emit('save-draft', {}, scheduled, { text: 'Same text', repeatHours: 24 }, { text: 'Same text', repeatHours: null });
+  assert.equal(captures.at(-1).stale, false);
+  ipc.emit('save-draft', {}, scheduled, { text: 'Same text', repeatHours: 0 }, { text: 'Same text', repeatHours: 6 });
   assert.equal(captures.at(-1).stale, true);
   const invalid = {}; ipc.emit('save-draft', invalid, editor, { text: 'Must not save' }, { unknown: 'bad baseline' });
   assert.match(invalid.returnValue.error, /baseline/); assert.equal(store.read(editor).text, 'More typing');

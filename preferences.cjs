@@ -197,15 +197,16 @@ class PreferencesStore {
     this.write(next); return true;
   }
 
-  archiveThread(machine, threadId) {
+  archiveThread(machine, threadId, archived = true) {
     const next = this.read();
-    return this.markArchived(next, machine, threadId) ? this.write(next) : next;
+    return this.markArchived(next, machine, threadId, archived) ? this.write(next) : next;
   }
 
-  markArchived(next, machine, threadId) {
+  markArchived(next, machine, threadId, archived = true) {
     if (typeof machine !== 'string' || !machine.startsWith('access:') || machine.length > 300 || !validPinId(threadId)) throw new Error('Invalid archived conversation.');
-    if (next.archivedThreads?.[machine]?.includes(threadId)) return false;
-    next.archivedThreads = { ...next.archivedThreads, [machine]: [...new Set([...next.archivedThreads?.[machine] || [], threadId])] };
+    const ids = next.archivedThreads?.[machine] || [];
+    if (ids.includes(threadId) === archived) return false;
+    next.archivedThreads = { ...next.archivedThreads, [machine]: archived ? [...ids, threadId] : ids.filter(id => id !== threadId) };
     return true;
   }
 
@@ -270,7 +271,7 @@ class PreferencesStore {
       read: () => next,
       update: (patch, options) => this.applyPatch(next, patch, options),
       saveMessagePinSource: (key, source) => { (next.messagePinSources ||= {})[key] = source; },
-      archiveThread: (machine, id) => this.markArchived(next, machine, id)
+      archiveThread: (machine, id, archived) => this.markArchived(next, machine, id, archived)
     }, original);
     if (!isDeepStrictEqual(original, next)) this.write(next);
   }

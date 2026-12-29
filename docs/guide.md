@@ -28,7 +28,11 @@
 
 ## Coding agents
 
-Coding agents use a shared provider interface. The model menu groups models by agent. Each chat keeps its own agent, and registered agents run simultaneously; choosing a model for a new chat never restarts another chat. Codex, ZCode and Claude Code use their installed runtimes; existing Codex pins, drafts, and queues keep their original identities. Architecture notes and the adapter contract are in [providers.md](providers.md).
+The desktop model menu groups models by agent. To hand off an idle chat, choose a model under a different agent and send your next message. Selecting a model alone sends nothing. Finish or clear queued work and schedules first. The agents must have access to the same workspace on the same machine.
+
+**What gets shared?** The new agent receives the title, recent user and assistant text from up to eight turns (20,000 characters total), and up to 30 changed file paths. Earlier attachments, command output, and private reasoning are excluded. The receiving agent uses this context to continue. A handoff can use more input tokens than a regular prompt.
+
+Remote Codex links the native sessions into one timeline on this desktop. Switch back to resume the previous session with updated context. Earlier sessions remain readable in the timeline. Other computers and native CLIs can still show separate sessions. See [providers.md](providers.md) for the adapter contract.
 
 **Settings → Coding agents** enables Codex, ZCode and Claude Code independently. ZCode and Claude Code start disabled; enable each after installing and configuring its CLI. Executable paths are optional under local settings; use an absolute CLI executable or `.cjs` entry path when automatic discovery is unsuitable. Changing an agent's settings waits for its running tasks to finish while other agents' chats keep running. You can disable every agent and keep the app offline. ZCode and Claude Code offer **Ask before changes** and **Full access** using their native permission modes. Claude Code also supports Plan mode and custom Anthropic-compatible gateways. See [Claude Code setup](providers.md#claude-code-adapter).
 
@@ -127,6 +131,10 @@ Queued follow-ups wait for the previous task’s sync lock to release before sta
 Pinned conversation titles use a muted yellow color. Queued messages have a six-dot drag handle on the left: drag above or below another queued message to change the sending order. The order is saved across restarts; automatic sending waits while dragging and saving.
 
 ## Scheduled messages
+
+**Recurring checks** — On desktop, choose the first delay beside **Send**, then change **No repeat** to an interval of 1–23 hours or 1–7 days. For example, start in one hour and repeat every day. **Send now** runs an early check and keeps the next scheduled time. **Edit** lets you change the interval or return to a one-time message. Cancel removes future runs. Repeats use elapsed hours, so daylight saving changes can shift the local time.
+
+After sleep or downtime, the app sends one overdue check and skips missed intervals. Unconfirmed deliveries pause for review. Shared schedules need an updated, awake client connected to the conversation.
 
 Choose **Now**, **1–23 hours**, or **1–7 days** immediately left of **Send** to send a message later. While Codex is working, the main button shows **Stop** for an empty prompt and **Send** when text or an attachment is present; **Now** keeps the normal follow-up queue behavior. Scheduled messages keep their text, images, skills, model, mode, and access settings on disk, separately for each local or SSH machine. The time resets to **Now** after scheduling; switching chats restores the saved draft’s send time, or **Now** when there is no draft. A clock beside the conversation shows saved scheduled work; the conversation shows its send time, **Edit**, and a cancel button. **Edit** changes the message and its local send date/time while keeping attachments and model settings. Delivery pauses while the editor is open; Enter saves and Shift+Enter adds a line. Unfinished scheduled edits survive app restarts. Cancel pending schedules before archiving.
 

@@ -727,6 +727,33 @@ app.whenReady().then(async () => {
       diagnostic.write('rpc.scheduler.busy', { method, threadId: params.threadId });
       throw new Error('A scheduled message is being sent to this chat; try again shortly.');
     }
+    if (method === 'thread/list' && params?.archived === true) {
+      const provider = connection.providerFor(params, context);
+      const hidden = params.cursor ? [] : (preferences.readForList().archivedThreads?.[rpcMachine] || []).filter(id => agentTarget(id, 'thread').provider === provider);
+      const query = { provider, archived: true, cursor: params.cursor, limit: 100, modelProviders: [] };
+      if (!params.cursor && !connection.supports('thread/archive', provider)) {
+        if (!hidden.length) return { data: [], nextCursor: null };
+        query.archivedIds = hidden.map(id => agentTarget(id, 'thread').value);
+      }
+      const appOnly = !params.cursor && !query.archivedIds ? hidden.map(id => ({ ...conversations.archivedThread(id), id, provider })) : [];
+      const page = await connection.call(method, query);
+      return { ...page, hidden: appOnly };
+    }
+    if (method === 'thread/unarchive') {
+      const provider = connection.providerFor(params, context);
+      const { threadId } = params;
+      const native = connection.supports(method, provider) && !params.appOnly;
+      if (!native && !preferences.readForList().archivedThreads?.[rpcMachine]?.includes(threadId)) {
+        const pending = conversations.sync.state?.pending.findLast(op => op.kind === 'thread' && op.id === threadId && op.machine === rpcMachine);
+        if (pending?.value !== null) throw new Error('This conversation is no longer archived.');
+      }
+      const saved = !native && provider === 'codex' && conversations.history.enabled && conversations.history.manifest(threadId)?.id === threadId && (conversations.archivedThread(threadId) || { id: threadId, provider });
+      const thread = saved || (await connection.call(native ? method : 'thread/read', { threadId })).thread;
+      if (rpcSession !== connection.session || rpcMachine !== scheduleMachine() || rpcSyncKey !== shared.key) throw new Error('Conversation connection changed. Refresh the archive.');
+      if (thread?.id !== threadId) throw new Error('Could not verify the restored conversation.');
+      conversations.restore(thread);
+      return { thread };
+    }
     if (method === 'thread/archive') {
       const localArchive = !connection.supports(method, connection.providerFor(params, context));
       if (shared.enabled) await shared.refresh();
@@ -762,7 +789,7 @@ app.whenReady().then(async () => {
           if (!localArchive) conversations.sync.capture('thread', rpcMachine, params.threadId, null);
         } catch (error) { conversations.sync.failed(error); if (missingNative) { if (pinned) pins.set(options, params.threadId, true, 'archive-rollback'); throw error; } }
       }
-      return result;
+      return missingNative ? { appOnly: true } : result;
     }
     if (method === 'thread/edit' || method === 'thread/revert' && shared.enabled) {
       const token = editLocks.get(params.threadId);
@@ -832,7 +859,10 @@ app.whenReady().then(async () => {
     if (reservation) await conversations.history.started(params.threadId, reservation, result).catch(error => conversations.sync.failed(error));
     if (shared.key !== rpcSyncKey || scheduleMachine() !== rpcMachine || connection.session !== rpcSession) return result;
     if (method === 'thread/turns/list') {
-      for (const turn of result.data || []) if (turn.status === 'failed') conversations.history.observeError(params.threadId, turn.error);
+      for (const turn of result.data || []) {
+        if (turn.status === 'failed') conversations.history.observeError(params.threadId, turn.error);
+        if (context?.messagesOnly) turn.items = (turn.items || []).filter(item => ['userMessage', 'agentMessage', 'plan', 'exitedReviewMode'].includes(item.type));
+      }
     }
     try {
       if (shared.enabled && method === 'project/list') result.data = result.nextCursor ? result.data.map(project => conversations.captureProject(project)) : conversations.projects(result.data);

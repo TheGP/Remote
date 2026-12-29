@@ -3,7 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
-const { ScheduleStore, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity } = require('./scheduler.cjs');
+const { ScheduleStore, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity, validateRepeatHours, nextScheduledRun } = require('./scheduler.cjs');
 const { StateDatabase } = require('./sync-state.cjs');
 
 const leaseMs = 60000;
@@ -57,6 +57,11 @@ class SharedScheduleDatabase {
           INSERT INTO schedule_profile_revision SELECT machine,lower(hex(randomblob(16))) FROM (${machines}) WHERE true
           ON CONFLICT(machine) DO UPDATE SET value=excluded.value;
         END;`).join('\n')}
+      -- Older helpers discard the message after one run. Leave recurring work for an updated sender.
+      CREATE TRIGGER IF NOT EXISTS reserve_recurring_delivery BEFORE UPDATE OF status ON tasks
+        WHEN NEW.status='claimed' AND json_extract(OLD.summary,'$.repeatHours')>0
+          AND json_extract(NEW.summary,'$.delivery.occurrence') IS NULL
+        BEGIN SELECT RAISE(ABORT,'Update Remote Codex to send recurring schedules.'); END;
       CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, task_id TEXT, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS server_schedule_runners(machine TEXT PRIMARY KEY, owner TEXT NOT NULL);`);
@@ -171,8 +176,8 @@ class SharedScheduleDatabase {
     this.db.prepare('DELETE FROM leases WHERE expires_at<=?').run(now);
     const expired = this.db.prepare("SELECT payload FROM tasks WHERE status IN ('sent','cancelled') AND json_extract(payload,'$.active') IS NOT 1 AND updated_at<?").all(now - 7 * 86400000);
     for (const row of expired) {
-      const { id, machine, threadId, status, turnId, delivery, runAt, dismissed, requestHash, sourceId } = retainScheduleIdentity(JSON.parse(row.payload));
-      this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES(?,?)').run(id, JSON.stringify({ id, machine, threadId, status, turnId, delivery, runAt, dismissed, requestHash, sourceId, active: false, retired: true }));
+      const { id, machine, threadId, status, turnId, delivery, runAt, dismissed, requestHash, sourceId, completedRuns } = retainScheduleIdentity(JSON.parse(row.payload));
+      this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES(?,?)').run(id, JSON.stringify({ id, machine, threadId, status, turnId, delivery, runAt, dismissed, requestHash, sourceId, completedRuns, active: false, retired: true }));
       this.db.prepare('DELETE FROM tasks WHERE id=?').run(id);
     }
   }
@@ -199,6 +204,7 @@ class SharedScheduleDatabase {
     try {
       this.sweep(now);
       const result = this.perform(method, args, owner, now);
+      if (result?.message && (method === 'finish' || method === 'complete')) delete result.message;
       this.db.exec('COMMIT');
       return { result, serverNow: now };
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -252,6 +258,8 @@ class SharedScheduleDatabase {
         const thread = source.message?.thread || { id: source.threadId, cwd: source.cwd, name: source.title };
         task = source.message ? memory.enqueue(source.message, 1, now) : memory.add(thread, { prompt: source.prompt, delay_seconds: 1 }, null, now);
         Object.assign(task, { id: source.id, machine: source.machine || 'access:local', runAt: source.runAt, createdAt: source.createdAt || task.createdAt });
+        if (source.repeatHours !== undefined) task.repeatHours = validateRepeatHours(source.repeatHours);
+        if (task.repeatHours && source.repeatAt && Number.isFinite(Date.parse(source.repeatAt))) task.repeatAt = source.repeatAt;
         if (typeof source.requestHash === 'string' && /^[a-f0-9]{64}$/.test(source.requestHash)) task.requestHash = source.requestHash;
         if (task.threadId !== source.threadId || task.message && task.machine !== task.message.machine) throw new Error('Schedule conversation does not match its message.');
       }
@@ -306,6 +314,7 @@ class SharedScheduleDatabase {
     }
     if (method === 'run-now') {
       if (task.machine !== args.machine) throw new Error('Open this scheduled message on its original machine.');
+      if (args.expectedRun !== undefined && args.expectedRun !== (task.completedRuns || 0)) throw new Error('This occurrence was already sent. Refresh schedules before sending again.');
       if (this.db.prepare("SELECT 1 FROM leases WHERE resource=? AND kind='edit'").get(resource)) throw new Error('Close the scheduled editor before sending this message.');
       const memory = new ScheduleStore(null); memory.tasks = [task];
       this.put(memory.runNow(task.id, now), now);
@@ -321,6 +330,7 @@ class SharedScheduleDatabase {
       const token = randomUUID();
       this.db.prepare('INSERT INTO leases VALUES(?,?,?,?,?,?)').run(resource, token, owner, 'delivery', task.id, now + leaseMs);
       task.status = 'claimed'; task.delivery = { token, owner };
+      if (task.repeatHours) task.delivery.occurrence = task.completedRuns || 0;
       this.put(task, now);
       return { task, token, expiresAt: now + leaseMs };
     }
@@ -331,6 +341,10 @@ class SharedScheduleDatabase {
       this.put(task, now);
       if (method === 'release') this.db.prepare('DELETE FROM leases WHERE token=? AND owner=?').run(args.token, owner);
       return task;
+    }
+    // A delayed receipt from an earlier run must never affect the current one.
+    if ((method === 'finish' || method === 'complete') && Number.isSafeInteger(args.occurrence) && args.occurrence >= 0 && args.occurrence < task.completedRuns) {
+      return { status: 'sent', active: false };
     }
     if (method === 'finish') {
       if (task.status === 'cancelled' && task.dismissed && task.delivery?.owner === owner && task.delivery.token === args.token) return task;
@@ -345,7 +359,8 @@ class SharedScheduleDatabase {
       Object.assign(task, { status: args.status, error: args.status === 'sent' ? null : 'Delivery was not confirmed; check chat history before scheduling again.' });
       if (args.status === 'sent') {
         retainScheduleIdentity(task);
-        Object.assign(task, { message: null, turnId: args.turnId, active: true, needsReview, sentAt: new Date(now).toISOString(), error: needsReview ? expiredDeliveryError : null });
+        if (!task.repeatHours) task.message = null;
+        Object.assign(task, { turnId: args.turnId, active: true, needsReview, sentAt: new Date(now).toISOString(), error: needsReview ? expiredDeliveryError : null });
       }
       this.put(task, now);
       if (args.status !== 'sent') this.db.prepare('DELETE FROM leases WHERE token=? AND owner=?').run(args.token, owner);
@@ -355,6 +370,11 @@ class SharedScheduleDatabase {
       if (task.status !== 'sent' || task.turnId !== args.turnId || task.delivery?.token !== args.token || task.delivery?.owner !== owner) throw new Error('This run does not match its delivery receipt.');
       if (!task.active) return task;
       this.db.prepare('DELETE FROM leases WHERE token=? AND owner=?').run(args.token, owner);
+      if (task.repeatHours) {
+        Object.assign(task, nextScheduledRun(task, now), { completedRuns: task.delivery.occurrence + 1 });
+        delete task.delivery;
+        delete task.turnId;
+      }
       return this.put({ ...task, active: false, needsReview: false, error: null }, now);
     }
     if (method === 'dismiss') {
@@ -403,7 +423,7 @@ class SharedScheduleDatabase {
           id: row.id, machine: row.machine, threadId: row.thread_id, status: row.status,
           runAt: new Date(row.run_at).toISOString(), prompt: task.prompt, title: task.title,
           cwd: task.cwd?.length <= 32768 ? task.cwd : null, originDevice: task.originDevice,
-          active: task.active === true, needsReview: task.needsReview === true
+          active: task.active === true, needsReview: task.needsReview === true, repeatHours: task.repeatHours, completedRuns: task.completedRuns
         };
         size = Buffer.byteLength(JSON.stringify(task)) + 1;
       }

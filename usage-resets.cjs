@@ -135,21 +135,27 @@ function createUsageResets(connection, checkSender, confirm, preferences) {
         nextCheck = cachedUntil;
         return;
       }
-      const fresh = await read(false);
-      if (!current(scope) || fresh.rateLimits?.resetScope !== scope || !eligible(fresh)) return;
-      if (!fresh.rateLimitResetCredits) return;
-      const credit = availableCard(fresh.rateLimitResetCredits);
-      if (!credit) {
+      const deferInventory = () => {
         nextCheck = Date.now() + checkIntervalMs;
         emptyUntil.set(scope, nextCheck);
-        return;
-      }
+      };
+      const inventoryFailed = error => {
+        if (current(scope)) deferInventory();
+        throw error;
+      };
+      const fresh = await read(false).catch(inventoryFailed);
+      if (!current(scope) || fresh.rateLimits?.resetScope !== scope || !eligible(fresh)) return;
+      const credit = availableCard(fresh.rateLimitResetCredits);
+      if (!credit) return deferInventory();
       emptyUntil.delete(scope);
       const limits = fresh.rateLimits.primary.resetsAt == null ? account.rateLimits : fresh.rateLimits;
       const windowEnd = limits.primary.resetsAt;
-      const prepared = await connection.call('account/rateLimitResetCredit/prepare', { ...params, creditId: credit.id, windowEnd }, undefined, { provider: 'zcode' });
+      const prepared = await connection.call('account/rateLimitResetCredit/prepare', { ...params, creditId: credit.id, windowEnd }, undefined, { provider: 'zcode' }).catch(inventoryFailed);
       if (!current(scope) || (windowEnd != null && windowEnd <= Date.now() / 1000)) return 'notSubmitted';
-      if (prepared.outcome !== 'prepared' || !prepared.ticket) return prepared.outcome === 'noCredit' ? 'noCredit' : 'notSubmitted';
+      if (prepared.outcome !== 'prepared' || !prepared.ticket) {
+        deferInventory();
+        return prepared.outcome === 'noCredit' ? 'noCredit' : 'notSubmitted';
+      }
       pending = true;
       try { return await redeem(machine, 'zcode', { ...params, windowEnd, ticket: prepared.ticket }, credit, limits); }
       finally { pending = false; }

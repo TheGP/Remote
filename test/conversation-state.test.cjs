@@ -1162,6 +1162,110 @@ test('app archives hide provider chats across restart and sync without provider 
   assert.deepEqual(a.state.threads([thread], null), [thread], 'archives must stay machine scoped');
 });
 
+test('only an explicit restore makes archived chats visible again locally and across sync', async t => {
+  const { a, b } = fixture(t), id = agentId('sample', 'thread', 'restore-me');
+  const thread = { id, provider: 'sample', name: 'Keep history', cwd: a.root, updatedAt: 1 };
+  a.state.archive(id);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  a.state.captureThread(thread);
+  assert.deepEqual(a.state.threads([thread], null), []);
+  a.state.restore(thread);
+  assert.deepEqual(a.state.threads([thread], null).map(row => row.id), [id]);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.restart();
+  assert.deepEqual(b.state.threads([thread], null).map(row => row.id), [id]);
+  b.state.archive(id);
+  b.state.restore(thread);
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.deepEqual(a.state.threads([thread], null).map(row => row.id), [id]);
+});
+
+test('a first sync after archive keeps the title and a cleared project through restore', async t => {
+  const { a, b } = fixture(t), id = 'archived-before-first-sync';
+  const thread = { id, name: 'Original title', provider: 'codex', project: null };
+  a.state.sync.capture('thread', machine, id, thread);
+  await a.state.sync.tick();
+  a.state.archive(id);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.restart();
+  assert.deepEqual(b.state.archivedThread(id), thread);
+  assert.equal(b.state.catalog('thread', id), null);
+  b.state.projectId = () => 'stale-folder';
+  b.state.restore({ id, projectId: 'old-local-folder' });
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', id).name, thread.name);
+  assert.equal(a.state.catalog('thread', id).project, null);
+  assert.equal(a.state.sync.receivedEntry(stateKey('thread', machine, id)).archivedThread, undefined);
+});
+
+test('a pending restore stays visible across restart and keeps its project and later rename', async t => {
+  const { a, b } = fixture(t), id = 'pending-restore';
+  const thread = { id, provider: 'codex', name: 'Shared title', project: 'shared-folder' };
+  a.state.sync.capture('thread', machine, id, thread);
+  await a.state.sync.tick();
+  a.state.archive(id);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.state.restore(b.state.archivedThread(id));
+  assert.equal(b.state.threads([], undefined)[0].name, thread.name);
+  b.state.captureThreadName(id, 'New title');
+  b.restart();
+  assert.equal(b.state.threads([], undefined)[0].name, 'New title');
+  assert.equal(b.state.threadRecord(id).project, thread.project);
+  await b.state.sync.tick(); await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', id).name, 'New title');
+});
+
+test('archive keeps a pending manual rename and restore rejects a stale provider title', async t => {
+  const { a, b } = fixture(t), id = 'manual-archive';
+  const thread = { id, provider: 'codex', name: 'Provider title', updatedAt: 1 };
+  a.state.captureThread(thread);
+  await a.state.sync.tick();
+  a.state.captureThreadName(id, 'Manual title');
+  a.state.archive(id);
+  await a.state.sync.tick(); await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(b.state.archivedThread(id).name, 'Manual title');
+  b.state.restore(thread);
+  await b.state.sync.tick();
+  assert.equal(b.state.hasManualTitle(id), true);
+  assert.equal(b.state.captureThread({ ...thread, updatedAt: 2 }, undefined, b.state.threadObservation()).name, 'Manual title');
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', id).name, 'Manual title');
+});
+
+test('archiving before the first upload preserves pending metadata for other computers', async t => {
+  const { a, b } = fixture(t), id = 'archived-before-upload';
+  const thread = { id, name: 'Pending title', provider: 'codex', project: 'project' };
+  a.state.sync.capture('thread', machine, id, thread);
+  a.state.archive(id);
+  assert.deepEqual(a.state.archivedThread(id), thread);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.deepEqual(b.state.archivedThread(id), thread);
+});
+
+test('undo survives an in-flight archive acknowledgement but cannot overwrite a later archive', async t => {
+  const { a, b } = fixture(t), id = 'undo-archive', key = stateKey('thread', machine, id);
+  const thread = { id, name: 'History', provider: 'codex' };
+  const call = a.shared.bridge.call;
+  let undo = true;
+  a.shared.bridge.call = async (method, args) => {
+    const response = await call(method, args);
+    if (undo && method === 'state-push') { undo = false; a.state.restore(thread); }
+    return response;
+  };
+  a.state.archive(id);
+  await a.state.sync.tick(); await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(b.state.catalog('thread', id)?.name, thread.name);
+  a.state.archive(id); await a.state.sync.tick(); await b.state.sync.tick();
+  b.restart();
+  assert.equal(b.state.archivedThread(id).name, thread.name);
+  a.state.restore(thread);
+  b.state.restore({ ...thread, name: 'Old native name' }); await b.state.sync.tick();
+  assert.equal(b.state.catalog('thread', id).name, thread.name);
+  b.state.archive(id); await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.sync.receivedEntry(key).value, null);
+  assert.deepEqual(a.state.threads([thread], null), []);
+});
+
 test('a received archive hides both native and shared rows even when the preference write fails', async t => {
   const { a, b } = fixture(t), id = 'archive-write-failure', key = stateKey('thread', machine, id);
   const thread = { id, provider: 'codex', name: 'Archive me', cwd: a.root, createdAt: 1, updatedAt: 1 };
@@ -1581,7 +1685,7 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   const project = a.state.captureProject({ id: 'native-project-0', provider: 'codex', name: 'Shared project', roots: [{ path: a.root }] });
   const targetA = { machine, kind: 'composer', cwd: a.root, projectId: project.id, threadId: null };
   const bytes = Buffer.from('Draft attachment content 世界🙂');
-  a.drafts.save(targetA, { text: 'Continue this work', images: [{ name: 'preview.png', url: 'data:image/png;base64,' + bytes.toString('base64') }], hours: 24, model: 'saved-model', effort: '', explicitDefault: true, mode: 'plan', access: 'read-only' });
+  a.drafts.save(targetA, { text: 'Continue this work', images: [{ name: 'preview.png', url: 'data:image/png;base64,' + bytes.toString('base64') }], hours: 24, repeatHours: 6, model: 'saved-model', effort: '', explicitDefault: true, mode: 'plan', access: 'read-only' });
   await a.state.tick(); await b.state.tick();
   assert.deepEqual(b.drafts.list(), []);
   assert.deepEqual(b.calls, []);
@@ -1589,12 +1693,13 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   const targetB = { ...targetA, cwd: b.root, projectId: mapped.id };
   const received = b.drafts.read(targetB);
   assert.equal(received.text, 'Continue this work'); assert.equal(received.target.cwd, b.root); assert.equal(received.target.projectId, mapped.id);
-  assert.equal(received.hours, 24); assert.equal(received.model, 'saved-model'); assert.equal(received.effort, ''); assert.equal(received.explicitDefault, true); assert.equal(received.mode, 'plan'); assert.equal(received.access, 'read-only');
+  assert.equal(received.hours, 24); assert.equal(received.repeatHours, 6); assert.equal(received.model, 'saved-model'); assert.equal(received.effort, ''); assert.equal(received.explicitDefault, true); assert.equal(received.mode, 'plan'); assert.equal(received.access, 'read-only');
   assert.deepEqual(Buffer.from(received.images[0].url.split(',')[1], 'base64'), bytes);
   assert.equal(b.drafts.list().some(entry => entry.target.cwd === a.root), false);
-  a.drafts.save(targetA, { effort: 'high', explicitDefault: false, inheritEffort: true });
+  a.drafts.save(targetA, { effort: 'high', explicitDefault: false, inheritEffort: true, repeatHours: 0 });
   a.state.captureDraft(targetA);
   await a.state.tick(); await b.state.tick();
+  assert.equal(b.drafts.read(targetB).repeatHours, 0);
   assert.equal(b.drafts.read(targetB).inheritEffort, true);
   assert.equal(b.drafts.read(targetB).explicitDefault, false);
   a.drafts.clear(targetA); a.state.captureDraft(targetA);

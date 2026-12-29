@@ -279,6 +279,8 @@ test('a failed ZCode status check retries safely, but a lost POST response stays
   const { check, configure } = manager();
   await configure(null, machine, true);
   assert.equal(await check(account), 'notSubmitted');
+  await check({ rateLimits: account.rateLimits });
+  assert.equal(checks, 2);
   assert.equal(posts, 0);
   await assert.rejects(manager().check(account), /Lost POST response/);
   await manager().check(account);
@@ -481,6 +483,31 @@ test('empty 5-hour inventory is cached across models for one minute per account'
   account.rateLimitResetCredits = { availableCount: 1, credits: [card] };
   assert.equal(await check(account), 'reset');
   assert.equal(reads.length, 4);
+});
+
+for (const failure of ['unavailable', 'rejected']) test(`ZCode waits a minute across model switches when inventory is ${failure}`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { manager, account, machine, reads, writes, connection } = autoFixture(t);
+  const { check, configure } = manager();
+  await configure(null, machine, true);
+  const light = { rateLimits: account.rateLimits };
+  if (failure === 'rejected') {
+    connection.read = () => { throw new Error('Request failed'); };
+    await assert.rejects(check(light), /Request failed/);
+  } else {
+    connection.read = () => ({ ...light, resetMessage: 'ZCode resets unavailable.' });
+    await check(light);
+  }
+  for (let i = 1; i < 10; i++) await check(light, 'model-' + i);
+  assert.equal(reads.length, 1);
+  connection.read = () => account;
+  t.mock.timers.tick(59999);
+  await check(light);
+  assert.equal(writes.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(await check(light), 'reset');
+  assert.equal(reads.length, 2);
+  assert.equal(writes.length, 1);
 });
 
 test('low quota refreshes an empty snapshot, including after a new threshold crossing', async t => {

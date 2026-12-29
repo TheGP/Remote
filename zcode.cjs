@@ -501,7 +501,10 @@ class ZCodeConnection extends EventEmitter {
       const runtime = await this.runtime(this.options.localCwd), result = await runtime.request('session/list', { limit: 10000 });
       if (!current() || runtime.closed) throw new Error('ZCode connection changed.');
       const folders = new Map();
-      const data = result.sessions.map(entry => this.summary(runtime, entry, folders)).filter(thread => !search || (thread.name + thread.preview).toLowerCase().includes(search) || matchesTitleText(rawThreadTitle(thread), search));
+      const archived = params.archived && new Set(params.archivedIds);
+      const data = result.sessions.map(entry => this.summary(runtime, entry, folders))
+        .filter(thread => !archived || archived.has(thread.id))
+        .filter(thread => !search || (thread.name + thread.preview).toLowerCase().includes(search) || matchesTitleText(rawThreadTitle(thread), search));
       return data.sort((a, b) => direction * (a[sort] - b[sort]));
     }, current);
   }

@@ -533,3 +533,17 @@ test('the SSH helper acknowledges partial uploads without storing an incomplete 
   assert.deepEqual(Buffer.from(f.a('blob-get', { hash: id }).data, 'base64'), data);
   assert.deepEqual(await closed, [0, null]);
 });
+
+test('shared repeats survive older edits and cannot be consumed by a one-shot helper or retried after an uncertain send', t => {
+  const f = fixture(t);
+  const task = f.a('create', { id: 'series', message: { ...message(), repeatHours: 24 }, hours: 1 });
+  const { token } = f.a('edit-lock', { machine, threadId: task.threadId });
+  const updated = f.a('edit', { id: task.id, token, patch: { text: 'Changed', runAt: task.runAt } });
+  f.a('unlock', { token });
+  assert.equal(updated.repeatHours, 24);
+  assert.throws(() => f.first.put({ ...updated, status: 'claimed', delivery: { owner: 'older', token: 'old' } }, due), /Update Remote Codex/);
+  const claim = f.a('claim', { id: task.id }, due);
+  f.a('begin', { id: task.id, token: claim.token }, due);
+  assert.equal(f.b('claim', { id: task.id }, due + 86400000), null);
+  assert.equal(f.first.get(task.id).status, 'unconfirmed');
+});

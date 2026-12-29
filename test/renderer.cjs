@@ -3308,6 +3308,24 @@ async function checks(makeAndroidBridge) {
       failBeforeResponse = true;
       $('prompt').value = 'Replacement that fails early'; await send();
       check(interrupts === 2 && sends.length === expected.length + 2 && savedQueues.get(key)?.paused && savedQueues.get(key).messages.length === 1, 'A failed replacement turn re-enabled the queue after its late acknowledgment');
+
+      failBeforeResponse = false;
+      $('prompt').value = 'Continue after failure'; await send(); await settle();
+      check(sends.at(-1) === 'Continue after failure' && savedQueues.get(key)?.paused === false, 'A manual recovery did not resume the failed queue');
+      complete('resumed-turn-' + sends.length, 'completed'); await settle();
+      check(sends.at(-1) === 'Wait if the replacement fails' && !savedQueues.has(key), 'The recovered queue did not send its waiting draft');
+
+      $('prompt').value = 'After shortcut recovery'; await send();
+      const failedTurn = 'resumed-turn-' + sends.length;
+      handleNotification({ method: 'error', params: { threadId: thread.id, turnId: failedTurn, message: 'Temporary failure', willRetry: false } });
+      complete(failedTurn, 'failed'); await settle();
+      await runShortcut({ prompt: 'Continue', mode: 'send' }); await settle();
+      const paused = state.queues.get(key);
+      check(paused.paused && paused.messages.length === 2, 'Agent error prematurely released a waiting draft');
+      await retryQueue(paused, paused.messages[1]); await settle();
+      check(sends.at(-1) === 'Continue' && paused.messages.length === 1, 'Retry did not send the selected recovery shortcut first');
+      complete('resumed-turn-' + sends.length, 'completed'); await settle();
+      check(sends.at(-1) === 'After shortcut recovery' && !savedQueues.has(key), 'Successful shortcut recovery left the previous message paused');
     } finally {
       api.rpc = previousRpc; state.queues.delete(key); savedQueues.delete(key); state.active.delete(thread.id); $('error').hidden = true;
     }
@@ -4898,7 +4916,8 @@ async function checks(makeAndroidBridge) {
   const archiveRpc = async (method, params) => {
     archiveCalls.push({ method, params });
     if (method === 'thread/archive') { archived.add(params.threadId); return {}; }
-    if (method === 'thread/list') return { data: [archiveA, archiveB, archiveC].filter(thread => !archived.has(thread.id)), nextCursor: null };
+    if (method === 'thread/unarchive') { archived.delete(params.threadId); return {}; }
+    if (method === 'thread/list') return { data: [archiveA, archiveB, archiveC].filter(thread => archived.has(thread.id) === Boolean(params.archived)), nextCursor: null };
     if (method === 'thread/read') return { thread: [archiveA, archiveB, archiveC].find(thread => thread.id === params.threadId) };
     return { data: [], nextCursor: null };
   };
@@ -4912,8 +4931,19 @@ async function checks(makeAndroidBridge) {
   check(archived.has(archiveA.id) && archiveCalls.some(call => call.method === 'thread/archive' && call.params.threadId === archiveA.id), 'Archive did not target the context-menu conversation through the native API');
   check(!state.threads.some(thread => thread.id === archiveA.id) && !state.pinnedIds.has(archiveA.id) && !state.pinnedThreads.has(archiveA.id) && !state.unread.has(queueKey(archiveA.id)) && !state.completions.has(queueKey(archiveA.id)), 'Archived conversation retained a row, pin, or unread marker');
   check(state.thread.id === archiveB.id && $('prompt').value === 'Keep my draft', 'Archiving a background chat changed the selected conversation or draft');
+  check(!$('archive-toast').hidden, 'Archive did not offer Undo');
+  await $('undo-archive').onclick();
+  check(!archived.has(archiveA.id) && state.threads.some(row => row.id === archiveA.id) && $('prompt').value === 'Keep my draft', 'Undo did not restore the archived row or changed the draft');
+  await archiveConversation(archiveA);
   await archiveConversation(archiveB);
   check(!state.thread && !$('welcome').hidden && !state.threads.some(thread => thread.id === archiveB.id), 'Archiving the selected conversation did not return to a new chat');
+  await openArchive();
+  check($('archive-list').children.length === 2, 'Archive omitted a conversation');
+  $('archive-search').value = 'PINNED'; $('archive-search').oninput();
+  check($('archive-list').children.length === 1 && $('archive-list').textContent.includes(archiveA.name), 'Archive search did not filter titles');
+  await $('archive-list').querySelector('button').onclick();
+  check(!archived.has(archiveA.id) && archived.has(archiveB.id) && !$('archive-list').children.length, 'Restore targeted the wrong archived conversation');
+  $('archive-dialog').close(); hideArchiveUndo();
   await openThread(archiveC); setUnread(archiveC.id, true); $('prompt').value = 'Preserve on failure';
   api.rpc = async (method, params) => { if (method === 'thread/archive') throw new Error('Archive unavailable'); return archiveRpc(method, params); };
   await archiveConversation(archiveC);
@@ -4954,11 +4984,59 @@ async function checks(makeAndroidBridge) {
     state.options = priorOptions;
   }
   results.push('app-owned archiving works when the selected provider has no native archive method');
+  {
+    const savedRpc = api.rpc;
+    state.options = { mode: 'local' }; state.connected = true; resetThread();
+    setThread({ id: 'find-chat', cwd: '/tmp', name: 'Find messages' });
+    const item = { id: 'recent', type: 'agentMessage', text: 'A **literal** [x].' };
+    const old = { id: 'older', type: 'userMessage', content: [{ type: 'text', text: 'First part ' }, { type: 'text', text: 'Literal [x] again' }] };
+    renderItem(item, false, 'recent-turn');
+    state.turnCursor = 'page-two';
+    api.rpc = async (method, params) => {
+      check(method === 'thread/turns/list' && params.cursor === 'page-two', 'Find requested the wrong history');
+      return { data: [{ id: 'old-turn', items: [old] }], nextCursor: null };
+    };
+    $('prompt').value = 'Keep my draft';
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true }));
+    check(!$('find-bar').hidden && document.activeElement === $('find-text'), 'Cmd+F did not focus conversation search');
+    $('find-text').value = 'literal [x]'; runFind();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    check($('find-count').textContent === '1 of 2' && [...CSS.highlights.get('conversation-current')][0].toString() === 'literal [x]', 'Find missed split markup or older messages');
+    await $('find-next').onclick();
+    check(state.items.get(old.id)?.element.isConnected && $('find-count').textContent === '2 of 2' && $('prompt').value === 'Keep my draft' && state.turnCursor === 'page-two', 'Find missed the older match or changed the draft or timeline cursor');
+    await $('find-prev').onclick();
+    check(!pinnedMessages.context && $('find-count').textContent === '1 of 2', 'Find did not return to recent history');
+    const originalRange = [...CSS.highlights.get('conversation-match')][0];
+    const originalCurrent = CSS.highlights.get('conversation-current');
+    const reply = { id: 'live-find', type: 'agentMessage', text: 'Literal [x] then literal [x]' };
+    handleNotification({ method: 'item/completed', params: { threadId: state.thread.id, turnId: 'live-turn', item: reply } });
+    check(CSS.highlights.get('conversation-match').has(originalRange) && CSS.highlights.get('conversation-current') === originalCurrent, 'A live reply rebuilt unchanged search highlights');
+    check($('find-count').textContent === '3 of 4' && state.items.get(item.id).body.contains([...CSS.highlights.get('conversation-current')][0].startContainer), 'A completed reply displaced the selected result or did not refresh matches');
+    await $('find-prev').onclick();
+    check($('find-count').textContent === '2 of 4' && [...CSS.highlights.get('conversation-current')][0].startOffset === reply.text.lastIndexOf('literal'), 'Find selected the wrong occurrence within a reply');
+    handleNotification({ method: 'item/completed', params: { threadId: state.thread.id, turnId: 'live-turn', item: { ...reply, text: 'Replaced' } } });
+    check($('find-count').textContent === '1 of 2' && CSS.highlights.get('conversation-match').size === 1, 'Search retained replaced matches');
+    $('find-text').value = 'again'; runFind();
+    check($('find-count').textContent === '1 of 1' && [...CSS.highlights.get('conversation-current')][0].toString() === 'again', 'Cached multipart text disagreed with the rendered message');
+    const many = { term: 'x', pattern: /x/giu, results: [], count: 0 };
+    addFindMatches(many, { itemId: 'many' }, { text: 'x'.repeat(100000) });
+    check(many.count === 100000 && many.results.length === 1, 'Find allocated a result per occurrence or dropped matches');
+    $('find-text').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    check($('find-bar').hidden && !CSS.highlights.has('conversation-current'), 'Closing search retained a highlight');
+    let finish;
+    api.rpc = () => new Promise(resolve => { finish = resolve; });
+    openFind(); $('find-text').value = 'again'; runFind();
+    resetThread(); finish({ data: [{ id: 'old-turn', items: [old] }] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check($('find-bar').hidden && !state.items.has(old.id), 'A late search result crossed chats');
+    api.rpc = savedRpc;
+    results.push('conversation search highlights literal text across Markdown and unloaded history without changing drafts or leaking across chats');
+  }
 
   state.options = { mode: 'local' }; state.connected = true; resetThread();
   const scheduleThread = { id: 'scheduled-ui', cwd: '/tmp', name: 'Scheduled UI' }; setThread(scheduleThread);
   const scheduledRecords = [
-    { id: 'scheduled-pending', threadId: scheduleThread.id, status: 'pending', runAt: new Date(Date.now() + 43200000).toISOString(), prompt: '<img src=x> ' + 'Check in twelve hours. '.repeat(50) },
+    { id: 'scheduled-pending', threadId: scheduleThread.id, status: 'pending', repeatHours: 6, runAt: new Date(Date.now() + 43200000).toISOString(), prompt: '<img src=x> ' + 'Check in twelve hours. '.repeat(50) },
     { id: 'scheduled-other', threadId: 'another-chat', status: 'pending', runAt: new Date().toISOString(), prompt: 'Other chat' },
     { id: 'scheduled-uncertain', threadId: scheduleThread.id, status: 'unconfirmed', runAt: new Date().toISOString(), prompt: 'Possibly sent', error: 'Check history before rescheduling' },
     { id: 'scheduled-sent', threadId: scheduleThread.id, status: 'sent', runAt: new Date().toISOString(), prompt: 'Already delivered' }
@@ -4977,6 +5055,7 @@ async function checks(makeAndroidBridge) {
     const row = cancel.closest('.scheduled-message'), label = row.querySelector('.scheduled-copy');
     check(label.scrollWidth > label.clientWidth && container.scrollWidth === container.clientWidth && cancel.getBoundingClientRect().right <= container.getBoundingClientRect().right, 'A long scheduled message pushed its cancel button outside the visible row');
     const now = Date.now(), time = row.querySelector('time');
+    check(label.textContent.includes('Every 6 hours') && label.title.includes('Every 6 hours'), 'Recurring task omitted its cadence');
     check(time.dateTime === scheduledRecords[0].runAt && time.textContent.endsWith(' left') && row.textContent.includes('Send now'), 'The pending schedule omitted its countdown or send control');
     const tomorrow = new Date(now + 86400000);
     check(scheduledTimeLabel(now + 65 * 60000, now) === '1h 5m left' && scheduledTimeLabel(now + 1000, now) === '<1m left'
@@ -5010,22 +5089,27 @@ async function checks(makeAndroidBridge) {
     api.editLock = async (threadId, token) => { locks.push({ threadId, token }); return token ? undefined : 'schedule-lock'; };
     api.scheduledTask = async (id, token) => { check(id === task.id && token === 'schedule-lock', 'Scheduled editor read without its lock'); return structuredClone(task); };
     let savedEdit;
-    api.editScheduledTask = async (id, patch, token) => { savedEdit = { id, patch, token }; Object.assign(task, { prompt: patch.text, runAt: patch.runAt }); };
+    api.editScheduledTask = async (id, patch, token) => { savedEdit = { id, patch, token }; Object.assign(task, { prompt: patch.text, runAt: patch.runAt, repeatHours: patch.repeatHours }); };
     state.active.set(scheduleThread.id, 'scheduled-edit-running');
     await $('scheduled-messages').querySelector('[aria-label="Edit scheduled message"]').onclick();
     check($('edit-schedule-dialog').open && $('scheduled-text').value === task.prompt && $('scheduled-attachments').textContent.includes('kept-scheduled.png'), 'Scheduled editor did not open while another turn was running or hid its attachments');
+    check($('scheduled-repeat').value === '6', 'Scheduled editor lost the original cadence');
+    $('scheduled-repeat').value = '24';
     const originalTime = task.runAt;
     $('scheduled-text').value = 'Edited scheduled $cr';
     const newline = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true }); $('scheduled-text').dispatchEvent(newline);
     check(!newline.defaultPrevented && !savedEdit, 'Shift+Enter submitted the scheduled editor');
     const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }); $('scheduled-text').dispatchEvent(enter); await settle();
+    check(savedEdit?.patch.repeatHours === 24 && $('scheduled-messages').textContent.includes('Every day'), 'Editing did not update the repeat interval');
     check(enter.defaultPrevented && !$('edit-schedule-dialog').open && savedEdit?.patch.text === 'Edited scheduled $cr' && savedEdit.patch.runAt === originalTime && savedEdit.patch.skills[0]?.path === '/skills/cr/SKILL.md', 'Enter did not save the scheduled text/skills or changed its original exact send time');
     await new Promise(resolve => setTimeout(resolve, 0));
     check(locks.some(lock => lock.token === 'schedule-lock'), 'Closing the scheduled editor kept delivery locked');
     await openScheduledEdit(task);
     const nextTime = new Date(Date.now() + 86400000); nextTime.setMinutes(nextTime.getMinutes() - nextTime.getTimezoneOffset());
+    $('scheduled-repeat').value = '0';
     $('scheduled-time').value = nextTime.toISOString().slice(0, 16);
     await $('edit-schedule-form').onsubmit({ preventDefault() {} });
+    check(savedEdit.patch.repeatHours === 0 && !$('scheduled-messages').textContent.includes('Every day'), 'A recurring task could not be converted to a one-time send');
     check(savedEdit.patch.runAt === new Date($('scheduled-time').value).toISOString() && task.runAt !== originalTime, 'Changing a scheduled send time did not save the local date correctly');
     await new Promise(resolve => setTimeout(resolve, 0));
     const previousSkillRpc = api.rpc;
@@ -5109,18 +5193,26 @@ async function checks(makeAndroidBridge) {
   state.owned.clear(); state.active.clear(); state.queues.clear(); state.threads = [scheduleThread]; setThread(scheduleThread);
   $('model').replaceChildren(new Option('Scheduled model', 'scheduled-model')); $('model').value = 'scheduled-model';
   $('permissions').value = 'read-only';
-  $('send-time').value = '24'; $('prompt').value = 'Send tomorrow';
+  check($('send-repeat').hidden, 'A normal message exposed the repeat selector');
+  $('send-time').value = '24'; $('send-time').dispatchEvent(new Event('change', { bubbles: true }));
+  check(!$('send-repeat').hidden && $('send-repeat').value === '0', 'The repeat selector did not default to a one-time send');
+  $('send-repeat').value = '168'; $('send-repeat').dispatchEvent(new Event('change', { bubbles: true }));
+  $('prompt').value = 'Send tomorrow';
   state.images = [{ name: 'later.png', url: imagePng, size: 1 }];
   await send();
   check(scheduledSends.length === 1 && scheduledSends[0].hours === 24 && scheduledSends[0].message.input.some(part => part.type === 'image') && scheduledSends[0].message.turnSettings.model === 'scheduled-model' && !scheduledCalls.length, 'Scheduled Send dispatched immediately, claimed a writer, or dropped attachments/settings');
+  check(scheduledSends[0].message.repeatHours === 168 && $('send-repeat').hidden && $('send-repeat').value === '0', 'Sending did not apply and clear the selected recurrence');
   check(!$('prompt').value && !state.images.length && $('send-time').value === '0', 'Scheduling did not clear the saved draft and restore Now');
   api.scheduleMessage = async () => { throw new Error('Schedule write failed'); };
-  $('send-time').value = '168'; $('prompt').value = 'Keep this scheduled draft';
+  setSendTime(168, 3); $('prompt').value = 'Keep this scheduled draft';
   await send();
-  check($('prompt').value === 'Keep this scheduled draft' && $('send-time').value === '168' && scheduledSends.length === 1, 'Failed scheduling lost the draft or selected time');
+  check($('prompt').value === 'Keep this scheduled draft' && $('send-time').value === '168' && $('send-repeat').value === '3' && scheduledSends.length === 1, 'Failed scheduling lost the draft or selected time');
   state.owned.add(scheduleThread.id); state.active.set(scheduleThread.id, 'busy-schedule-chat'); updateBusy();
   check($('send').textContent === '↑' && $('send').getAttribute('aria-label') === 'Send message' && !$('send').classList.contains('queue-send'), 'Send changed into a Queue button while working');
-  $('send-time').value = '0'; $('prompt').value = 'Send after this turn'; await send();
+  $('send-time').value = '0'; $('send-time').dispatchEvent(new Event('change', { bubbles: true }));
+  check($('send-repeat').hidden && $('send-repeat').value === '0', 'Now did not reset the recurring schedule');
+  $('prompt').value = 'Send after this turn'; await send();
+  results.push('scheduled prompts allow a different repeat interval, preserve it through failed saves, and reset it after scheduling or choosing Now');
   check(state.queues.get(queueKey(scheduleThread.id))?.messages[0].text === 'Send after this turn' && !scheduledCalls.length, 'Now stopped preserving ordinary follow-up queue behavior');
   $('prompt').value = ''; $('prompt').dispatchEvent(new Event('input', { bubbles: true }));
   check($('send').type === 'button' && $('send').getAttribute('aria-label') === 'Stop task' && $('send').textContent === '■', 'Empty prompt did not turn the running chat action into Stop');
@@ -5327,7 +5419,7 @@ async function checks(makeAndroidBridge) {
   await openThread(draftA);
   results.push('explicit reasoning survives reopening empty composers and newly scheduled chats; synced drafts keep their own reasoning through catalog refresh and send');
   $('model').value = 'draft-model'; $('model').dispatchEvent(new Event('change', { bubbles: true }));
-  $('effort').value = 'high'; modes.plan = true; $('permissions').value = 'read-only'; $('send-time').value = '72';
+  $('effort').value = 'high'; modes.plan = true; $('permissions').value = 'read-only'; setSendTime(72, 12);
   const rawDraft = '  Unsent A\nwith its final newline\n';
   const unrelatedDraftRow = new MutationObserver(() => {});
   unrelatedDraftRow.observe(draftRow(draftB.id), { attributes: true, childList: true, subtree: true });
@@ -5356,7 +5448,7 @@ async function checks(makeAndroidBridge) {
   check(draftRow(draftA.id).querySelector('.thread-state.draft') && !draftRow(draftB.id).querySelector('.thread-state.draft'), 'Switching chats lost a background draft marker or marked an empty prompt');
   $('prompt').value = 'Draft B'; $('prompt').dispatchEvent(new Event('input', { bubbles: true }));
   await openThread(draftA);
-  check($('prompt').value === rawDraft && state.images[0]?.url === imagePng && $('send-time').value === '72' && $('model').value === 'draft-model' && $('effort').value === 'high' && modes.plan, 'Chat switching lost draft text, images, schedule, model or Plan mode');
+  check($('prompt').value === rawDraft && state.images[0]?.url === imagePng && $('send-time').value === '72' && $('send-repeat').value === '12' && $('model').value === 'draft-model' && $('effort').value === 'high' && modes.plan, 'Chat switching lost draft text, images, schedule, model or Plan mode');
   drafts.suspended = true; drafts.target = null; drafts.snapshot = null; state.thread = null; state.images = []; $('prompt').value = ''; drafts.suspended = false;
   const beforeDraftRestart = draftNativeCalls.length;
   await restoreLastDraft();
@@ -7949,6 +8041,55 @@ async function checks(makeAndroidBridge) {
   }
   results.push('Claude peer replies survive canceled navigation, preserve drafts and respect newer stops before sending follow-ups');
   {
+    const saved = { options: state.options, rpc: api.rpc, models: state.models, connected: state.connected };
+    resetThread(); state.active.clear(); state.threads = []; state.connected = true;
+    state.options = { mode: 'ssh', machine: 'test:handoff', agents: ['codex','claude','zcode'].map(id => ({ id, name: id, connected: true, methods: ['thread/read','thread/resume','thread/start','thread/turns/list','turn/start'] })) };
+    const threads = Object.fromEntries(state.options.agents.map(({ id }) => [id, {
+      id: id === 'codex' ? 'original' : 'agent:' + id + ':thread:other', provider: id, cwd: '/project',
+      model: id === 'codex' ? 'gpt' : 'agent:' + id + ':model:other', name: id === 'codex' ? 'Original title' : '', status: { type: 'idle' }
+    }]));
+    state.models = Object.values(threads).map(({ model, provider }) => ({ model, provider }));
+    const calls = [], pages = { codex: [{ id: 'first', status: 'completed', items: [{ id: 'original-reply', type: 'agentMessage', text: 'Keep the new API.' }] }], claude: [], zcode: [] };
+    let failed = true;
+    api.rpc = async (method, params, { provider }) => {
+      calls.push({ method, params, provider });
+      if (method === 'thread/start' && failed) throw Error('offline');
+      if (['thread/start','thread/read','thread/resume'].includes(method)) return { thread: threads[provider] };
+      if (method === 'thread/turns/list') return { data: pages[provider], nextCursor: null };
+      if (method === 'turn/start') {
+        const turn = { id: 'turn-' + calls.length, status: 'completed', items: [{ type: 'userMessage', id: 'prompt-' + calls.length, content: params.input }] };
+        pages[provider].unshift(turn); return { turn };
+      }
+      return { data: [] };
+    };
+    try {
+      renderModels(); state.threads = [threads.codex]; await openThread(threads.codex);
+      const select = provider => { $('model').value = threads[provider].model; $('model').onchange(); };
+      select('claude');
+      check(!calls.some(row => row.method === 'thread/start') && !$('model').selectedOptions[0].disabled && selectedProvider() === 'claude', 'Choosing another agent was disabled or created a session before send');
+      $('prompt').value = 'Continue the migration'; await send();
+      check(state.thread.id === 'original' && $('prompt').value === 'Continue the migration' && !activeHandoff('original'), 'Failed handoff lost the draft or changed sessions');
+      failed = false;
+      state.queues.set(queueKey('original'), { thread: threads.codex, messages: [{ text: 'Pending' }], paused: true, interruptionPause: { turnId: 'first' } });
+      await send();
+      check(state.thread.id === 'original' && !pages.claude.length && state.queues.get(queueKey('original')).interruptionPause?.turnId === 'first' && $('prompt').value === 'Continue the migration', 'Agent switch disturbed queued work or lost the prompt');
+      state.queues.delete(queueKey('original'));
+      await send();
+      check(state.thread.id === threads.claude.id && pages.claude[0]?.items[0].content[0].text.includes('Keep the new API.'), 'Handoff lost source text or sent to the wrong agent ' + $('error-text').textContent + JSON.stringify(calls.map(row => row.method)));
+      check($('messages').textContent.includes('Keep the new API.') && !$('messages').textContent.includes('Remote Codex context') && $('thread-title').textContent === 'Original title', 'Handoff exposed metadata or dropped history/title');
+      handoffs = null;
+      select('codex'); $('prompt').value = 'Review it'; await send();
+      check(state.thread.id === 'original' && calls.some(row => row.method === 'thread/resume' && row.params.threadId === 'original') && !calls.some(row => row.method === 'thread/start' && row.provider === 'codex'), 'Switching back did not resume the original agent ' + $('error-text').textContent);
+      check($('messages').textContent.split('Keep the new API.').length === 2 && $('messages').textContent.includes('Continue the migration') && $('messages').textContent.includes('Review it') && !$('messages').textContent.includes('Remote Codex context'), 'Returning duplicated or lost handoff messages ' + $('messages').textContent.slice(0,300));
+      select('zcode'); $('prompt').value = 'Check this too'; await send();
+      check(state.thread.id === threads.zcode.id && pages.zcode[0].items[0].content[0].text.includes('Review it') && $('threads').querySelectorAll('.thread').length === 1, 'ZCode handoff failed or duplicated the sidebar row');
+    } finally {
+      localStorage.removeItem(sessionLinks().key); handoffs = null;
+      resetThread(); state.threads = []; api.rpc = saved.rpc; state.options = saved.options; state.models = saved.models; state.connected = saved.connected;
+    }
+    results.push('Model picker handoff keeps a single timeline and resumes native sessions across agents');
+  }
+  {
     const previousOptions = state.options, previousRpc = api.rpc, previousAgents = agents.available, previousModels = state.models;
     resetThread(); state.active.clear(); state.threads = []; state.connected = true;
     const codex = { id: 'codex', name: 'Codex', connected: true, defaultModel: '', methods: ['model/list', 'thread/start', 'thread/list', 'thread/read', 'thread/turns/list', 'turn/start', 'turn/interrupt', 'thread/revert'] };
@@ -8980,20 +9121,20 @@ async function checks(makeAndroidBridge) {
     saved.set(key(scheduleTarget), { text: 'Saved scheduled local', runAt: '2026-11-20T10:30' });
     await openScheduledEdit(task); $('scheduled-text').setSelectionRange(5, 5);
     check($('edit-schedule-dialog').open && $('scheduled-time').value === '2026-11-20T10:30', 'The real scheduled editor did not restore its saved date baseline');
-    saved.set(key(scheduleTarget), { text: 'Remote scheduled draft', runAt: '2026-11-21T11:45' }); await notify();
-    check($('scheduled-text').value === 'Remote scheduled draft' && $('scheduled-time').value === '2026-11-21T11:45' && document.activeElement === $('scheduled-text') && $('scheduled-text').selectionStart === 5, 'A clean scheduled editor did not update both remote text/date while preserving text focus/caret');
+    saved.set(key(scheduleTarget), { text: 'Remote scheduled draft', runAt: '2026-11-21T11:45', repeatHours: 24 }); await notify();
+    check($('scheduled-text').value === 'Remote scheduled draft' && $('scheduled-time').value === '2026-11-21T11:45' && $('scheduled-repeat').value === '24' && document.activeElement === $('scheduled-text') && $('scheduled-text').selectionStart === 5, 'A clean scheduled editor did not update both remote text/date while preserving text focus/caret');
     $('scheduled-time').value = '2026-11-22T12:50'; $('scheduled-time').dispatchEvent(new Event('input', { bubbles: true }));
-    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-21T11:45' }) && lastWrite('edit-schedule').patch.runAt === '2026-11-22T12:50', 'Editing a schedule date omitted its last read text/date precondition');
+    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-21T11:45', repeatHours: 24 }) && lastWrite('edit-schedule').patch.runAt === '2026-11-22T12:50', 'Editing a schedule date omitted its last read text/date precondition');
     $('scheduled-text').value = 'After changing the date'; $('scheduled-text').dispatchEvent(new Event('input', { bubbles: true }));
-    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-22T12:50' }), 'Scheduled text editing did not advance its baseline after saving a date change');
+    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-22T12:50', repeatHours: 24 }), 'Scheduled text editing did not advance its baseline after saving a date change');
     saved.delete(key(scheduleTarget)); await notify();
     check($('scheduled-text').value === task.message.text && $('scheduled-time').value === schedules.editing.time, 'Clearing a synced scheduled draft did not restore its original text and date');
     $('scheduled-text').value = 'Recreated scheduled draft'; $('scheduled-text').dispatchEvent(new Event('input', { bubbles: true }));
-    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: null, runAt: null }), 'A cleared scheduled draft did not use an empty text/date write precondition');
+    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: null, runAt: null, repeatHours: null }), 'A cleared scheduled draft did not use an empty text/date write precondition');
     const visibleScheduleTime = $('scheduled-time').value;
     saved.set(key(scheduleTarget), { text: 'Unseen remote scheduled draft before cancellation', runAt: '2026-11-30T21:15' });
     $('cancel-schedule-edit').click(); await settle();
-    check(!$('edit-schedule-dialog').open && JSON.stringify(lastClear('edit-schedule').expected) === JSON.stringify({ text: 'Recreated scheduled draft', runAt: visibleScheduleTime }), 'Cancelling a stale schedule editor omitted its visible text/date baseline');
+    check(!$('edit-schedule-dialog').open && JSON.stringify(lastClear('edit-schedule').expected) === JSON.stringify({ text: 'Recreated scheduled draft', runAt: visibleScheduleTime, repeatHours: 0 }), 'Cancelling a stale schedule editor omitted its visible text/date baseline');
     resetThread();
     for (const method of methods) { if (previousApi[method] === undefined) delete api[method]; else api[method] = previousApi[method]; }
     state.options = before.options; state.connected = before.connected; state.threads = before.threads; state.active = before.active; state.queues = before.queues; state.pinnedIds = before.pinnedIds; state.pinnedThreads = before.pinnedThreads; state.unread = before.unread; state.completions = before.completions;

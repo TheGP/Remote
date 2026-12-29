@@ -10,7 +10,7 @@
 
 1. **Pick a build** from [Releases](https://github.com/TheGP/RemoteCodex/releases/latest). On Mac, choose `macos-arm64` for Apple silicon or `macos-x64` for Intel. On Windows, extract the whole `windows-x64` ZIP and open `Remote Codex.exe`.
 2. **Choose where the code runs.** Start locally with an installed, signed-in CLI. For a server, click the machine card at the bottom left, choose **Remote machine · SSH**, and connect to an account with the CLI installed and signed in.
-3. **Open a project.** Codex is enabled by default. Enable Claude Code or ZCode under **Settings → Coding agents**, then choose **New conversation**, a folder, and a model. Each chat keeps its agent, so starting another chat leaves the first one running.
+3. **Open a project.** Codex is enabled by default. Enable Claude Code or ZCode under **Settings → Coding agents**, then choose **New conversation**, a folder, and a model. To [hand off an idle chat](docs/guide.md#coding-agents), pick a model under another agent and send your next message.
 
 [Android 10+ setup](android/README.md) uses the APK and a shared Codex server over SSH. The three-agent workspace runs on desktop.
 
@@ -21,7 +21,7 @@ Suppose one order triggered two confirmation emails. While the agent fixes the r
 ![A scheduled log check, a queued follow-up with Edit and Steer controls, and a review workflow next in line](docs/screenshots/queue.png)
 
 - **Change priorities.** Drag a follow-up to reorder it, edit it inline, or choose **Steer** to give it to the running agent.
-- **Check back later.** Schedule a prompt for an hour or a few days from now. An awake, connected client sends it when the chat is idle. [How shared schedules work](docs/guide.md#shared-schedules)
+- **Check back later.** Schedule a one-time prompt or [repeat a check](docs/guide.md#scheduled-messages) hourly, daily, or weekly. An awake, connected client sends it when the chat is idle. [How shared schedules work](docs/guide.md#shared-schedules)
 - **Keep your place.** Pin a specific answer, add a reminder under the chat title, or mark the conversation finished. Each chat keeps its own draft.
 
 ## Turn a code review into one button

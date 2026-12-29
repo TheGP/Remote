@@ -11,7 +11,7 @@ const { rawThreadTitle, matchesTitleText } = require('./title-icons.js');
 const { readClaudeTokenUsage } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
 
-const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile', 'skills/list'];
+const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/unarchive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile', 'skills/list'];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxImageBytes = 20 * 1024 * 1024;
 const historyCacheLimit = 4;
@@ -648,10 +648,10 @@ class ClaudeCodeConnection extends EventEmitter {
     if (!this.models().includes(model)) throw new Error('Choose an available Claude Code model.');
     return model;
   }
-  record(id) {
+  record(id, allowArchived = false) {
     if (!uuid.test(id || '')) throw new Error('Invalid Claude Code conversation identity.');
     const record = this.sessions.get(id) || this.nativeMetadata.get(id);
-    if (!record || record.archived) throw new Error('Claude Code conversation not found.');
+    if (!record || record.archived && !allowArchived) throw new Error('Claude Code conversation not found.');
     return record;
   }
   thread(record) {
@@ -666,7 +666,7 @@ class ClaudeCodeConnection extends EventEmitter {
       const [, files] = await Promise.all([this.discover(), fs.promises.readdir(this.store)]);
       if (!current()) throw new Error('Claude Code connection changed.');
       const running = new Set(files.filter(file => file.endsWith('.running')).map(file => file.slice(0, -8)));
-      const data = [...new Map([...this.nativeMetadata, ...this.sessions]).values()].filter(record => !record.archived).map(record => this.thread(record))
+      const data = [...new Map([...this.nativeMetadata, ...this.sessions]).values()].filter(record => Boolean(record.archived) === (params.archived === true)).map(record => this.thread(record))
         .filter(thread => !search || (thread.name + ' ' + thread.preview + ' ' + thread.id).toLowerCase().includes(search) || matchesTitleText(rawThreadTitle(thread), search));
       for (const thread of data) {
         if (running.has(thread.id) && this.observePeer(thread.id)) thread.status.type = 'active';
@@ -810,7 +810,8 @@ class ClaudeCodeConnection extends EventEmitter {
       this.saveMetadata(record); this.sessions.set(record.id, record);
       return { thread: this.thread(record) };
     }
-    const record = this.record(params.threadId);
+    const restoring = method === 'thread/unarchive';
+    const record = this.record(params.threadId, restoring);
     if (method === 'thread/read' || method === 'thread/resume') {
       if (!this.locks.has(record.id) && !this.pendingSaves.has(record.id)) this.refreshMetadata(record);
       if (record.archived) throw new Error('Claude Code conversation not found.');
@@ -823,14 +824,15 @@ class ClaudeCodeConnection extends EventEmitter {
       if (!this.native.has(record.id)) await this.discover();
       return { total: await readClaudeTokenUsage(this.native.get(record.id)?.file, this.tokenUsageCache), recorded: true };
     }
-    if (method === 'thread/name/set' || method === 'thread/archive') {
+    if (method === 'thread/name/set' || method === 'thread/archive' || restoring) {
       if (method === 'thread/archive' && this.locks.has(record.id)) throw new Error('Stop Claude Code before archiving this conversation.');
-      const patch = method === 'thread/name/set' ? { name: String(params.name || '').slice(0, 500) } : { archived: true };
+      const patch = method === 'thread/name/set' ? { name: String(params.name || '').slice(0, 500) } : { archived: !restoring };
       return this.withWriter(record.id, () => {
         const latest = this.refreshMetadata(record);
-        if (record.archived) throw new Error('Claude Code conversation not found.');
+        if (record.archived && !restoring) throw new Error('Claude Code conversation not found.');
         this.saveMetadata({ ...(latest || record), ...patch });
-        Object.assign(record, patch); this.sessions.set(record.id, record); return {};
+        Object.assign(record, patch); this.sessions.set(record.id, record);
+        return restoring ? { thread: this.thread(record) } : {};
       });
     }
     if (method === 'turn/start') return this.start(record, params);

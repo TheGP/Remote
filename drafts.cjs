@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const mimeExtensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
 const hours = new Set([0, ...Array.from({ length: 24 }, (_, index) => index + 1), 48, 72, 96, 120, 144, 168]);
 const reasoningFlags = ['explicitDefault', 'inheritEffort'];
-const draftSettings = ['hours', 'model', 'effort', ...reasoningFlags, 'mode', 'access'];
+const draftSettings = ['hours', 'repeatHours', 'model', 'effort', ...reasoningFlags, 'mode', 'access'];
 const draftBaselineFields = ['text', 'runAt', ...draftSettings];
 const draftPatchFields = [...draftBaselineFields, 'images'];
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -158,7 +158,7 @@ class DraftStore {
     target = normalizeTarget(target);
     if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some(key => !draftPatchFields.includes(key))) throw new Error('Invalid draft change.');
     if ('runAt' in patch && (typeof patch.runAt !== 'string' || patch.runAt.length > 40 || patch.runAt && !Number.isFinite(Date.parse(patch.runAt)))) throw new Error('Invalid draft date.');
-    if ('text' in patch && typeof patch.text !== 'string' || 'hours' in patch && !hours.has(patch.hours) || 'mode' in patch && !['default', 'plan'].includes(patch.mode) || 'access' in patch && !['read-only', 'workspace-write', 'danger-full-access'].includes(patch.access)) throw new Error('Invalid draft settings.');
+    if ('text' in patch && typeof patch.text !== 'string' || 'hours' in patch && !hours.has(patch.hours) || 'repeatHours' in patch && !hours.has(patch.repeatHours) || 'mode' in patch && !['default', 'plan'].includes(patch.mode) || 'access' in patch && !['read-only', 'workspace-write', 'danger-full-access'].includes(patch.access)) throw new Error('Invalid draft settings.');
     for (const key of ['model', 'effort']) if (key in patch && (typeof patch[key] !== 'string' || patch[key].length > 200)) throw new Error('Invalid draft settings.');
     if (reasoningFlags.some(key => key in patch && typeof patch[key] !== 'boolean')) throw new Error('Invalid draft reasoning preference.');
     const previous = this.metadata(target) || { version: 1, target, text: '', images: [] };
@@ -261,7 +261,7 @@ function registerDraftIpc(ipcMain, drafts, checkSender, onError = () => {}, chan
         if (!expected || typeof expected !== 'object' || Array.isArray(expected) || Object.keys(expected).some(key => !draftBaselineFields.includes(key)) || !Object.hasOwn(expected, 'text')) throw new Error('Invalid editor draft baseline.');
         for (const [key, value] of Object.entries(expected)) {
           if (value === null) continue;
-          const valid = key === 'hours' ? hours.has(value) : typeof value === (reasoningFlags.includes(key) ? 'boolean' : 'string');
+          const valid = key === 'hours' || key === 'repeatHours' ? hours.has(value) : typeof value === (reasoningFlags.includes(key) ? 'boolean' : 'string');
           if (!valid) throw new Error('Invalid editor draft baseline.');
         }
         const previous = drafts.metadata(target);

@@ -13,12 +13,13 @@ const stateKey = (kind, machine, id) => {
 };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const blobGraceMs = 60 * 60 * 1000;
-const entrySelect = `SELECT e.*, t.name AS savedName, t.manual, t.rejected,
+const entrySelect = `SELECT e.*, a.value AS archived, t.name AS savedName, t.manual, t.rejected,
     CASE WHEN t.manual=0 THEN EXISTS(SELECT 1 FROM sync_title_sources WHERE key=e.key AND name=t.rejected AND role='stale') END AS stale,
     CASE WHEN t.manual=1 AND t.rejected IS NULL THEN
       (SELECT json_group_array(name) FROM (SELECT name FROM sync_title_sources WHERE key=e.key AND role='choice' ORDER BY rowid DESC LIMIT 8))
     END AS choices
-  FROM sync_entries e LEFT JOIN sync_thread_titles t ON t.key=e.key`;
+  FROM sync_entries e LEFT JOIN sync_thread_titles t ON t.key=e.key
+  LEFT JOIN sync_archived_threads a ON e.value='null' AND a.key=e.key`;
 function preserveWorkflows(saved, shortcuts, removedIds) {
   if (!saved.some(item => item?.workflow)) return shortcuts;
   if (!Array.isArray(shortcuts)) throw new Error('Invalid prompt shortcuts.');
@@ -47,13 +48,15 @@ class StateDatabase {
   constructor(db) {
     this.db = db;
     const maximum = db.prepare('PRAGMA max_page_count').get().max_page_count;
-    const migrating = db.prepare(`SELECT COUNT(*) < 5 OR EXISTS(SELECT 1 FROM sqlite_master WHERE name='preserve_thread_name') AS needed
+    const migrateTitles = db.prepare(`SELECT COUNT(*) < 5 OR EXISTS(SELECT 1 FROM sqlite_master WHERE name='preserve_thread_name') AS needed
       FROM sqlite_master WHERE name IN ('sync_blob_usage','sync_project_merges','sync_legacy_rename','sync_title_choices','sync_title_cleanup')`).get().needed;
+    const migrating = migrateTitles || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='sync_archived_threads'").get();
     // Let SQLite allocate only the pages needed to migrate existing data, then restore the app limit.
     const sqliteMaxPages = 2 ** 32 - 2;
     if (migrating) db.exec(`PRAGMA max_page_count=${sqliteMaxPages}`);
     try {
       db.exec(`CREATE TABLE IF NOT EXISTS sync_entries(key TEXT PRIMARY KEY,kind TEXT NOT NULL,machine TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,value TEXT NOT NULL,writer TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sync_archived_threads(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS sync_revision ON sync_entries(revision);
       -- Legacy helpers rewrite the entire list, dropping unknown workflow fields.
       CREATE TRIGGER IF NOT EXISTS preserve_shortcut_workflows AFTER UPDATE OF value ON sync_entries
@@ -104,7 +107,7 @@ class StateDatabase {
       CREATE TABLE IF NOT EXISTS sync_ops(id TEXT PRIMARY KEY,key TEXT NOT NULL,revision INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_blobs(hash TEXT PRIMARY KEY,data BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_blob_usage(hash TEXT PRIMARY KEY,touched_at INTEGER NOT NULL);`);
-      if (migrating) this.migrateThreadTitles();
+      if (migrateTitles) this.migrateThreadTitles();
       db.exec('CREATE TABLE IF NOT EXISTS sync_owners(machine TEXT NOT NULL,id TEXT NOT NULL,owner TEXT NOT NULL,name TEXT NOT NULL,requested TEXT,requested_name TEXT,epoch INTEGER NOT NULL,busy INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(machine,id))');
       if (!db.prepare('PRAGMA table_info(sync_owners)').all().some(column => column.name === 'run_token')) db.exec('ALTER TABLE sync_owners ADD COLUMN run_token TEXT');
       db.prepare("INSERT OR IGNORE INTO sync_blob_usage VALUES('',?)").run(Date.now());
@@ -175,8 +178,9 @@ class StateDatabase {
   }
   entry(row) {
     if (!row) return null;
-    const { savedName, manual, rejected, stale, choices, ...fields } = row;
+    const { archived, savedName, manual, rejected, stale, choices, ...fields } = row;
     const entry = { ...fields, value: JSON.parse(row.value) };
+    if (archived) entry.archivedThread = JSON.parse(archived);
     if (entry.kind === 'thread' && entry.value?.manualName === true) {
       entry.manualName = true;
       delete entry.value.manualName;
@@ -270,7 +274,7 @@ class StateDatabase {
       const rows = this.db.prepare(entrySelect + ' WHERE e.revision>? ORDER BY e.revision LIMIT 201').all(args.cursor);
       const entries = []; let bytes = 0;
       for (const row of rows.slice(0, 200)) {
-        bytes += Buffer.byteLength(row.value);
+        bytes += Buffer.byteLength(row.value) + Buffer.byteLength(row.archived || '');
         if (entries.length && bytes > 8 * 1024 * 1024) break;
         entries.push(this.entry(row));
       }
@@ -327,10 +331,14 @@ class StateDatabase {
             ![current.value.name, ...current.titleChoices].includes(op.value.name))) {
           return { opId: op.opId, conflict: true, current };
         }
-        if (op.seed && current || current?.mergedInto || kind === 'thread' && current?.value === null && op.value !== null) return { opId: op.opId, revision: current.revision, current, seeded: true };
+        const restoring = op.kind === 'thread' && op.restore === true && op.value?.id === op.id && op.base === current?.revision;
+        const archived = kind === 'thread' && current?.value === null && op.value !== null;
+        if (op.seed && current || current?.mergedInto || op.restore && current?.value || archived && !restoring) {
+          return { opId: op.opId, revision: current.revision, current, seeded: true };
+        }
         if (op.kind === 'threadName' && !current && op.value.id !== op.id) return { opId: op.opId, error: 'Waiting for the conversation’s catalog entry.', retryable: true };
         let value = op.value;
-        if (current && op.moveProject === true) {
+        if (current?.value && op.moveProject === true) {
           value = { ...current.value, project: op.value.project, name: current.value.name || op.value.name };
           if (op.value.updatedAt > current.value.updatedAt || op.value.updatedAt === current.value.updatedAt && op.observedThreadRevision === current.revision) {
             value.preview = op.value.preview;
@@ -349,7 +357,7 @@ class StateDatabase {
         }
         if (kind === 'thread' && value?.project && value.project !== current?.value?.project) {
           const project = this.get(stateKey('project', op.machine, value.project));
-          if (project?.value === null) value = { ...value, project: current && op.moveProject !== true ? current.value.project ?? null : project.mergedInto ?? null };
+          if (project?.value === null) value = { ...value, project: current?.value && op.moveProject !== true ? current.value.project ?? null : project.mergedInto ?? null };
         }
         if (['draft', 'note'].includes(op.kind) && op.stale) return { opId: op.opId, conflict: true, current };
         if (op.kind === 'completion' && op.value === null && current?.value?.turnId && op.observedTurn !== current.value.turnId) return { opId: op.opId, conflict: true, current };
@@ -368,7 +376,7 @@ class StateDatabase {
             for (const thread of threads) move.run(destination, revision++, owner, thread.key);
             value = null;
           }
-          if (titleOperation(op.kind)) {
+          if (titleOperation(op.kind) || restoring && current.archivedThread?.manualName && value.name) {
             if (current?.previousName) this.db.prepare("INSERT OR IGNORE INTO sync_title_sources VALUES(?,?,'provider')").run(op.key, current.previousName);
             if (current?.titleChoices) {
               if (op.kind === 'titleChoice') this.db.prepare("INSERT OR IGNORE INTO sync_title_sources VALUES(?,?,'provider')").run(op.key, current.value.name);
@@ -388,6 +396,15 @@ class StateDatabase {
               this.db.prepare("INSERT OR REPLACE INTO sync_title_sources VALUES(?,?,'stale')").run(op.key, current.previousName);
             }
           }
+          // Preserve the null archive marker for older clients.
+          if (kind === 'thread' && value === null) {
+            const saved = current ? current.value : op.archivedThread;
+            if (saved?.id === op.id) {
+              const metadata = JSON.stringify(current?.manualName ? { ...saved, manualName: true } : saved);
+              if (Buffer.byteLength(metadata) > 1024 * 1024) throw new Error('Archived conversation metadata is too large.');
+              this.db.prepare('INSERT OR REPLACE INTO sync_archived_threads VALUES(?,?)').run(op.key, metadata);
+            }
+          } else if (restoring) this.db.prepare('DELETE FROM sync_archived_threads WHERE key=?').run(op.key);
           // Older helpers use UPDATE and rely on the SQLite trigger instead.
           if (kind === 'shortcuts' && Array.isArray(current?.value)) value = preserveWorkflows(current.value, value, op.removedWorkflowIds);
           const write = kind === 'shortcuts'

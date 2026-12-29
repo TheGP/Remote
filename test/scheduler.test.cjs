@@ -281,3 +281,55 @@ test('HTTP MCP authenticates, validates origins and context, and schedules/lists
   assert.equal(f.store.list()[0].status, 'cancelled');
   assert.equal(changes, 3);
 });
+
+test('a recurring schedule keeps one editable series through Send now, sleep and restart', async t => {
+  const f = fixture(t), hour = 3600000;
+  const message = { draftId: 'series', machine: 'access:local', thread, text: 'Check', images: [], input: [{ type: 'text', text: 'Check' }], access: { sandbox: 'read-only', approvalPolicy: 'on-request' }, mode: 'default', turnSettings: { threadId: thread.id, model: 'saved' }, repeatHours: 24 };
+  const task = f.store.enqueue(message, 2, f.now);
+  assert.equal(f.store.summaries()[0].repeatHours, 24);
+  assert.throws(() => f.store.enqueue({ ...message, repeatHours: 0 }, 2, f.now), /already exists/);
+  for (const repeatHours of [-1, 1.5, 25, 169, '1', null]) {
+    assert.throws(() => f.store.enqueue({ ...message, repeatHours }, 2, f.now), /repeat interval/);
+    assert.throws(() => f.store.edit(task.id, { text: 'Changed', runAt: task.runAt, repeatHours }, f.now), /repeat interval/);
+  }
+  f.store.runNow(task.id, f.now);
+  f.scheduler.store = new ScheduleStore(f.store.file);
+  await f.scheduler.tick(f.now);
+  const restored = new ScheduleStore(f.store.file);
+  assert.equal(restored.get(task.id).runAt, task.runAt);
+  assert.deepEqual(restored.get(task.id).message, message);
+  assert.equal(restored.enqueue(message, 2, f.now).id, task.id);
+  f.scheduler.store = restored;
+  await f.scheduler.tick(f.now + 74 * hour + 1000);
+  await f.scheduler.tick(f.now + 75 * hour);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 2);
+  assert.equal(restored.list().length, 1);
+  const next = restored.get(task.id);
+  assert.equal(Date.parse(next.runAt), f.now + 98 * hour);
+  const changed = restored.edit(task.id, { text: 'Updated', runAt: next.runAt, repeatHours: 2 });
+  assert.equal(changed.message.repeatHours, 2);
+  assert.equal(restored.edit(task.id, { text: 'Updated again', runAt: next.runAt }).repeatHours, 2);
+  await f.scheduler.tick(f.now + 98 * hour);
+  assert.equal(f.calls.at(-1).params.input[0].text, 'Updated again');
+  assert.equal(Date.parse(restored.get(task.id).runAt), f.now + 100 * hour);
+  restored.edit(task.id, { text: 'Once', runAt: restored.get(task.id).runAt, repeatHours: 0 });
+  await f.scheduler.tick(f.now + 100 * hour);
+  assert.equal(restored.get(task.id).status, 'sent');
+  assert.equal(restored.get(task.id).message, null);
+});
+
+test('uncertain recurring sends stay paused even after restart', async t => {
+  const f = fixture(t), task = f.add();
+  f.store.edit(task.id, { text: 'Check deployment', runAt: task.runAt, repeatHours: 1 });
+  let sends = 0;
+  f.connection.call = async method => {
+    if (method !== 'turn/start') return { thread };
+    sends++;
+    return { turn: {} };
+  };
+  await f.scheduler.tick(f.now + 2000);
+  f.scheduler.store = new ScheduleStore(f.store.file);
+  await f.scheduler.tick(f.now + 86400000);
+  assert.equal(sends, 1);
+  assert.equal(f.scheduler.store.get(task.id).status, 'unconfirmed');
+});

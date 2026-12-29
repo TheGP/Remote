@@ -148,6 +148,13 @@ test('ZCode shares concurrent catalog loads and keeps pagination stable across a
   assert.equal(rest.data.length, 2);
   assert.equal(new Set([...other.data, ...rest.data].map(thread => thread.id)).size, 4);
   assert.ok(!rest.data.some(thread => thread.id === created.id));
+  const archivedIds = fresh.data.map(thread => thread.id);
+  const start = await c.call('thread/list', { archived: true, archivedIds, limit: 1 });
+  const remaining = await c.call('thread/list', { archived: true, cursor: start.nextCursor, limit: 50 });
+  assert.deepEqual([...start.data, ...remaining.data].map(thread => thread.id), archivedIds);
+  const archived = await c.call('thread/list', { archived: true, archivedIds: [created.id] });
+  assert.deepEqual(archived.data.map(thread => thread.id), [created.id]);
+  await assert.rejects(c.call('thread/list', { archived: true, archivedIds: [created.id], cursor: first.nextCursor }), /list expired/);
   await assert.rejects(c.call('thread/list', { cursor: first.nextCursor, limit: 1, searchTerm: 'different' }), /list expired/);
 });
 

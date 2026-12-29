@@ -178,7 +178,13 @@ test('configured Claude Code model streams a turn, resumes the native session, a
   assert.equal(restored.data[0].items[1].text, 'Second response');
   assert.equal((await c.call('thread/read', { threadId: thread.id })).thread.name, 'Renamed while working');
   await c.call('thread/archive', { threadId: thread.id });
-  assert.equal((await c.call('thread/list')).data.length, 0);
+  const [active, archived] = await Promise.all([c.call('thread/list'), c.call('thread/list', { archived: true })]);
+  assert.equal(active.data.length, 0);
+  assert.deepEqual(archived.data.map(row => row.id), [thread.id]);
+  await assert.rejects(c.call('thread/read', { threadId: thread.id }), /not found/);
+  await c.call('thread/unarchive', { threadId: thread.id });
+  assert.equal((await c.call('thread/list', { archived: true })).data.length, 0);
+  assert.equal((await c.call('thread/turns/list', { threadId: thread.id })).data[0].items[1].text, 'Second response');
 });
 
 test('Claude Code approvals and stop commands stay scoped to their running conversation', async t => {

@@ -61,7 +61,7 @@ class ScheduleBridge {
   async open(options, generation) {
     // Install only app-owned helpers; credentials stay on the client.
     const files = Object.fromEntries(['shared-schedules-host.cjs', 'scheduler.cjs', 'queues.cjs', 'sync-state.cjs'].map(name => [name, fs.readFileSync(path.join(__dirname, name), 'utf8')]));
-    const install = `const fs=require("node:fs"),path=require("node:path"),os=require("node:os");process.umask(63);let input="";process.stdin.on("data",c=>input+=c);process.stdin.on("end",()=>{const files=JSON.parse(input),dir=path.join(os.homedir(),".local/share/remote-codex/schedule-sync/state-v1");fs.mkdirSync(dir,{recursive:true,mode:448});for(const name of ["shared-schedules-host.cjs","scheduler.cjs","queues.cjs","sync-state.cjs"]){if(typeof files[name]!=="string")throw Error("Missing schedule helper");const file=path.join(dir,name);if(fs.existsSync(file)&&fs.readFileSync(file,"utf8")===files[name])continue;const temp=file+"."+process.pid+".tmp";fs.writeFileSync(temp,files[name],{mode:384});fs.renameSync(temp,file);}});`;
+    const install = `const fs=require("node:fs"),path=require("node:path"),os=require("node:os");process.umask(63);let input="";process.stdin.on("data",c=>input+=c);process.stdin.on("end",()=>{const files=JSON.parse(input),dir=path.join(os.homedir(),".local/share/remote-codex/schedule-sync/state-v2");fs.mkdirSync(dir,{recursive:true,mode:448});for(const name of ["shared-schedules-host.cjs","scheduler.cjs","queues.cjs","sync-state.cjs"]){if(typeof files[name]!=="string")throw Error("Missing schedule helper");const file=path.join(dir,name);if(fs.existsSync(file)&&fs.readFileSync(file,"utf8")===files[name])continue;const temp=file+"."+process.pid+".tmp";fs.writeFileSync(temp,files[name],{mode:384});fs.renameSync(temp,file);}});`;
     const child = this.spawn(options, "node -e '" + install + "'");
     this.installing = child;
     await new Promise((resolve, reject) => {
@@ -77,7 +77,7 @@ class ScheduleBridge {
     if (this.generation !== generation) throw new Error('Schedule storage connection changed.');
     const file = options.folder !== defaultFolder ? path.posix.join(options.folder, 'schedules.sqlite') : null;
     const argument = file ? " '" + file.replace(/'/g, "'\\''") + "'" : '';
-    const process = this.spawn(options, 'exec node --no-warnings "$HOME/.local/share/remote-codex/schedule-sync/state-v1/shared-schedules-host.cjs"' + argument);
+    const process = this.spawn(options, 'exec node --no-warnings "$HOME/.local/share/remote-codex/schedule-sync/state-v2/shared-schedules-host.cjs"' + argument);
     this.child = process;
     let buffer = '', stderr = '';
     const decoder = new StringDecoder('utf8');
@@ -324,13 +324,15 @@ class SharedSchedules {
   }
   async runNow(id, machine) {
     const key = this.key, local = this.store.tasks.find(task => task.id === id);
+    const current = this.state.tasks.find(task => task.id === (local?.sharedId ?? id)) || local;
+    const expectedRun = current?.repeatHours ? { expectedRun: current.completedRuns || 0 } : {};
     if (local?.sharedConflict) throw new Error(local.sharedConflict);
     if (local?.sharedTo && local.sharedTo !== key) throw new Error('Connect to this message’s schedule server first.');
     await this.online();
     if (local?.sharedTo && !local.sharedImported) await this.migrate(id);
     if (this.key !== key || this.machine() !== machine) throw new Error('Schedule connection changed. Try again.');
     id = this.acceptedId(id);
-    await this.bridge.call('run-now', { id, machine });
+    await this.bridge.call('run-now', { id, machine, ...expectedRun });
     this.retry.delete(id);
     await this.refresh().catch(error => this.failed(error));
   }
@@ -513,6 +515,7 @@ class SharedSchedules {
             receipt = { id: task.id, token: claim.token, threadId: task.threadId, machine, status: 'unconfirmed', server: this.key };
             this.log('schedule.delivery.unconfirmed', { threadId: task.threadId, error: error.message });
           }
+          if (claim.task.repeatHours) receipt.occurrence = claim.task.delivery.occurrence;
           this.state.receipts.push(receipt); this.save();
           if (receipt.status === 'sent') this.receiptChecks.set(receipt.token, { session, machine, nextAt: this.bridge.now() + historyRecoveryMs });
           await this.flushReceipts();

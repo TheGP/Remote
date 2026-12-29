@@ -137,22 +137,24 @@ async function createConversationMcp(connection, conversations, directory, { con
       if (histories.size > 128) histories.delete(histories.keys().next().value);
     }
     const version = histories.get(args.id);
+    const zcodeSession = page.zcodeSession || connection.connections?.get('zcode')?.session;
     const checkVisible = thread => {
       check();
       if (histories.get(args.id) !== version || version.nativeId !== nativeId()) throw new Error('Conversation changed. Restart this read without a cursor.');
       if (!thread || thread.id !== args.id || archived(thread) || !visible([thread]).length) throw new Error('Conversation unavailable. Search for it again.');
+      if (thread.provider === 'zcode' && zcodeSession) {
+        const agent = connection.connections.get('zcode');
+        if (!agent?.ready || agent.session !== zcodeSession) throw new Error('Conversation changed. Restart this read without a cursor.');
+      }
       if (args.cursor && page.path !== thread.path) throw new Error('Conversation changed. Restart this read without a cursor.');
     };
     let snapshot = args.cursor && cachedPage?.token === args.cursor ? cachedPage : null;
     if (snapshot) cachedPage = null;
     // ZCode subscriptions invalidate the cached fragment on history changes.
-    const zcode = connection.connections?.get('zcode');
-    if (snapshot?.zcodeSession && (!zcode?.ready || snapshot.zcodeSession !== zcode.session)) snapshot = null;
-    const thread = snapshot?.zcodeSession ? snapshot.thread : await readThread(args.id);
+    const thread = snapshot && page.zcodeSession && page.epoch != null ? snapshot.thread : await readThread(args.id);
     checkVisible(thread);
     if (args.cursor && page.epoch !== thread.historyEpoch) throw new Error('Conversation changed. Restart this read without a cursor.');
     if (!snapshot) {
-      const zcodeSession = thread.provider === 'zcode' && thread.historyEpoch != null && zcode?.session;
       const result = await connection.call('thread/turns/list', { threadId: args.id, limit: 10, sortDirection: 'desc', itemsView: 'full',
         cursor: page.cursor ?? null, ...(thread.provider === 'claude' && { readOnly: true }) });
       checkVisible(thread);
@@ -161,7 +163,7 @@ async function createConversationMcp(connection, conversations, directory, { con
       const text = body && page.separate ? body + '\n\n' : body;
       const digest = text.length > pageCharacters || page.digest ? createHash('sha256').update(text).digest('hex') : null;
       if (page.digest && page.digest !== digest) throw new Error('Conversation changed. Restart this read without a cursor.');
-      snapshot = { thread, zcodeSession, text, digest, older: result.nextCursor, epoch: result.historyEpoch };
+      snapshot = { thread, text, digest, older: result.nextCursor, epoch: result.historyEpoch };
     } else if ((thread.provider || 'codex') === 'codex' && connection.machine === 'access:local' && thread.path) {
       const stat = await fs.promises.stat(thread.path).catch(() => null);
       if (!stat?.isFile()) throw new Error('Conversation unavailable. Search for it again.');
@@ -171,8 +173,9 @@ async function createConversationMcp(connection, conversations, directory, { con
     const end = page.end ?? text.length;
     let start = Math.max(0, end - pageCharacters);
     if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
-    const nextCursor = start ? next({ history: version, path: thread.path, epoch, cursor: page.cursor, separate: page.separate, end: start, digest })
-      : older ? next({ history: version, path: thread.path, epoch, cursor: older, separate: page.separate || Boolean(text) }) : null;
+    const position = { history: version, path: thread.path, epoch, zcodeSession: thread.provider === 'zcode' && zcodeSession };
+    const nextCursor = start ? next({ ...position, cursor: page.cursor, separate: page.separate, end: start, digest })
+      : older ? next({ ...position, cursor: older, separate: page.separate || Boolean(text) }) : null;
     // Keep just the next split page. Interleaved or oversized reads use the digest-checked fallback.
     if (start && text.length <= maxCachedCharacters) cachedPage = { ...snapshot, token: nextCursor };
     const notice = !text && !args.cursor && !nextCursor ? 'No message text is available from this provider. Open the chat in Remote Codex to load its history, then retry.' : undefined;

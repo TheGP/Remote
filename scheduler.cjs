@@ -6,7 +6,23 @@ const { validateQueue } = require('./queues.cjs');
 const statuses = new Set(['pending', 'sending', 'sent', 'cancelled', 'unconfirmed']);
 const scheduleDraftConflict = 'SCHEDULE_DRAFT_CONFLICT';
 
-const scheduleRequestHash = message => createHash('sha256').update(JSON.stringify([message.input, message.turnSettings])).digest('hex');
+const validHours = hours => Number.isInteger(hours) && (hours >= 1 && hours <= 24 || [48, 72, 96, 120, 144, 168].includes(hours));
+function validateRepeatHours(hours = 0) {
+  if (hours !== 0 && !validHours(hours)) throw new Error('Choose a repeat interval from one hour to seven days.');
+  return hours;
+}
+function nextScheduledRun(task, now) {
+  const interval = validateRepeatHours(task.repeatHours) * 3600000;
+  // Send now preserves the original cadence. Skip missed slots after sleep.
+  const anchor = Date.parse(task.repeatAt || task.runAt);
+  const skips = Math.max(0, Math.floor((now - anchor) / interval) + 1);
+  return { status: 'pending', runAt: new Date(anchor + skips * interval).toISOString(), repeatAt: null, error: null, retryAt: null };
+}
+function scheduleRequestHash(message) {
+  const fields = [message.input, message.turnSettings];
+  if (message.repeatHours) fields.push(message.repeatHours);
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
 function scheduleDraftSource(message) {
   const draftId = message?.draftId;
   return typeof draftId === 'string' && draftId.length > 0 && draftId.length <= 200
@@ -20,7 +36,8 @@ function retainScheduleIdentity(task, message = task.message) {
   return task;
 }
 function validateScheduledMessage(message, hours) {
-  if (!Number.isInteger(hours) || !(hours >= 1 && hours <= 24 || [48, 72, 96, 120, 144, 168].includes(hours))) throw new Error('Choose a delay from one hour to seven days.');
+  if (!validHours(hours)) throw new Error('Choose a delay from one hour to seven days.');
+  validateRepeatHours(message?.repeatHours);
   validateQueue({ key: message?.machine + ':' + message?.thread?.id, machine: message?.machine, thread: message?.thread, messages: [message] });
   if (!message.input.length || message.review || !['default', 'plan'].includes(message.mode) || !message.turnSettings || message.turnSettings.threadId !== message.thread.id) throw new Error('Invalid scheduled message.');
 }
@@ -32,7 +49,7 @@ function checkScheduleRetry(task, message, requestHash = scheduleRequestHash(mes
     reason = `The original schedule was ${status}. An older version removed its message content, so the retry could not be verified.`;
   } else {
     const text = message.input.length === 1 && message.input[0]?.type === 'text' && message.input[0].text;
-    if (!task.requestHash && !task.message && typeof text === 'string' && task.prompt === text.trim()) return requestHash;
+    if (!message.repeatHours && !task.requestHash && !task.message && typeof text === 'string' && task.prompt === text.trim()) return requestHash;
   }
   throw Object.assign(new Error(`${reason} Your current changes were kept.`), { code: scheduleDraftConflict });
 }
@@ -45,7 +62,9 @@ class ScheduleStore {
     try {
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (data.version !== 1 || !Array.isArray(data.tasks) || data.tasks.some(task => !task || typeof task.id !== 'string' || typeof task.threadId !== 'string' || typeof task.prompt !== 'string' || !Number.isFinite(Date.parse(task.runAt)) || !statuses.has(task.status))) throw new Error('Invalid saved scheduled tasks.');
-      for (const task of data.tasks) if (task.message) {
+      for (const task of data.tasks) {
+        validateRepeatHours(task.repeatHours);
+        if (!task.message) continue;
         validateQueue({ key: task.machine + ':' + task.threadId, machine: task.machine, thread: task.message.thread, messages: [task.message] });
       }
       this.tasks = data.tasks;
@@ -83,14 +102,17 @@ class ScheduleStore {
   edit(id, patch, now = Date.now()) {
     const task = this.tasks.find(task => task.id === id);
     if (!task || task.status !== 'pending') throw new Error('This scheduled message is no longer pending.');
-    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some(key => !['text', 'runAt', 'skills'].includes(key)) || typeof patch.text !== 'string' || patch.text.length > 50000 || !patch.text.trim() && !task.message?.images?.length) throw new Error('Enter a message or keep an attachment.');
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some(key => !['text', 'runAt', 'skills', 'repeatHours'].includes(key)) || typeof patch.text !== 'string' || patch.text.length > 50000 || !patch.text.trim() && !task.message?.images?.length) throw new Error('Enter a message or keep an attachment.');
+    const repeatHours = validateRepeatHours(patch.repeatHours === undefined ? task.repeatHours : patch.repeatHours);
     const due = typeof patch.runAt === 'string' ? Date.parse(patch.runAt) : NaN;
     if (!Number.isFinite(due) || patch.runAt !== task.runAt && (due <= now || due > now + 366 * 86400000)) throw new Error('Choose a future time within one year.');
     const skills = patch.skills ?? task.message?.input.filter(part => part.type === 'skill') ?? [];
     if (!Array.isArray(skills) || skills.some(skill => skill?.type !== 'skill' || typeof skill.name !== 'string' || !skill.name || skill.name.length > 200 || typeof skill.path !== 'string' || !skill.path || skill.path.length > 4096 || skill.path.includes('\0'))) throw new Error('Invalid scheduled message skills.');
     const text = patch.text.trim();
     const message = task.message ? { ...task.message, text, input: [...(text ? [{ type: 'text', text, text_elements: [] }] : []), ...task.message.input.filter(part => part.type !== 'text' && part.type !== 'skill'), ...skills.map(({ type, name, path }) => ({ type, name, path }))] } : null;
-    return this.update(id, { prompt: text || `${message.images.length} image(s)`, message, runAt: new Date(due).toISOString(), error: null, retryAt: null });
+    if (message && patch.repeatHours !== undefined) message.repeatHours = repeatHours;
+    const repeatAt = repeatHours && task.runAt === patch.runAt ? task.repeatAt || null : null;
+    return this.update(id, { prompt: text || `${message.images.length} image(s)`, message, runAt: new Date(due).toISOString(), repeatHours, repeatAt, error: null, retryAt: null });
   }
 
   add(thread, args, sourceId, now = Date.now(), message = null, sharedTo = null) {
@@ -110,6 +132,7 @@ class ScheduleStore {
     }
     if (this.tasks.filter(task => task.status === 'pending').length >= 1000) throw new Error('Cancel pending tasks before scheduling more.');
     const task = { id: randomUUID(), threadId: thread.id, cwd: thread.cwd, title: thread.name || thread.preview || 'Conversation', prompt: args.prompt.trim(), runAt: new Date(due).toISOString(), createdAt: new Date(now).toISOString(), status: 'pending', machine: message?.machine || 'access:local', ...(message ? { message: structuredClone(message), requestHash } : {}), ...(sourceId ? { sourceId } : {}), ...(sharedTo ? { sharedTo } : {}) };
+    if (message?.repeatHours) task.repeatHours = validateRepeatHours(message.repeatHours);
     this.save([...this.tasks, task]);
     return structuredClone(task);
   }
@@ -141,7 +164,8 @@ class ScheduleStore {
     const task = this.tasks.find(task => task.id === id);
     if (task?.status !== 'pending') throw new Error('This scheduled message is no longer pending.');
     const runAt = Date.parse(task.runAt) <= now ? task.runAt : new Date(now).toISOString();
-    return this.update(id, { runAt, error: null, retryAt: null });
+    const early = task.repeatHours && runAt !== task.runAt;
+    return this.update(id, { runAt, ...(early && { repeatAt: task.repeatAt || task.runAt }), error: null, retryAt: null });
   }
 
 }
@@ -176,8 +200,11 @@ class Scheduler {
           this.store.update(task.id, { status: 'sending', error: null });
           this.changed();
           try {
-            const result = await this.connection.call('turn/start', saved.message ? { ...saved.message.turnSettings, threadId: task.threadId, input: saved.message.input } : { threadId: task.threadId, input: [{ type: 'text', text: task.prompt }] });
-            this.store.update(task.id, { status: 'sent', message: null, turnId: result.turn.id, sentAt: new Date().toISOString() });
+            const result = await this.connection.call('turn/start', saved.message ? { ...saved.message.turnSettings, threadId: task.threadId, input: saved.message.input } : { threadId: task.threadId, input: [{ type: 'text', text: saved.prompt }] });
+            if (!result.turn?.id) throw new Error('Agent did not confirm a turn identity.');
+            const sentAt = new Date().toISOString();
+            const next = saved.repeatHours ? nextScheduledRun(saved, Math.max(now, Date.parse(sentAt))) : { status: 'sent', message: null };
+            this.store.update(task.id, { ...next, turnId: result.turn.id, sentAt });
           } catch (error) {
             this.store.update(task.id, { status: 'unconfirmed', error: `Delivery was not confirmed: ${error.message} Check chat history before rescheduling.` });
           }
@@ -215,4 +242,4 @@ async function createSchedulerMcp({ store, context, changed = () => {} }) {
   });
 }
 
-module.exports = { ScheduleStore, Scheduler, createSchedulerMcp, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity, validateScheduledMessage };
+module.exports = { ScheduleStore, Scheduler, createSchedulerMcp, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity, validateScheduledMessage, validateRepeatHours, nextScheduledRun };

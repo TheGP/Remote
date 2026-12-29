@@ -366,13 +366,14 @@ class ConversationSync {
   }
   threadValue(key, pending) {
     const received = this.receivedEntry(key)?.value;
-    if (!pending || received === null) return received;
+    if (!pending) return received;
+    const writes = pending.kind === 'threadName' ? this.state.pending.findLast(op => op.kind === 'thread' && op.key === key) : pending;
+    if (received === null && !writes?.restore) return null;
     if (pending.kind !== 'threadName') return pending.value;
-    const writes = this.state.pending.findLast(op => op.kind === 'thread' && op.key === key);
     const value = writes ? writes.value : received ?? (pending.value.id ? pending.value : undefined);
     return value && { ...value, name: pending.value.name };
   }
-  capture(kind, machine, id, value, seed = false, observedTurn, stale = false, { localShortcutMove = false, removedWorkflowIds = [], operationId, observedThread = false, localThread } = {}) {
+  capture(kind, machine, id, value, seed = false, observedTurn, stale = false, { localShortcutMove = false, removedWorkflowIds = [], operationId, observedThread = false, localThread, restore = false } = {}) {
     this.checkOpen();
     if (!this.canCapture()) return;
     this.load();
@@ -385,6 +386,8 @@ class ConversationSync {
     if (previous && !stale && kind === 'draft' && value?.inheritEffort === true && sameSharedValue(kind, previous.value, value)) return;
     const op = { kind, machine, id, key, opId: operationId || randomUUID(), base: previous ? null : current?.revision || 0, value: structuredClone(sharedValue(kind, value)), seed, ...(observedTurn ? { observedTurn } : {}) };
     if (kind === 'threadName') localThread ||= previous?.localThread;
+    if (restore) op.restore = true;
+    if (kind === 'thread' && value === null && !known && previous) op.archivedThread = this.threadValue(key, previous) ?? previous.archivedThread;
     if (localThread) op.localThread = localThread;
     if (observedThread) op.observedThreadRevision = known?.revision || 0;
     if (observedThread && previous?.staleThreadName !== undefined && previous.value.name === value.name) op.staleThreadName = previous.staleThreadName;
@@ -395,7 +398,8 @@ class ConversationSync {
       if (removed.size) op.removedWorkflowIds = [...removed];
     }
     if (localShortcutMove) op.localShortcutMove = true;
-    if (previous && (!previous.sent || previous.error) && (previous.kind === kind || kind === 'thread' && value === null)) {
+    const archiveAfterRename = kind === 'thread' && value === null && previous?.kind === 'threadName' && !previous.error && !this.awaitingThreadCatalog(previous);
+    if (previous && !archiveAfterRename && (!previous.restore || value === null) && (!previous.sent || previous.error) && (previous.kind === kind || kind === 'thread' && value === null)) {
       op.base = previous.base; if (previous.parent) op.parent = previous.parent;
       pending[pending.indexOf(previous)] = op;
     } else { if (previous) op.parent = previous.opId; pending.push(op); }
@@ -507,6 +511,9 @@ class ConversationSync {
     }
     if (entry.kind === 'thread') {
       const previous = this.receivedEntry(entry.key);
+      // Keep the last local title and project for chats archived on another computer.
+      const archivedThread = previous?.value ?? previous?.archivedThread;
+      if (entry.value === null && archivedThread) entry.archivedThread ??= archivedThread;
       if (previous && entry.revision > previous.revision) {
         for (const op of state.pending) {
           if (op.key === entry.key && canAdvanceThread(op, previous, entry)) advanceThread(op, previous.value, entry);
@@ -520,7 +527,9 @@ class ConversationSync {
       }
     }
     if (entry.kind === 'thread' && entry.value === null) {
-      state.pending = state.pending.filter(op => op.key !== entry.key);
+      if (!state.pending.some(op => op.key === entry.key && op.restore && op.base === entry.revision)) {
+        state.pending = state.pending.filter(op => op.key !== entry.key);
+      }
       delete state.conflicts[entry.key];
     }
     const pending = state.pending.some(op => op.key === entry.key);

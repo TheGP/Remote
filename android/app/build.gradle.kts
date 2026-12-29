@@ -45,7 +45,7 @@ val rendererRoot = rootProject.projectDir.parentFile
 val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
     into(layout.buildDirectory.dir("generated/renderer"))
     from(rendererRoot) {
-        include("index.html", "style.css", "renderer.js", "path-mapping.js", "title-icons.js", "workflow-rules.js", "assets/completion.wav",
+        include("index.html", "style.css", "renderer.js", "path-mapping.js", "title-icons.js", "workflow-rules.js", "handoff.js", "assets/completion.wav",
             "node_modules/marked/lib/marked.umd.js", "node_modules/dompurify/dist/purify.min.js")
         filesMatching("index.html") {
             filter { line: String ->

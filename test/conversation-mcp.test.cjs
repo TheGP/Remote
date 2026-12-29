@@ -271,6 +271,29 @@ test('ZCode transcript cursors reject a changed log epoch for older turns and ca
   assert.equal(reads, 2, 'Reject stale cursors before fetching older turns');
 });
 
+test('ZCode reconnect invalidates older-turn cursors even when the log epoch is unchanged', async t => {
+  const { call, connection } = await fixture(t);
+  const agent = { ready: true, session: {} };
+  connection.connections = new Map([['zcode', agent]]);
+  const read = cursor => call('read_conversation', { id: 'chat', cursor });
+  let text = 'Original', reads = 0;
+  connection.call = async (method, params) => {
+    if (method === 'thread/read') return { thread: { id: 'chat', provider: 'zcode', historyEpoch: 'one' } };
+    reads++;
+    if (params.cursor) agent.session = {}; // Reconnect during the older-turn request.
+    return { data: [{ items: [{ type: 'agentMessage', text }] }], historyEpoch: 'one', nextCursor: '42' };
+  };
+  const first = await read();
+  agent.session = {};
+  text = 'Replacement';
+  await assert.rejects(read(first.nextCursor), /changed/);
+  assert.equal(reads, 1);
+  const replacement = await read();
+  assert.equal(replacement.transcript, 'Assistant: Replacement');
+  await assert.rejects(read(replacement.nextCursor), /changed/);
+  assert.equal(reads, 3);
+});
+
 test('subscribed ZCode fragments reuse metadata until a history change or reconnect', async t => {
   const { call, connection, conversations, mcp } = await fixture(t);
   const pool = new AgentPool();

@@ -54,7 +54,7 @@ function draftProject({ id, value }) {
 
 function draftPatch(value, images) {
   const patch = { text: value.text, images };
-  for (const field of ['hours', 'model', 'effort', 'mode', 'access', 'runAt']) if (value[field] !== undefined) patch[field] = value[field];
+  for (const field of ['hours', 'repeatHours', 'model', 'effort', 'mode', 'access', 'runAt']) if (value[field] !== undefined) patch[field] = value[field];
   if (value.target.kind === 'composer') {
     patch.explicitDefault = value.explicitDefault === true;
     patch.inheritEffort = value.inheritEffort === true;
@@ -272,6 +272,9 @@ class ConversationState {
   threadObservation() {
     return { baseline: this.sync.threadMetadataClock, writes: new Map() };
   }
+  archived(key) {
+    return this.sync.receivedEntry(key)?.value === null && !this.sync.state.pending.some(op => op.key === key && op.restore);
+  }
   captureThread(thread, archived, observed, { readOnly = false } = {}) {
     if (!this.shared.enabled || !thread?.id) return thread;
     const catalogOnly = thread.remoteOnly || thread.catalogOnly;
@@ -281,8 +284,9 @@ class ConversationState {
     this.sync.load();
     const key = stateKey('thread', this.machine(), thread.id), pending = this.sync.state.pending.findLast(op => op.key === key);
     const entry = this.sync.receivedEntry(key), previous = entry?.value;
-    if (previous === null || pending?.value === null) return thread;
+    if (pending?.value === null) return thread;
     const latest = this.sync.threadValue(key, pending);
+    if (previous === null) return latest ? this.listedThreadMetadata(thread, latest) : thread;
     if (catalogOnly) return latest ? this.listedThreadMetadata(thread, latest) : thread;
     thread = this.history.decorate(thread);
     const awaitingCatalog = pending?.kind === 'threadName' && !latest;
@@ -326,7 +330,7 @@ class ConversationState {
       this.history.observe(thread);
       return newerCatalogMetadata(thread, savedName ? { ...previous, name: savedName } : previous);
     }
-    const value = { id: thread.id, name: thread.name || null, preview: (thread.preview || '').slice(0, 500), createdAt: thread.createdAt || 0, updatedAt: thread.updatedAt || 0, provider: thread.provider || agentTarget(thread.id, 'thread').provider, ...(project !== undefined && { project }) };
+    const value = this.threadMetadata(thread, project);
     const cwd = thread.cwd || (latest?.project === project && pending?.localThread?.cwd);
     const localThread = pending?.localThread?.moved ? pending.localThread
       : !previous && cwd && !thread.sharedProject ? { cwd } : undefined;
@@ -356,8 +360,9 @@ class ConversationState {
     for (const op of this.sync.state.pending) {
       if (op.machine !== machine || (op.kind !== 'thread' && op.kind !== 'threadName')) continue;
       const received = this.sync.receivedEntry(op.key);
-      if (received && (!op.localThread?.moved || received.value === null)) {
-        if (received.value && op.kind === 'threadName') rows.set(op.id, { ...received, value: { ...received.value, name: op.value.name } });
+      if (received && !op.restore && (!op.localThread?.moved || received.value === null)) {
+        const row = rows.get(op.id) || received;
+        if (row.value && op.kind === 'threadName') rows.set(op.id, { ...row, value: { ...row.value, name: op.value.name } });
         continue;
       }
       if (!op.value?.id) {
@@ -367,7 +372,7 @@ class ConversationState {
       const project = op.value.project && this.sync.mergedProject(machine, op.value.project);
       const redirected = project !== op.value.project;
       const value = redirected ? { ...op.value, project } : op.value;
-      rows.set(op.id, { kind: 'thread', machine, id: op.id, value, manualName: received?.manualName, revision: op.opId, cwd: redirected ? undefined : op.localThread?.cwd });
+      rows.set(op.id, { kind: 'thread', machine, id: op.id, value, manualName: received?.manualName || received?.archivedThread?.manualName, revision: op.opId, cwd: redirected ? undefined : op.localThread?.cwd });
     }
     if (!rows.size) return entries;
     return entries.filter(entry => entry.kind !== 'thread' || entry.machine !== machine || !rows.has(entry.id)).concat([...rows.values()]);
@@ -378,7 +383,7 @@ class ConversationState {
       this.sync.load();
       data = data.filter(thread => {
         const key = stateKey('thread', this.machine(), thread.id);
-        return this.sync.receivedEntry(key)?.value !== null && (!readOnly || this.sync.state.pending.findLast(op => op.key === key)?.value !== null);
+        return !this.archived(key) && (!readOnly || this.sync.state.pending.findLast(op => op.key === key)?.value !== null);
       });
     } catch (error) {
       if (this.shared.enabled) throw error;
@@ -474,7 +479,7 @@ class ConversationState {
     // Keep the original read baseline and advance it only for writes from this cursor chain.
     const metadataWrites = new Map(previous?.metadataWrites);
     const observed = baseline === undefined ? null : { baseline, writes: metadataWrites };
-    const visibleId = id => !archived.has(id) && (this.sync.namespace !== namespace || this.sync.receivedEntry(stateKey('thread', machine, id))?.value !== null);
+    const visibleId = id => !archived.has(id) && (this.sync.namespace !== namespace || !this.archived(stateKey('thread', machine, id)));
     const visible = thread => visibleId(thread.id);
     const catalogRows = new Map((previous?.catalog || catalog).map(thread => [thread.id, thread]));
     const nativeSort = previous ? previous.nativeSort : manual && ids.every(id => !visibleId(id) || catalogRows.has(id)) ? 'created_at' : params.sortKey;
@@ -595,6 +600,29 @@ class ConversationState {
     const rows = listed(data), changed = listed(updates), errors = [...state.errors.values()];
     return { data: rows, updates: changed, nextCursor, providers: [...state.providers], ...(errors.length ? { errors, ...(!previous && !rows.length && !changed.length && !state.providers.size ? { failed: true } : {}) } : {}) };
   }
+  threadMetadata(thread, project) {
+    return { id: thread.id, name: thread.name || null, preview: (thread.preview || '').slice(0, 500), createdAt: thread.createdAt || 0, updatedAt: thread.updatedAt || 0, provider: thread.provider || agentTarget(thread.id, 'thread').provider, ...(project !== undefined && { project }) };
+  }
+  archivedThread(id) {
+    this.sync.load();
+    const key = stateKey('thread', this.machine(), id);
+    const entry = this.sync.receivedEntry(key);
+    return entry ? entry.archivedThread ?? entry.value : this.sync.state.pending.findLast(op => op.key === key)?.archivedThread;
+  }
+  restore(thread) {
+    const machine = this.machine(), key = stateKey('thread', machine, thread.id);
+    this.sync.load();
+    const pending = this.sync.state.pending.findLast(op => op.key === key);
+    if (pending?.value === null || this.sync.receivedEntry(key)?.value === null) {
+      const saved = this.archivedThread(thread.id);
+      const project = saved?.project !== undefined || !thread.projectId ? saved?.project : this.projectId(thread.projectId);
+      const value = this.threadMetadata(saved ? { ...thread, ...saved, id: thread.id } : thread, project);
+      this.sync.capture('thread', machine, thread.id, value, false, undefined, false, { restore: true });
+    }
+    this.preferences.archiveThread(machine, thread.id, false);
+    this.listCatalog = null;
+    this.changed();
+  }
   archive(id) {
     const machine = this.machine();
     this.preferences.archiveThread(machine, id);
@@ -647,7 +675,7 @@ class ConversationState {
     if (!value) return record;
     const project = value.project && this.sync.mergedProject(machine, value.project);
     // An ordinary unsynced chat keeps its native workspace.
-    return pending.localThread?.moved || project !== value.project ? { ...value, project } : record;
+    return record === null || pending.localThread?.moved || project !== value.project ? { ...value, project } : record;
   }
   threadBinding(threadId) {
     const record = this.threadRecord(threadId);
@@ -810,7 +838,7 @@ class ConversationState {
         for (const entry of entries) {
           if (entry.kind === 'draft') continue;
           if (entry.kind === 'messagePin' && entry.value === null && this.sync.state.entries[entry.key]?.revision === entry.revision && !this.sync.state.applyErrors?.[entry.key]) continue;
-          const batched = entry.kind === 'thread' && entry.value === null || ['note', 'finished', 'messagePin', 'shortcuts', 'unread', 'completion'].includes(entry.kind);
+          const batched = entry.kind === 'thread' && (entry.value === null || this.sync.state.entries[entry.key]?.value === null) || ['note', 'finished', 'messagePin', 'shortcuts', 'unread', 'completion'].includes(entry.kind);
           const count = commits.length;
           apply(entry, { preferences, ...(batched && { commits }) });
           if (commits.length > count && isDeepStrictEqual(savedPreference(entry, original), savedPreference(entry, preferences.read()))) commits.pop().commit();
@@ -849,8 +877,8 @@ class ConversationState {
   }
   apply(entry, { preferences = this.preferences, draftTargets, draftIndexError, pinSourceLookup } = {}) {
     const { kind, machine, id, value } = entry;
-    if (kind === 'thread' && value === null) {
-      preferences.archiveThread(machine, id);
+    if (kind === 'thread') {
+      if (value === null || this.sync.state.entries[entry.key]?.value === null) preferences.archiveThread(machine, id, value === null);
     } else if (kind === 'pin') {
       if (machine === this.machine()) this.pins.set(this.options(), id, Boolean(value), 'sync');
     } else if (kind === 'note') {
@@ -915,6 +943,7 @@ class ConversationState {
     if (project && !binding) return false;
     const target = this.mappedDraftTarget(value.target, binding), patch = draftPatch(value, images);
     const saved = this.drafts.metadata(target);
+    if (saved?.repeatHours && patch.repeatHours === undefined) patch.repeatHours = 0;
     if (saved && isDeepStrictEqual(saved.target, target) && Object.entries(patch).every(([field, value]) => field === 'images' || isDeepStrictEqual(saved[field], value))) {
       try {
         const existing = this.drafts.readImages(target, saved.images).map(({ name, url }) => ({ name, url }));
@@ -992,7 +1021,7 @@ class ConversationState {
     if (uploadHistoryNow) this.history.requestSync();
     for (const [machine, ids] of Object.entries(this.preferences.read().archivedThreads || {})) for (const id of ids) {
       const key = stateKey('thread', machine, id), pending = this.sync.state.pending.findLast(op => op.key === key);
-      if (pending?.value === null || !pending && this.sync.receivedEntry(key)?.value === null) continue;
+      if (pending?.value === null || pending?.restore || !pending && this.sync.receivedEntry(key)?.value === null) continue;
       this.sync.capture('thread', machine, id, null);
     }
     if (!this.connection.ready && !this.sync.state.seeded) { this.sync.retryShortcutMove(); return; }
