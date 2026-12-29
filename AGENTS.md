@@ -1,3 +1,4 @@
+After substantial changes on the owner's Mac, build and install locally once the relevant tests pass.
 For macOS builds and updates, use `npm run package:mac` and `npm run install:mac`.
 Use the fixed `dist/Remote Codex-darwin-x64` output; never create per-feature build or backup folders.
 The installer keeps one compressed rollback archive and protects files used by running apps.

@@ -68,32 +68,76 @@ test('conversation MCP credentials stay local and each endpoint closes when its 
   for (const adapter of adapters.values()) assert.equal(adapter.conversationMcp, remote);
 });
 
-test('SSH recovery shares a fresh shortcut tunnel after a disconnect', async t => {
+test('SSH shortcuts register on failed startup and retry with shared backoff without restarting agents', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
   const { createConversationMcp } = require('../conversation-mcp.cjs');
   const { pool, adapters } = fixture(t);
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shortcut-recovery-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const options = { mode: 'ssh' };
   const tunnels = [];
+  const first = Promise.withResolvers();
   await pool.connect(options, () => createConversationMcp(pool, {}, home, {
     options, confirmShortcut: () => false,
     async openTunnel(options, tools, fail) {
-      const tunnel = { fail, close() { this.closed = true; } };
+      const tunnel = { id: options.tunnelId, generation: options.generation, fail, close() { this.closed = true; } };
       tunnels.push(tunnel);
+      if (tunnels.length === 1) await first.promise;
+      if (tunnels.length <= 2) throw new Error('Unavailable');
       return tunnel;
     }
   }));
-  assert.equal(tunnels.length, 1);
-  tunnels[0].fail();
-  assert.equal(pool.conversationMcp.remoteFailed, true);
-  for (const adapter of adapters.values()) adapter.disconnect();
-  await pool.recover();
-  assert.equal(tunnels.length, 2);
+  const command = adapters.get('codex').conversationMcp;
+  assert.equal(command.command, 'node', 'Agent startup must not wait for SSH forwarding');
+  assert.ok(command.args[1].includes(tunnels[0].id));
+  first.resolve();
+  await pool.conversationMcp.recoverRemote();
+  for (const delay of [15000, 30000]) {
+    const count = tunnels.length;
+    assert.equal(pool.conversationMcp.remoteFailed, true);
+    t.mock.timers.tick(delay - 1);
+    await pool.recover();
+    assert.equal(tunnels.length, count);
+    t.mock.timers.tick(1);
+    await Promise.all([pool.recover(), pool.recover()]);
+    await new Promise(resolve => setImmediate(resolve)); // Settle the background attempt before advancing the clock.
+    assert.equal(tunnels.length, count + 1);
+  }
   assert.equal(pool.conversationMcp.remoteFailed, false);
-  for (const adapter of adapters.values()) assert.equal(await adapter.conversationMcp, tunnels[1]);
+  for (const adapter of adapters.values()) {
+    assert.equal(adapter.disconnects, 0);
+    assert.equal(await adapter.conversationMcp, command);
+  }
+  tunnels[2].fail();
+  for (const adapter of adapters.values()) adapter.disconnect();
+  t.mock.timers.tick(15000);
+  await pool.recover();
+  for (const adapter of adapters.values()) assert.equal(await adapter.conversationMcp, command);
+  tunnels[2].fail();
+  assert.equal(pool.conversationMcp.remoteFailed, false);
+  assert.deepEqual(tunnels.map(t => t.generation), [1, 2, 3, 4]);
+  assert.ok(tunnels.every(t => t.id === tunnels[0].id));
   pool.disconnect();
   await Promise.resolve();
-  assert.ok(tunnels[1].closed);
+  assert.ok(tunnels[3].closed);
+});
+
+test('agent recovery notifies the UI while the shortcut tunnel is still reconnecting', async t => {
+  const { pool, adapters } = fixture(t);
+  const tunnel = Promise.withResolvers(), updates = [];
+  let started = false;
+  await pool.connect({ mode: 'ssh' }, async () => ({
+    remoteRetryDue: true,
+    recoverRemote() { started = true; return tunnel.promise; },
+    close() { tunnel.resolve(); }
+  }));
+  pool.on('notification', event => { if (event.method === 'providers/updated') updates.push(event.params.reconnected); });
+  adapters.get('sample').disconnect();
+  const recovery = pool.recover();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(started);
+  assert.deepEqual(updates, [['sample']]);
+  assert.deepEqual(await recovery, { reused: true, reconnected: ['sample'] });
 });
 
 test('parallel agents share a machine while models, chats, history and turns retain their owner', async t => {

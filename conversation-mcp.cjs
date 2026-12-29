@@ -2,7 +2,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { shortcutTools } = require('./shortcut-mcp.cjs');
-const { openShortcutTunnel } = require('./shortcut-tunnel.cjs');
+const { openShortcutTunnel, shortcutCommand } = require('./shortcut-tunnel.cjs');
 const { createLocalMcp } = require('./local-mcp.cjs');
 const { rawThreadTitle, titleWithIcons } = require('./title-icons.js');
 
@@ -145,28 +145,34 @@ async function createConversationMcp(connection, conversations, directory, { con
     };
     let snapshot = args.cursor && cachedPage?.token === args.cursor ? cachedPage : null;
     if (snapshot) cachedPage = null;
-    const thread = snapshot?.thread.provider === 'zcode' ? snapshot.thread : await readThread(args.id);
+    // ZCode subscriptions invalidate the cached fragment on history changes.
+    const zcode = connection.connections?.get('zcode');
+    if (snapshot?.zcodeSession && (!zcode?.ready || snapshot.zcodeSession !== zcode.session)) snapshot = null;
+    const thread = snapshot?.zcodeSession ? snapshot.thread : await readThread(args.id);
     checkVisible(thread);
+    if (args.cursor && page.epoch !== thread.historyEpoch) throw new Error('Conversation changed. Restart this read without a cursor.');
     if (!snapshot) {
+      const zcodeSession = thread.provider === 'zcode' && thread.historyEpoch != null && zcode?.session;
       const result = await connection.call('thread/turns/list', { threadId: args.id, limit: 10, sortDirection: 'desc', itemsView: 'full',
         cursor: page.cursor ?? null, ...(thread.provider === 'claude' && { readOnly: true }) });
       checkVisible(thread);
+      if ((thread.provider === 'zcode' || args.cursor) && thread.historyEpoch !== result.historyEpoch) throw new Error('Conversation changed. Restart this read without a cursor.');
       const body = transcript(result.data);
       const text = body && page.separate ? body + '\n\n' : body;
       const digest = text.length > pageCharacters || page.digest ? createHash('sha256').update(text).digest('hex') : null;
       if (page.digest && page.digest !== digest) throw new Error('Conversation changed. Restart this read without a cursor.');
-      snapshot = { thread, text, digest, older: result.nextCursor };
+      snapshot = { thread, zcodeSession, text, digest, older: result.nextCursor, epoch: result.historyEpoch };
     } else if ((thread.provider || 'codex') === 'codex' && connection.machine === 'access:local' && thread.path) {
       const stat = await fs.promises.stat(thread.path).catch(() => null);
       if (!stat?.isFile()) throw new Error('Conversation unavailable. Search for it again.');
       checkVisible(thread);
     }
-    const { text, digest, older } = snapshot;
+    const { text, digest, older, epoch } = snapshot;
     const end = page.end ?? text.length;
     let start = Math.max(0, end - pageCharacters);
     if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
-    const nextCursor = start ? next({ history: version, path: thread.path, cursor: page.cursor, separate: page.separate, end: start, digest })
-      : older ? next({ history: version, path: thread.path, cursor: older, separate: page.separate || Boolean(text) }) : null;
+    const nextCursor = start ? next({ history: version, path: thread.path, epoch, cursor: page.cursor, separate: page.separate, end: start, digest })
+      : older ? next({ history: version, path: thread.path, epoch, cursor: older, separate: page.separate || Boolean(text) }) : null;
     // Keep just the next split page. Interleaved or oversized reads use the digest-checked fallback.
     if (start && text.length <= maxCachedCharacters) cachedPage = { ...snapshot, token: nextCursor };
     const notice = !text && !args.cursor && !nextCursor ? 'No message text is available from this provider. Open the chat in Remote Codex to load its history, then retry.' : undefined;
@@ -185,20 +191,37 @@ async function createConversationMcp(connection, conversations, directory, { con
     fs.rmSync(temp, { force: true });
     throw error;
   }
-  let remote, remoteFailed = false;
-  function tunnelFailed() {
-    remoteFailed = true;
-    remote = undefined;
-    onTunnelError?.();
+  const tunnelId = randomUUID();
+  const command = shortcuts && options?.mode === 'ssh' && shortcutCommand(tunnelId, shortcuts.tools);
+  let remote, generation = 0, retryAt = 0, delay = 0;
+  function connectTunnel() {
+    if (!command || !mcp.server.listening || Date.now() < retryAt) return;
+    if (remote) return remote;
+    const attempt = ++generation;
+    const failed = () => {
+      if (remote !== pending) return;
+      remote = undefined;
+      delay = Math.min(delay * 2 || 15000, 300000);
+      retryAt = Date.now() + delay;
+      onTunnelError?.();
+    };
+    const pending = Promise.resolve().then(() => openTunnel({ ...options, tunnelId, generation: attempt }, shortcuts, failed))
+      .then(tunnel => {
+        if (!tunnel) failed();
+        else if (remote === pending) delay = retryAt = 0;
+        return tunnel;
+      }).catch(failed);
+    remote = pending;
+    return pending;
   }
   return { ...mcp, configPath, invalidate, invalidateProjectSearch() { projectRevision++; },
-    get remoteFailed() { return remoteFailed; },
+    get remoteFailed() { return Boolean(retryAt); },
+    get remoteRetryDue() { return retryAt > 0 && Date.now() >= retryAt && !remote; },
+    recoverRemote: connectTunnel,
     get remote() {
-      if (shortcuts && options?.mode === 'ssh' && mcp.server.listening) {
-        if (!remote && !connection.ready) remoteFailed = false;
-        remote ??= openTunnel(options, shortcuts, tunnelFailed).catch(tunnelFailed);
-      }
-      return remote;
+      if (!command) return;
+      connectTunnel();
+      return command;
     },
     close() {
       remote?.then(tunnel => tunnel?.close());

@@ -401,10 +401,16 @@ test('ZCode usage reads the selected provider without issuing a chat command', a
   const usage = f.requests.filter(request => request.method === 'remote-codex/usage');
   assert.equal(usage[0].params.modelSelection, null);
   assert.deepEqual(usage[1].params.modelSelection, { providerId: 'fixture', modelId: 'model-a', options: { reasoningLevel: 'high' } });
-  const result = await f.connection.call('account/rateLimitResetCredit/consume', { model: modelId('fixture', 'model-a'), creditId: 'weekly', idempotencyKey: 'attempt' });
+  const result = await f.connection.call('account/rateLimitResetCredit/consume', { model: modelId('fixture', 'model-a'), creditId: 'weekly', idempotencyKey: 'attempt', windowEnd: 1800000000 });
   assert.equal(result.outcome, 'reset');
   assert.deepEqual(f.requests.find(request => request.method === 'remote-codex/use-reset').params,
-    { modelSelection: usage[1].params.modelSelection, creditId: 'weekly', idempotencyKey: 'attempt' });
+    { modelSelection: usage[1].params.modelSelection, creditId: 'weekly', idempotencyKey: 'attempt', windowEnd: 1800000000 });
+  const reset = { model: modelId('fixture', 'model-a'), creditId: 'short', windowEnd: 1800000000 };
+  await f.connection.call('account/rateLimitResetCredit/prepare', reset);
+  assert.equal(f.requests.at(-1).params.prepareOnly, true);
+  await f.connection.call('account/rateLimitResetCredit/consume', { ...reset, ticket: 'checked' });
+  assert.equal(f.requests.at(-1).params.ticket, 'checked');
+  assert.equal(f.requests.at(-1).params.prepareOnly, undefined);
   assert.deepEqual(commands(f), []);
 });
 
@@ -452,6 +458,7 @@ test('ZCode limits the first history page and keeps older turns reachable', asyn
   const recent = await f.connection.call('thread/turns/list', { threadId: thread.id, limit: 1 });
   assert.ok(newest.turn.historyEpoch);
   assert.equal(newest.turn.historyEpoch, recent.historyEpoch);
+  assert.equal((await f.connection.call('thread/read', { threadId: thread.id })).thread.historyEpoch, recent.historyEpoch);
   assert.deepEqual(recent.data.map(turn => turn.id), [newest.turn.id]);
   assert.ok(recent.nextCursor);
   const older = await f.connection.call('thread/turns/list', { threadId: thread.id, cursor: recent.nextCursor, limit: 25 });
@@ -759,8 +766,10 @@ test('ZCode recovers sequence gaps from snapshots and reassembles fragmented UTF
   f.send({ action: 'gap' });
   await until(() => f.requests.some(request => request.method === 'v4/conversation/resync') || f.requests.filter(request => request.method === 'v4/conversation/subscribe' && request.params.topic === 'conversation/history-session').length > 1);
   await until(async () => (await f.connection.call('thread/read', { threadId: thread.id, includeTurns: false })).thread.name === 'Recovered after gap');
+  const changes = () => f.notifications.filter(event => event.method === 'thread/historyChanged' && event.params.threadId === thread.id);
+  assert.equal(changes().length, 1);
   f.send({ action: 'fragment' });
-  await new Promise(resolve => setTimeout(resolve, 25));
+  await until(() => changes().length === 2);
   const turns = await f.connection.call('thread/turns/list', { threadId: thread.id, limit: 50 });
   assert.ok(turns.data.flatMap(turn => turn.items).some(item => item.text === 'Recovered 世界🙂'));
 });
@@ -891,6 +900,19 @@ test('ZCode accepts native tool-output and subagent-summary streaming paths with
   assert.equal(f.requests.filter(request => request.method === 'v4/conversation/rowsRange').at(-1).params.limit, 1);
   assert.deepEqual((await f.connection.call('thread/items/read', { threadId: thread.id, turnId: 'other-turn', itemIds: [item.id] })).data, []);
   await assert.rejects(f.connection.call('thread/items/read', { threadId: thread.id, turnId: turn.id, itemIds: ['r:other:2'] }), /Invalid ZCode message identity/);
+});
+
+test('ZCode invalidates transcript fragments when the log epoch changes without new rows', () => {
+  const connection = new ZCodeConnection(), events = [];
+  connection.on('notification', ({ method, params }) => {
+    if (method === 'thread/historyChanged') events.push(params.threadId);
+  });
+  const previous = { sessionId: 'fixture', seq: 1, logEpoch: 'one', rows: { window: [] }, control: { phase: 'idle' } };
+  connection.project({ cwd: '/tmp' }, { ...previous, seq: 2 }, previous);
+  assert.equal(events.length, 0);
+  connection.project({ cwd: '/tmp' }, { ...previous, seq: 3, logEpoch: 'two' }, previous);
+  assert.equal(events.length, 1);
+  assert.match(events[0], /:fixture$/);
 });
 
 test('ZCode announces a corrected owner even if the turn ends in the same update', () => {

@@ -60,4 +60,4 @@ async function createLocalMcp(name, tools, call) {
   return { server, url: `http://127.0.0.1:${server.address().port}/mcp`, token };
 }
 
-module.exports = { createLocalMcp };
+module.exports = { createLocalMcp, protocols };

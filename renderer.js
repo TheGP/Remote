@@ -5083,7 +5083,7 @@ function pendingQueueRetry(queue) {
   return retry && retry.options === state.options && queue.messages.includes(retry.message) ? retry : null;
 }
 async function retryQueue(queue, message = queue.messages[0]) {
-  if (!message || message.pendingTurnId || !queue.messages.includes(message) || !queue.paused || pendingQueueRetry(queue) || queue.saving || queue.editing || queue.steering || queueLocked(queue) || state.dispatching.has(queue.key)) return;
+  if (workflows.get(queue.thread.id)?.queued || !message || message.pendingTurnId || !queue.messages.includes(message) || !queue.paused || pendingQueueRetry(queue) || queue.saving || queue.editing || queue.steering || queueLocked(queue) || state.dispatching.has(queue.key)) return;
   if (queue.machine !== accessKey() || queue.thread.id !== state.thread?.id) return;
   message.access = policy();
   trace('queue.retry', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length });
@@ -5168,7 +5168,7 @@ function renderQueue() {
     if (!message.workflowShortcut && label.disabled !== locked) label.disabled = locked;
     const disabled = Boolean(locked || !state.connected);
     for (const button of [edit, steer, remove]) if (button.disabled !== disabled) button.disabled = disabled;
-    const retryDisabled = disabled || Boolean(retry);
+    const retryDisabled = disabled || Boolean(retry || runningWorkflow);
     if (retryButton.disabled !== retryDisabled) retryButton.disabled = retryDisabled;
     const controls = [handle, label];
     if (!message.workflowShortcut) controls.push(edit);

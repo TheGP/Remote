@@ -3,14 +3,24 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 // Also shipped standalone to the SSH host.
-async function relay({ socketPath, url, token }) {
+async function relay(config) {
   const http = require('node:http');
   const lines = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let session;
+  const directory = config.tunnelId && require('node:os').homedir() + '/.remote-codex-mcp-' + config.tunnelId;
+  let session = directory && require('node:crypto').randomUUID();
   const disconnected = new AbortController();
   const pending = new Map();
   async function forward(line, signal) {
     if (signal.aborted) return;
+    let endpoint = config;
+    if (directory) {
+      const fs = require('node:fs/promises');
+      const latest = (await fs.readdir(directory)).filter(name => /^\d+\.json$/.test(name)).sort().at(-1);
+      if (!latest) throw new Error();
+      endpoint = JSON.parse(await fs.readFile(directory + '/' + latest, 'utf8'));
+      if (signal.aborted) return;
+    }
+    const { socketPath, url, token } = endpoint;
     const request = http.request(url, {
       socketPath, method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
       headers: { ...(session && { 'Mcp-Session-Id': session }), Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
@@ -34,12 +44,30 @@ async function relay({ socketPath, url, token }) {
       pending.get(message.params?.requestId)?.abort();
       continue;
     }
+    if (directory) {
+      if (message.id === undefined) continue;
+      // Discovery must work before the desktop tunnel is available.
+      let result;
+      if (message.method === 'initialize') result = {
+        protocolVersion: config.protocols.includes(message.params?.protocolVersion) ? message.params.protocolVersion : '2025-06-18',
+        capabilities: { tools: {} }, serverInfo: { name: 'remote_codex_shortcuts', version: '1.0.0' }
+      };
+      if (message.method === 'tools/list') result = { tools: config.tools };
+      if (message.method === 'ping') result = {};
+      if (result) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\n');
+        continue;
+      }
+    }
     const controller = new AbortController();
     if (message.id !== undefined) pending.set(message.id, controller);
     const approval = message.method === 'tools/call' && ['create_shortcut', 'update_shortcut'].includes(message.params?.name);
     const signal = approval ? AbortSignal.any([controller.signal, disconnected.signal]) : controller.signal;
     queue = queue.then(() => forward(line, signal)).catch(() => {
-      if (!signal.aborted) process.exit(1);
+      if (signal.aborted) return;
+      if (!directory) process.exit(1);
+      if (message.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id,
+        error: { code: -32000, message: 'Shortcut connection interrupted. Check your shortcuts before retrying.' } }) + '\n');
     }).finally(() => {
       if (pending.get(message.id) === controller) pending.delete(message.id);
     });

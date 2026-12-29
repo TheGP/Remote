@@ -1,11 +1,12 @@
 const { randomUUID } = require('node:crypto');
 
 const checkIntervalMs = 60000;
+const validFiveHourWindow = window => window?.windowDurationMins === 300 && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100;
 const fullWindowEnd = () => Date.now() / 1000 + 5 * 3600;
 const locationName = machine => machine === 'access:local' ? 'this computer' : machine.slice('access:'.length);
 
 function createUsageResets(connection, checkSender, confirm, preferences) {
-  let pending = false, checking, nextCheck = 0, lastAgent, lastModel;
+  let pending = false, checking, nextCheck = 0, lastSession, lastModel;
   const emptyUntil = new Map();
   const setting = machine => preferences.readForList().zcodeAutoReset?.[machine];
   async function configure(event, machine, enabled) {
@@ -23,6 +24,7 @@ function createUsageResets(connection, checkSender, confirm, preferences) {
     }
     preferences.setZCodeAutoReset(machine, { ...setting(machine), enabled });
     checking = null;
+    emptyUntil.clear();
     nextCheck = 0;
     return enabled;
   }
@@ -30,10 +32,10 @@ function createUsageResets(connection, checkSender, confirm, preferences) {
     checkSender(event);
     if (pending) throw new Error('A reset is already in progress.');
     if (!['codex', 'zcode'].includes(provider) || typeof creditId !== 'string' || !creditId.trim()) throw new Error('Invalid reset selection.');
-    const agent = connection.connectionFor(provider);
+    const agent = connection.connectionFor(provider), session = agent.session;
     const current = () => {
       checkSender(event);
-      if (machine !== connection.machine || agent !== connection.connectionFor(provider)) throw new Error('Connection changed. Reopen Usage.');
+      if (machine !== connection.machine || agent !== connection.connectionFor(provider) || agent.session !== session) throw new Error('Connection changed. Reopen Usage.');
     };
     current();
     const params = provider === 'zcode' ? { model } : {};
@@ -80,8 +82,13 @@ function createUsageResets(connection, checkSender, confirm, preferences) {
   async function check(snapshot, model) {
     const machine = connection.machine, agent = connection.connections.get('zcode');
     if (!agent?.ready) return;
-    if (lastAgent !== agent) { lastAgent = agent; lastModel = undefined; nextCheck = 0; emptyUntil.clear(); }
-    if (snapshot?.rateLimits?.primary) lastModel = model;
+    const session = agent.session;
+    if (lastSession !== session) { lastSession = session; checking = null; lastModel = undefined; nextCheck = 0; emptyUntil.clear(); }
+    if (snapshot?.rateLimits?.primary) {
+      lastModel = model;
+      const { resetScope, primary } = snapshot.rateLimits;
+      if (checking && resetScope && validFiveHourWindow(primary) && primary.usedPercent < 99) checking.recovered.add(resetScope);
+    }
     if (checking || pending || (!snapshot && Date.now() < nextCheck)) return;
     let previous = setting(machine);
     if (previous?.enabled !== true || snapshot && !snapshot.rateLimits?.primary) return;
@@ -91,33 +98,25 @@ function createUsageResets(connection, checkSender, confirm, preferences) {
       preferences.setZCodeAutoReset(machine, previous);
     }
     nextCheck = Date.now() + checkIntervalMs;
-    const request = {};
+    const request = { recovered: new Set() };
     checking = request;
-    const current = () => checking === request && connection.machine === machine && connection.connections.get('zcode') === agent && agent.ready && setting(machine)?.enabled === true;
+    const current = scope => checking === request && !request.recovered.has(scope) && connection.machine === machine && connection.connections.get('zcode') === agent && agent.session === session && agent.ready && setting(machine)?.enabled === true;
     const params = lastModel ? { model: lastModel } : {};
     const read = excludeResetCreditDetails => connection.call('account/rateLimits/read', { ...params, excludeResetCreditDetails }, undefined, { provider: 'zcode' });
-    const availableCard = (scope, cards) => {
-      if (!cards) return;
-      const credit = cards.availableCount > 0 && cards.credits?.filter(card => card.resetType === 'FIVE_HOUR' && card.status === 'available' && typeof card.id === 'string' && card.id && card.expiresAt > Date.now() / 1000)
-        .sort((a, b) => a.expiresAt - b.expiresAt)[0];
-      if (credit) emptyUntil.delete(scope);
-      else {
-        nextCheck = Date.now() + checkIntervalMs;
-        emptyUntil.set(scope, nextCheck);
-      }
-      return credit;
-    };
+    const availableCard = cards => cards?.availableCount > 0 && cards.credits?.filter(card => card.resetType === 'FIVE_HOUR' && card.status === 'available' && typeof card.id === 'string' && card.id && card.expiresAt > Date.now() / 1000)
+      .sort((a, b) => a.expiresAt - b.expiresAt)[0];
     const attempts = previous.attempts || {};
     const fallback = attempts['*'] > Date.now() / 1000 ? attempts['*'] : null;
     const attemptEnd = scope => Object.hasOwn(attempts, scope) ? attempts[scope] : fallback;
     const eligible = account => {
       const window = account?.rateLimits?.primary;
       const scope = account?.rateLimits?.resetScope;
-      if (!scope || window?.windowDurationMins !== 300 || !Number.isFinite(window.usedPercent) || window.usedPercent < 0 || window.usedPercent > 100) return false;
+      if (!scope || !validFiveHourWindow(window)) return false;
       const now = Date.now() / 1000;
       if (window.resetsAt != null && (!Number.isFinite(window.resetsAt) || window.resetsAt <= now)) return false;
       const end = attemptEnd(scope);
       const recovered = window.usedPercent < 99;
+      if (recovered) emptyUntil.delete(scope);
       if (recovered || end === 0) {
         // Older per-account records used zero for an unknown reset time.
         if (end != null) preferences.setZCodeAutoReset(machine, { ...previous, attempts: { ...attempts, [scope]: recovered ? null : fullWindowEnd() } });
@@ -129,21 +128,30 @@ function createUsageResets(connection, checkSender, confirm, preferences) {
       // A UI refresh may have started before a reset. Only a fresh read can rearm it.
       const refresh = !snapshot || (attemptEnd(snapshot.rateLimits.resetScope) != null && snapshot.rateLimits.primary.usedPercent < 99);
       const account = refresh ? await read(true) : snapshot;
-      if (!current() || (snapshot && account.rateLimits?.resetScope !== snapshot.rateLimits.resetScope) || !eligible(account)) return;
-      const scope = account.rateLimits.resetScope;
+      const scope = account?.rateLimits?.resetScope;
+      if (!current(scope) || (snapshot && scope !== snapshot.rateLimits.resetScope) || !eligible(account)) return;
       const cachedUntil = emptyUntil.get(scope);
-      if (snapshot?.rateLimitResetCredits) {
-        if (!availableCard(scope, snapshot.rateLimitResetCredits)) return;
-      } else if (cachedUntil > Date.now()) {
+      if (cachedUntil > Date.now() && !availableCard(snapshot?.rateLimitResetCredits)) {
         nextCheck = cachedUntil;
         return;
       }
       const fresh = await read(false);
-      if (!current() || fresh.rateLimits?.resetScope !== scope || !eligible(fresh)) return;
-      const credit = availableCard(scope, fresh.rateLimitResetCredits);
-      if (!credit) return;
+      if (!current(scope) || fresh.rateLimits?.resetScope !== scope || !eligible(fresh)) return;
+      if (!fresh.rateLimitResetCredits) return;
+      const credit = availableCard(fresh.rateLimitResetCredits);
+      if (!credit) {
+        nextCheck = Date.now() + checkIntervalMs;
+        emptyUntil.set(scope, nextCheck);
+        return;
+      }
+      emptyUntil.delete(scope);
+      const limits = fresh.rateLimits.primary.resetsAt == null ? account.rateLimits : fresh.rateLimits;
+      const windowEnd = limits.primary.resetsAt;
+      const prepared = await connection.call('account/rateLimitResetCredit/prepare', { ...params, creditId: credit.id, windowEnd }, undefined, { provider: 'zcode' });
+      if (!current(scope) || (windowEnd != null && windowEnd <= Date.now() / 1000)) return 'notSubmitted';
+      if (prepared.outcome !== 'prepared' || !prepared.ticket) return prepared.outcome === 'noCredit' ? 'noCredit' : 'notSubmitted';
       pending = true;
-      try { return await redeem(machine, 'zcode', params, credit, fresh.rateLimits); }
+      try { return await redeem(machine, 'zcode', { ...params, windowEnd, ticket: prepared.ticket }, credit, limits); }
       finally { pending = false; }
     } finally { if (checking === request) checking = null; }
   }

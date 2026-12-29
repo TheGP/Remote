@@ -6,7 +6,8 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { createConversationMcp } = require('../conversation-mcp.cjs');
-const { AgentPool } = require('../agent-pool.cjs');
+const { AgentPool, agentId } = require('../agent-pool.cjs');
+const { ZCodeConnection, threadId } = require('../zcode.cjs');
 
 async function fixture(t, machine = 'access:remote:22') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-mcp-'));
@@ -248,6 +249,75 @@ test('editing, replacing or archiving history invalidates split pages and in-fli
   await assert.rejects(read(fresh.nextCursor), /changed/);
   invalidate = true;
   await assert.rejects(read(), /changed/);
+});
+
+test('ZCode transcript cursors reject a changed log epoch for older turns and cached fragments', async t => {
+  const { call, connection } = await fixture(t);
+  const read = cursor => call('read_conversation', { id: 'chat', cursor });
+  let epoch = 'one', text = 'Latest', reads = 0;
+  connection.call = async method => {
+    if (method === 'thread/read') return { thread: { id: 'chat', provider: 'zcode', historyEpoch: epoch } };
+    reads++;
+    return { data: [{ items: [{ type: 'agentMessage', text }] }], historyEpoch: epoch, nextCursor: '42' };
+  };
+  const first = await read();
+  epoch = 'two';
+  await assert.rejects(read(first.nextCursor), /changed/);
+  text = 'x'.repeat(50000);
+  const split = await read();
+  const middle = await read(split.nextCursor);
+  epoch = 'three';
+  await assert.rejects(read(middle.nextCursor), /changed/);
+  assert.equal(reads, 2, 'Reject stale cursors before fetching older turns');
+});
+
+test('subscribed ZCode fragments reuse metadata until a history change or reconnect', async t => {
+  const { call, connection, conversations, mcp } = await fixture(t);
+  const pool = new AgentPool();
+  pool.conversationMcp = mcp;
+  const agent = Object.assign(new ZCodeConnection(), { ready: true, session: {} });
+  agent.on('notification', message => pool.notification('zcode', message));
+  connection.connections = new Map([['zcode', agent]]);
+  const cwd = process.cwd();
+  const id = agentId('zcode', 'thread', threadId(cwd, 'chat'));
+  const read = cursor => call('read_conversation', { id, cursor });
+  let text = 'x'.repeat(1024 * 1024);
+  let reads = 0, turns = 0, historyEpoch = 'one';
+  connection.call = async method => {
+    if (method === 'thread/read') {
+      reads++;
+      return { thread: { id, provider: 'zcode', historyEpoch } };
+    }
+    turns++;
+    return { data: [{ items: [{ type: 'agentMessage', text }] }], historyEpoch };
+  };
+  let cursor, transcript = '';
+  do {
+    const page = await read(cursor);
+    transcript = page.transcript + transcript;
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.equal(transcript, 'Assistant: ' + text);
+  assert.equal(reads, 1);
+  assert.equal(turns, 1);
+  const edited = await read();
+  const state = () => ({ sessionId: 'chat', logEpoch: historyEpoch, control: { phase: 'idle' },
+    rows: { window: [{ rowId: 1, turnId: 1, kind: 'assistantText', text }] } });
+  const previous = state();
+  text = 'recovered'.repeat(5000);
+  agent.project({ cwd }, state(), previous, true);
+  await assert.rejects(read(edited.nextCursor), /changed/);
+  const missedEdit = await read();
+  agent.session = {};
+  text = 'replacement'.repeat(5000);
+  await assert.rejects(read(missedEdit.nextCursor), /changed/);
+  const stale = await read();
+  agent.session = {};
+  historyEpoch = 'two';
+  await assert.rejects(read(stale.nextCursor), /changed/);
+  const hidden = await read();
+  conversations.threads = () => [];
+  await assert.rejects(read(hidden.nextCursor), /unavailable/);
 });
 
 test('remote archive between split pages rejects cached text without reloading turns', async t => {

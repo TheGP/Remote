@@ -45,11 +45,10 @@ test('Claude SSH uses server settings, forwards approvals and keeps history acro
   const { home, cwd, bin, agent, connect, options } = fixture(t, 'claude');
   fs.mkdirSync(path.join(home, '.config/remote-codex'), { recursive: true });
   fs.writeFileSync(path.join(home, '.config/remote-codex/claude-code.json'), JSON.stringify({ ANTHROPIC_MODEL: 'server-model' }));
-  const configPath = path.join(home, 'shortcut-tools.json');
-  fs.writeFileSync(configPath, '{}');
   fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
 if (process.argv.includes('--version')) process.exit(0);
-if (process.argv[process.argv.indexOf('--mcp-config') + 1] !== ${JSON.stringify(configPath)}) process.exit(1);
+const config = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8');
+if (JSON.parse(config).mcpServers.remote_codex_shortcuts.args[0] !== 'fixture') process.exit(1);
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const data = JSON.parse(line);
   if (data.type === 'user') console.log(JSON.stringify({ type: 'control_request', request_id: 'ask', request: {
@@ -57,7 +56,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   } }));
   else console.log(JSON.stringify({ type: 'result', result: data.response.response.behavior + ' ' + process.cwd() }));
 });`, { mode: 0o700 });
-  await connect(Promise.resolve({ configPath }));
+  await connect(Promise.resolve({ command: 'node', args: ['fixture'] }));
   const [models, { thread }] = await Promise.all([agent.call('model/list'), agent.call('thread/start')]);
   assert.equal(models.data[0].model, 'server-model');
   assert.equal(thread.cwd, cwd);
@@ -103,12 +102,12 @@ test('ZCode SSH discovers the server CLI and loads its saved conversations', { t
   fs.writeFileSync(path.join(dist, 'zcode.cjs'), '');
   fs.writeFileSync(path.join(bin, 'node'), `#!/bin/sh
 if [ "$1" = "--input-type=module" ]; then
-  [ "$6" = "$HOME/shortcut-tools.json" ] || exit 1
+  grep -q remote_codex_shortcuts "$6" || exit 1
   exec "${process.execPath}" "${path.join(__dirname, 'fixtures/zcode-server.cjs')}"
 fi
 exec "${process.execPath}" "$@"
 `, { mode: 0o700 });
-  await connect(Promise.resolve({ command: 'node', configPath: path.join(home, 'shortcut-tools.json') }));
+  await connect(Promise.resolve({ command: 'node', args: ['fixture'] }));
   const { data } = await agent.call('thread/list', { limit: 50 });
   const thread = data.find(row => row.name === 'Fixture conversation');
   assert.equal(thread.cwd, cwd);

@@ -8,7 +8,7 @@ const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { PreferencesStore } = require('../preferences.cjs');
 const { shortcutTools } = require('../shortcut-mcp.cjs');
-const { openShortcutTunnel } = require('../shortcut-tunnel.cjs');
+const { openShortcutTunnel, shortcutCommand } = require('../shortcut-tunnel.cjs');
 const { createConversationMcp } = require('../conversation-mcp.cjs');
 
 function fixture(t) {
@@ -172,47 +172,72 @@ for (const reason of ['cancellation', 'input closing']) test('stdio drops active
   assert.equal(preferences.read().shortcuts, undefined);
 });
 
-test('SSH stdio forwards only shortcut tools and removes the private files on disconnect', { skip: process.platform === 'win32', timeout: 12000 }, async t => {
+test('SSH stdio forwards only shortcuts, survives tunnel replacement and removes private files on disconnect', { skip: process.platform === 'win32', timeout: 12000 }, async t => {
   const { home, tools, preferences, proposals } = fixture(t);
-  let child, socketPath, forward, failed = false;
-  const tunnel = await openShortcutTunnel({ host: 'fixture', port: 22 }, tools, () => { failed = true; }, (_, args) => {
-    const [socket, host, port] = args[args.indexOf('-R') + 1].split(':');
-    socketPath = socket;
-    forward = net.createServer(client => {
-      const server = net.connect(Number(port), host);
-      client.pipe(server).pipe(client);
-    }).listen(socket);
-    child = spawn('/bin/sh', ['-c', args.at(-1)], { env: { HOME: home, PATH: process.env.PATH } });
-    return child;
-  });
-  t.after(() => { tunnel?.close(); forward.close(); });
-  assert.ok(tunnel);
-  const { command, args } = JSON.parse(fs.readFileSync(tunnel.configPath)).mcpServers.remote_codex_shortcuts;
-  assert.equal(fs.statSync(args[0]).mode & 0o777, 0o600);
-  const relay = spawn(command, args);
-  const result = [];
-  const lines = require('node:readline').createInterface({ input: relay.stdout });
-  const saved = Promise.withResolvers();
-  lines.on('line', line => {
-    const message = JSON.parse(line);
-    result.push(message.result);
-    if (message.id === 4) saved.resolve();
-  });
-  const rpc = (id, method, params) => relay.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-  rpc(1, 'initialize');
-  rpc(undefined, 'notifications/initialized');
-  rpc(2, 'tools/list');
-  rpc(3, 'tools/call', { name: 'read_conversation', arguments: { id: 'secret' } });
-  rpc(4, 'tools/call', { name: 'create_shortcut', arguments: { label: 'From SSH', prompt: 'Read notes' } });
-  await saved.promise;
-  relay.stdin.end();
-  assert.deepEqual(await once(relay, 'close'), [0, null]);
-  assert.deepEqual(result[1].tools.map(tool => tool.name), ['list_shortcuts', 'create_shortcut', 'update_shortcut']);
-  assert.equal(result[2].isError, true);
+  let failures = 0;
+  async function open(generation) {
+    let child, socketPath, forward;
+    const options = { host: 'fixture', port: 22, tunnelId: 'test-session', generation };
+    const handlers = generation === 2 ? { ...tools, call() { throw new Error('Obsolete tunnel'); } } : tools;
+    const tunnel = await openShortcutTunnel(options, handlers, () => failures++, (_, args) => {
+      const [socket, host, port] = args[args.indexOf('-R') + 1].split(':');
+      socketPath = socket;
+      forward = net.createServer(client => {
+        const server = net.connect(Number(port), host);
+        client.pipe(server).pipe(client);
+      }).listen(socket);
+      child = spawn('/bin/sh', ['-c', args.at(-1)], { env: { HOME: home, PATH: process.env.PATH } });
+      return child;
+    });
+    t.after(() => { tunnel?.close(); forward.close(); });
+    assert.ok(tunnel);
+    return { child, socketPath, async close() {
+      tunnel.close();
+      await once(child, 'close');
+      assert.ok(!fs.existsSync(socketPath));
+    } };
+  }
+  const { command, args } = shortcutCommand('test-session', tools.tools);
+  const relay = spawn(command, args, { env: { HOME: home, PATH: process.env.PATH } });
+  t.after(() => relay.kill());
+  const lines = require('node:readline').createInterface({ input: relay.stdout })[Symbol.asyncIterator]();
+  async function rpc(id, method, params) {
+    relay.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    if (id === undefined) return;
+    const response = JSON.parse((await lines.next()).value);
+    assert.equal(response.id, id);
+    return response;
+  }
+  const init = await rpc(1, 'initialize', { protocolVersion: '2025-11-25' });
+  assert.equal(init.result.protocolVersion, '2025-11-25');
+  assert.ok(init.result.capabilities.tools);
+  await rpc(undefined, 'notifications/initialized');
+  const list = await rpc(2, 'tools/list');
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['list_shortcuts', 'create_shortcut', 'update_shortcut']);
+  assert.deepEqual((await rpc(3, 'ping')).result, {});
+  const read = id => rpc(id, 'tools/call', { name: 'list_shortcuts' });
+  assert.match((await read(4)).error.message, /interrupted/);
+  const first = await open(1);
+  const dir = path.join(home, '.remote-codex-mcp-test-session');
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(dir, fs.readdirSync(dir)[0])).mode & 0o777, 0o600);
+  assert.ok((await rpc(5, 'tools/call', { name: 'read_conversation', arguments: { id: 'secret' } })).result.isError);
+  await rpc(6, 'tools/call', { name: 'create_shortcut', arguments: { label: 'From SSH', prompt: 'Read notes' } });
   assert.equal(proposals[0].source, 'fixture');
   assert.equal(preferences.read().shortcuts[1].label, 'From SSH');
-  tunnel.close();
-  await once(child, 'close');
-  assert.equal(failed, false);
-  assert.ok(!fs.existsSync(tunnel.configPath) && !fs.existsSync(socketPath));
+  first.child.kill();
+  await once(first.child, 'close');
+  assert.equal(failures, 1);
+  assert.match((await read(7)).error.message, /interrupted/);
+  const current = await open(3);
+  assert.notEqual(current.socketPath, first.socketPath);
+  const late = await open(2);
+  assert.equal(JSON.parse((await read(8)).result.content[0].text)[1].label, 'From SSH');
+  await late.close();
+  assert.equal(JSON.parse((await read(9)).result.content[0].text)[1].label, 'From SSH');
+  relay.stdin.end();
+  assert.deepEqual(await once(relay, 'close'), [0, null]);
+  await current.close();
+  assert.equal(failures, 1);
+  assert.ok(!fs.existsSync(dir));
 });

@@ -1,24 +1,42 @@
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { spawnSsh } = require('./shared-schedules.cjs');
-const { createLocalMcp } = require('./local-mcp.cjs');
+const { createLocalMcp, protocols } = require('./local-mcp.cjs');
 const { relay } = require('./conversation-stdio.cjs');
+
+// Agents register once, even if the first SSH forward fails. Only the tool schema is public.
+function shortcutCommand(tunnelId, tools) {
+  const source = '(' + relay.toString() + ')(' + JSON.stringify({ tunnelId, tools, protocols: [...protocols] }) + ').catch(() => process.exit(1))';
+  return { command: 'node', args: ['-e', source] };
+}
 
 // Keep the private files only for the lifetime of this SSH connection.
 function install() {
   const fs = require('node:fs'), os = require('node:os');
-  const dir = fs.mkdtempSync(os.homedir() + '/.remote-codex-mcp-');
-  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   process.on('SIGHUP', () => process.exit());
   process.on('SIGTERM', () => process.exit());
   const input = require('node:readline').createInterface({ input: process.stdin });
   input.once('line', line => {
-    const { source, socketPath } = JSON.parse(line);
-    process.on('exit', () => fs.rmSync(socketPath, { force: true }));
-    const command = process.execPath, args = [dir + '/shortcuts.cjs'], configPath = dir + '/mcp.json';
-    fs.writeFileSync(args[0], source, { flag: 'wx', mode: 0o600 });
-    fs.writeFileSync(configPath, JSON.stringify({ mcpServers: { remote_codex_shortcuts: { command, args } } }), { flag: 'wx', mode: 0o600 });
-    console.log(JSON.stringify({ configPath, command, args }));
+    const { config, tunnelId, generation } = JSON.parse(line);
+    const dir = os.homedir() + '/.remote-codex-mcp-' + tunnelId;
+    // Each installer publishes and removes only its own generation.
+    const file = dir + '/' + String(generation).padStart(12, '0') + '.json';
+    process.on('exit', () => {
+      fs.rmSync(config.socketPath, { force: true });
+      fs.rmSync(file, { force: true });
+      fs.rmSync(file + '.tmp', { force: true });
+      try { fs.rmdirSync(dir); } catch { /* Other generations can still be active. */ }
+    });
+    const publish = () => {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file + '.tmp', JSON.stringify(config), { flag: 'wx', mode: 0o600 });
+    };
+    try { publish(); } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      publish(); // The last old installer removed the empty directory.
+    }
+    fs.renameSync(file + '.tmp', file);
+    console.log('ready');
   });
   input.on('close', () => process.exit());
 }
@@ -52,15 +70,13 @@ async function openShortcutTunnel(options, shortcuts, onError = () => {}, spawnP
     child.once('close', () => abort.abort());
     const ready = once(lines, 'line', { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(12000)]) });
     const config = { socketPath, url: endpoint.url, token: endpoint.token };
-    const source = '(' + relay.toString() + ')(' + JSON.stringify(config) + ').catch(() => process.exit(1))';
-    child.stdin.write(JSON.stringify({ source, socketPath }) + '\n');
+    child.stdin.write(JSON.stringify({ config, tunnelId: options.tunnelId, generation: options.generation }) + '\n');
     const [line] = await ready;
-    const { configPath, command: node, args } = JSON.parse(line);
-    if (closed || typeof configPath !== 'string' || typeof node !== 'string' || !Array.isArray(args) || typeof args[0] !== 'string') throw new Error();
-    return { configPath, command: node, args, close };
+    if (closed || line !== 'ready') throw new Error();
+    return { close };
   } catch {
     if (!closed) { close(); onError(); }
   }
 }
 
-module.exports = { openShortcutTunnel };
+module.exports = { openShortcutTunnel, shortcutCommand };

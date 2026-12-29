@@ -38,7 +38,12 @@ function serve() {
         }
         const Agent = provider === 'claude' ? require(dir + '/claude-code.cjs').ClaudeCodeConnection : require(dir + '/zcode.cjs').ZCodeConnection;
         adapter = new Agent();
-        adapter.conversationMcp = args.mcp;
+        if (args.mcp) {
+          const configPath = path.join(dir, 'shortcuts.json');
+          const server = { command: process.execPath, args: args.mcp.args };
+          fs.writeFileSync(configPath, JSON.stringify({ mcpServers: { remote_codex_shortcuts: server } }), { flag: 'wx', mode: 0o600 });
+          adapter.conversationMcp = { command: process.execPath, configPath };
+        }
         for (const event of ['notification', 'diagnostic']) adapter.on(event, value => send({ event, value }));
         result = await adapter.connect({ mode: 'local', localCwd: cwd });
       } else if (['call', 'respond', 'rejectRequest'].includes(op)) {

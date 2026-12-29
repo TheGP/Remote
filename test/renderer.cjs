@@ -6481,7 +6481,12 @@ async function checks(makeAndroidBridge) {
       api.rpc = workingRpc; dismissError();
       const resume = retryQueue(failedQueue); await settle();
       check(order.length === 9 && order[8].input[0].text === plainFlow.prompt && workflows.has(id), 'Retry sent a workflow as plain text');
+      const nextRetry = queueRows.get(failedQueue.messages[0]).retry;
+      check(nextRetry.disabled, 'Another retry was offered during a paused workflow retry');
+      await retryQueue(failedQueue);
+      check(!failedQueue.retry, 'A second retry was stranded behind the running workflow');
       complete('fifo-9', 'Clean'); await resume; await settle();
+      check(!nextRetry.disabled, 'Retry did not become available after the workflow finished');
       check(!workflows.size && failedQueue.paused && failedQueue.messages.length === 1 && order.length === 9, 'Retry bypassed the paused queue');
       await $('queued-messages').firstElementChild.querySelector('[aria-label="Remove queued message"]').onclick();
       results.push('queued workflows preserve shortcut order, workspace, skills and drafts, wait for verdicts and respect interruptions');

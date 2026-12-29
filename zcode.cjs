@@ -13,7 +13,7 @@ const { tokenTotals } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
 
 const unconfirmedEdit = error => Object.assign(new Error(`Edit may have been submitted; check conversation history before retrying. ${error.message || error}`), { uncertain: true });
-const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/items/read', 'thread/tokenUsage/read', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'queue/delete', 'queue/resume', 'queue/sendNow', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read', 'account/rateLimitResetCredit/consume'];
+const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/items/read', 'thread/tokenUsage/read', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'queue/delete', 'queue/resume', 'queue/sendNow', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read', 'account/rateLimitResetCredit/prepare', 'account/rateLimitResetCredit/consume'];
 const MAX_FRAME = 32 * 1024 * 1024;
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const namespace = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
@@ -309,7 +309,7 @@ class WorkspaceRuntime extends EventEmitter {
     slot.seq = frame.toSeq;
     if (wire.topic.startsWith('conversation/')) {
       slot.state.seq = frame.toSeq;
-      this.owner.project(this, slot.state, previous);
+      this.owner.project(this, slot.state, previous, frame.payload.kind === 'snapshot');
     } else if (wire.topic.startsWith('sessions-index/')) this.owner.emit('notification', { method: 'thread/list/updated', params: {} });
     this.emit('state');
   }
@@ -325,6 +325,7 @@ class WorkspaceRuntime extends EventEmitter {
     else if (delta.op === 'session.upserted') { state.sessions = state.sessions.filter(session => session.sessionId !== delta.session.sessionId); state.sessions.push(delta.session); }
     else if (delta.op === 'session.removed') state.sessions = state.sessions.filter(session => session.sessionId !== delta.sessionId);
     else if (delta.op === 'row.removed') {
+      this.owner.notify('thread/historyChanged', { threadId: canonicalThreadId(this.cwd, state.sessionId) });
       const before = state.rows.window.length;
       state.rows.window = state.rows.window.filter(row => row.rowId < delta.fromRowId);
       if (state.rows.firstRowId !== null && delta.fromRowId <= state.rows.firstRowId) { state.rows.totalCount = 0; state.rows.firstRowId = null; }
@@ -440,6 +441,7 @@ class ZCodeConnection extends EventEmitter {
         this.runtimes.delete(cwd);
         for (const slot of runtime.topics.values()) if (slot.state?.sessionId) {
           const id = threadId(cwd, slot.state.sessionId);
+          this.notify('thread/historyChanged', { threadId: id });
           this.notify('error', { threadId: id, message: error.message });
           this.notify('thread/status/changed', { threadId: id, status: { type: 'idle' } });
         }
@@ -524,9 +526,10 @@ class ZCodeConnection extends EventEmitter {
     }
     return [...turns.values()];
   }
-  project(runtime, state, previous) {
+  project(runtime, state, previous, snapshot = false) {
     const id = canonicalThreadId(runtime.cwd, state.sessionId), beforeRows = new Map((previous?.rows.window || []).map(row => [row.rowId, row]));
     const historySequence = state.seq, historyEpoch = state.logEpoch;
+    if (previous && (snapshot || previous.logEpoch !== historyEpoch)) this.notify('thread/historyChanged', { threadId: id });
     let prompts;
     for (const row of state.rows.window) {
       const before = beforeRows.get(row.rowId);
@@ -642,11 +645,13 @@ class ZCodeConnection extends EventEmitter {
       const result = await runtime.request('mcp/list', { workspace: runtime.workspace, mode: 'connect' });
       return { data: Object.entries(result.statuses).map(([name, status]) => ({ name, status: status.status, toolCount: status.toolCount })), nextCursor: null };
     }
-    if (method === 'account/read' || method === 'account/rateLimits/read' || method === 'account/rateLimitResetCredit/consume') {
+    if (method.startsWith('account/')) {
       const runtime = await this.runtime(this.options.localCwd);
       const modelSelection = params.model ? this.selection(params.model) : null;
-      if (method === 'account/rateLimitResetCredit/consume') {
-        return runtime.request('remote-codex/use-reset', { modelSelection, creditId: params.creditId, idempotencyKey: params.idempotencyKey });
+      if (method.startsWith('account/rateLimitResetCredit/')) {
+        const prepareOnly = method === 'account/rateLimitResetCredit/prepare';
+        return runtime.request('remote-codex/use-reset', { modelSelection, creditId: params.creditId, idempotencyKey: params.idempotencyKey,
+          windowEnd: params.windowEnd, ticket: params.ticket, ...(prepareOnly && { prepareOnly }) });
       }
       if (method === 'account/read') return runtime.request('remote-codex/account', { modelSelection });
       return runtime.request('remote-codex/usage', { modelSelection, includeResets: params.excludeResetCreditDetails === false });
@@ -694,6 +699,7 @@ class ZCodeConnection extends EventEmitter {
         }
       }
       const thread = this.thread(runtime, slot.state);
+      thread.historyEpoch = slot.state.logEpoch;
       // Sync may replace the display preview after this read.
       return { thread, titlePrompt: thread.needsTitlePrompt ? '' : thread.preview, queuedMessageCount: slot.state.queue?.items?.length || 0 };
     }

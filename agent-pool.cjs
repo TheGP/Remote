@@ -161,6 +161,10 @@ class AgentPool extends EventEmitter {
     if (params.item) params.item = this.item(provider, params.item);
     if (params.requestId !== undefined) params.requestId = agentId(provider, 'request', params.requestId);
     let method = message.method;
+    if (provider === 'zcode' && method === 'thread/historyChanged') {
+      this.conversationMcp?.invalidate(params.threadId);
+      return null;
+    }
     if (method === 'thread/archived') this.conversationMcp?.invalidate(params.threadId, true);
     if (method === 'thread/project/updated') this.conversationMcp?.invalidateProjectSearch();
     if (method === 'connection/closed') this.errors.set(provider, params.message || 'Connection closed.');
@@ -231,6 +235,8 @@ class AgentPool extends EventEmitter {
     const session = this.session;
     if (!session) return Promise.reject(new Error('Connect to a coding agent first.'));
     const options = this.launchOptions.filter(option => !this.connections.get(option.provider)?.ready && !this.connecting.has(option.provider));
+    const mcp = this.conversationMcp;
+    if (mcp?.remoteRetryDue && this.ready && !this.connecting.size) void mcp.recoverRemote();
     if (!options.length) return Promise.resolve({ reused: true, reconnected: [] });
     const before = JSON.stringify(this.listProviders());
     const pending = (async () => {

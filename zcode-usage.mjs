@@ -1,8 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID as resetTicket } from 'node:crypto';
 
 const codingPlanOrigins = new Map([['zai', 'https://api.z.ai'], ['bigmodel', 'https://bigmodel.cn']]);
 
-async function prepareZCodeReset({ family, loadTokens }, fetcher) {
+// One short-lived inventory per host. Never retain login credentials.
+let pendingInventory;
+async function prepareZCodeReset({ family, loadTokens }, fetcher, ticket) {
   if (!codingPlanOrigins.has(family)) throw new Error('Select an individual ZCode Coding Plan.');
   const { jwt, plan } = await loadTokens();
   if (!jwt?.trim() || !plan?.trim()) throw new Error('Sign in to ZCode to manage resets.');
@@ -17,7 +19,12 @@ async function prepareZCodeReset({ family, loadTokens }, fetcher) {
     if (result?.code !== 0 || !result.data) throw new Error('ZCode did not confirm the reset request.');
     return result.data;
   };
-  const status = await request('status');
+  let status;
+  if (ticket !== undefined) {
+    if (!pendingInventory || ticket !== pendingInventory.ticket || Date.now() >= pendingInventory.until) throw new Error('Reset check expired.');
+    status = pendingInventory.status;
+    pendingInventory = undefined;
+  } else status = await request('status');
   const credits = [];
   for (const [type, title] of [['FIVE_HOUR', '5-hour reset'], ['WEEK', 'Weekly reset']]) {
     const cards = status[`available_${type.toLowerCase()}_resets`];
@@ -28,12 +35,14 @@ async function prepareZCodeReset({ family, loadTokens }, fetcher) {
     const id = createHash('sha256').update(JSON.stringify([family, jwt, plan, type, expiries, status[`latest_${type.toLowerCase()}_reset_history`]?.used_at])).digest('hex');
     credits.push({ id, title, resetType: type, status: 'available', count: expiries.length, expiresAt: expiries[0] });
   }
-  return { credits, request };
+  return { credits, request, status };
 }
 
 export async function zcodeResets(account, redeem, fetcher = fetch) {
+  const inventory = redeem?.prepareOnly && {};
+  if (inventory) pendingInventory = inventory;
   let prepared;
-  try { prepared = await prepareZCodeReset(account, fetcher); }
+  try { prepared = await prepareZCodeReset(account, fetcher, redeem?.ticket); }
   catch (error) {
     if (redeem) return { outcome: 'notSubmitted' };
     throw error;
@@ -42,6 +51,14 @@ export async function zcodeResets(account, redeem, fetcher = fetch) {
   if (!redeem) return { availableCount: credits.reduce((sum, credit) => sum + credit.count, 0), credits };
   const credit = credits.find(value => value.id === redeem.creditId);
   if (!credit) return { outcome: 'noCredit' };
+  if (redeem.windowEnd != null && !(redeem.windowEnd > Date.now() / 1000)) return { outcome: 'notSubmitted' };
+  if ((redeem.prepareOnly || redeem.ticket) && credit.resetType !== 'FIVE_HOUR') return { outcome: 'notSubmitted' };
+  if (inventory) {
+    if (pendingInventory !== inventory) return { outcome: 'notSubmitted' };
+    const ticket = resetTicket();
+    pendingInventory = { ticket, status: prepared.status, until: Date.now() + 15000 };
+    return { outcome: 'prepared', ticket };
+  }
   const result = await request('use', { reset_type: credit.resetType, idempotency_key: redeem.idempotencyKey });
   if (result.used !== true) throw new Error('ZCode did not confirm the reset.');
   return { outcome: 'reset' };

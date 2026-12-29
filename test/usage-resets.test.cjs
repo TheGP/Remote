@@ -3,10 +3,12 @@ const assert = require('node:assert/strict');
 const { createUsageResets } = require('../usage-resets.cjs');
 const { rendererMethods } = require('../providers.cjs');
 
+const prepare = 'account/rateLimitResetCredit/prepare';
 const consume = 'account/rateLimitResetCredit/consume';
 
 test('only explicit confirmation can spend a selected reset on the original connection', async () => {
   assert.ok(!rendererMethods.includes(consume));
+  assert.ok(!rendererMethods.includes(prepare));
   const credit = { id: 'chosen', status: 'available', expiresAt: Date.now() / 1000 + 60 };
   const selection = { provider: 'codex', machine: 'access:local', creditId: credit.id };
   const writes = [];
@@ -41,6 +43,11 @@ test('only explicit confirmation can spend a selected reset on the original conn
   await Promise.resolve();
   agent = {}; choice.resolve({ response: 1 });
   await assert.rejects(changed, /changed/);
+  choice = Promise.withResolvers();
+  const reconnected = run();
+  await Promise.resolve();
+  agent.session = {}; choice.resolve({ response: 1 });
+  await assert.rejects(reconnected, /changed/);
   assert.equal(writes.length, 0);
   assert.equal(await run(), 'reset');
   assert.equal(writes.length, 1);
@@ -91,6 +98,43 @@ test('ZCode shows separate windows and rechecks the account and inventory before
   assert.equal(posts.length, 1);
 });
 
+test('automatic ZCode inventory checks are single-use, time-limited and tied to the login', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { zcodeResets } = await import('../zcode-usage.mjs');
+  const tokens = { jwt: 'fixture', plan: 'plan' };
+  const plan = { family: 'zai', loadTokens: async () => tokens };
+  const card = { expire_at: Date.now() / 1000 + 600 };
+  const status = { available_five_hour_resets: [card], available_week_resets: [card] };
+  let posts = 0, reads = 0;
+  const fetcher = async (url, options) => {
+    if (options.method === 'POST') posts++;
+    else reads++;
+    return { ok: true, json: async () => ({ code: 0, data: options.method ? { used: true } : status }) };
+  };
+  const reset = params => zcodeResets(plan, params, fetcher);
+  const { credits: [short, week] } = await reset(null);
+  assert.equal((await reset({ prepareOnly: true, creditId: week.id })).outcome, 'notSubmitted');
+  const prepare = async () => ({ creditId: short.id, idempotencyKey: short.id, ticket: (await reset({ prepareOnly: true, creditId: short.id })).ticket });
+  const expired = await prepare();
+  t.mock.timers.tick(15000);
+  assert.equal((await reset(expired)).outcome, 'notSubmitted');
+  const changed = await prepare();
+  tokens.plan = 'other';
+  assert.equal((await reset(changed)).outcome, 'noCredit');
+  tokens.plan = 'plan';
+  const delayed = Promise.withResolvers();
+  const obsolete = zcodeResets(plan, { prepareOnly: true, creditId: short.id }, () => delayed.promise);
+  const ready = await prepare();
+  delayed.resolve({ ok: true, json: async () => ({ code: 0, data: status }) });
+  assert.equal((await obsolete).outcome, 'notSubmitted');
+  assert.equal(posts, 0);
+  const before = reads;
+  assert.equal((await reset(ready)).outcome, 'reset');
+  assert.equal((await reset(ready)).outcome, 'notSubmitted');
+  assert.equal(reads, before);
+  assert.equal(posts, 1);
+});
+
 function autoFixture(t) {
   const fs = require('node:fs'), path = require('node:path');
   const { PreferencesStore } = require('../preferences.cjs');
@@ -105,11 +149,12 @@ function autoFixture(t) {
   };
   const writes = [], reads = [];
   const connection = {
-    machine, connections: new Map([['zcode', { ready: true }]]),
+    machine, connections: new Map([['zcode', { ready: true, session: {} }]]),
     connectionFor(provider) { return this.connections.get(provider); },
     async call(method, params, timeout, context) {
       assert.equal(context.provider, 'zcode');
       if (method === 'account/rateLimits/read') { reads.push(params); return connection.read(); }
+      if (method === prepare) return { outcome: 'prepared', ticket: 'ticket' };
       assert.equal(method, consume);
       writes.push(params);
       return { outcome: 'reset' };
@@ -148,7 +193,7 @@ test('ZCode auto reset requires opt-in and checks the 5-hour boundary and unexpi
   assert.equal(writes.length, 0);
   cards.push({ ...card, id: 'later', expiresAt: card.expiresAt + 500 }, card);
   assert.equal(await check(account, model), 'reset');
-  assert.deepEqual(writes, [{ creditId: card.id, idempotencyKey: card.id, model }]);
+  assert.deepEqual(writes, [{ creditId: card.id, idempotencyKey: card.id, model, ticket: 'ticket', windowEnd: window.resetsAt }]);
   await check(account, model);
   const restarted = manager();
   await restarted.check();
@@ -167,18 +212,54 @@ test('ZCode auto reset requires opt-in and checks the 5-hour boundary and unexpi
 test('automatic reset checks cannot spend after disabling, changing connections or recovering quota', async t => {
   const { manager, account, machine, writes, connection } = autoFixture(t);
   const { check, configure } = manager();
-  for (const change of ['disable', 'switch', 'refill']) {
+  for (const change of ['disable', 'switch', 'reconnect', 'refill']) {
     await configure(null, machine, true);
     const read = Promise.withResolvers();
     connection.read = () => read.promise;
     const first = check(account);
     if (change === 'disable') await configure(null, machine, false);
-    if (change === 'switch') connection.connections.set('zcode', { ready: true });
+    if (change === 'switch') connection.connections.set('zcode', { ready: true, session: {} });
+    if (change === 'reconnect') connection.connectionFor('zcode').session = {};
     if (change === 'refill') account.rateLimits.primary.usedPercent = 5;
     read.resolve(account);
     await first;
   }
   assert.equal(writes.length, 0);
+});
+
+test('reconnecting a ZCode adapter clears the previous model and polling delay', async t => {
+  const { manager, account, machine, connection, reads } = autoFixture(t);
+  const { check, configure } = manager();
+  await configure(null, machine, true);
+  account.rateLimits.primary.usedPercent = 10;
+  await check(account, 'previous-model');
+  connection.connectionFor('zcode').session = {};
+  await check();
+  assert.deepEqual(reads, [{ excludeResetCreditDetails: true }]);
+});
+
+test('automatic ZCode redemption stops if the window refills during the final inventory request', async t => {
+  const { zcodeResets } = await import('../zcode-usage.mjs');
+  const { manager, account, machine, connection, card } = autoFixture(t);
+  const plan = { family: 'zai', loadTokens: async () => ({ jwt: 'fixture', plan: 'plan' }) };
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  account.rateLimits.primary.resetsAt = now / 1000 + 1;
+  const fresh = structuredClone(account);
+  const fetcher = async (url, options) => {
+    assert.equal(options.method, undefined);
+    const data = { available_five_hour_resets: [{ expire_at: card.expiresAt }], available_week_resets: [] };
+    return { ok: true, json: async () => ({ code: 0, data }) };
+  };
+  connection.call = async (method, params) => method === prepare || method === consume
+    ? zcodeResets(plan, { ...params, prepareOnly: method === prepare }, (...args) => { t.mock.timers.tick(2000); return fetcher(...args); })
+    : { ...fresh, rateLimitResetCredits: await zcodeResets(plan, null, fetcher) };
+  const { check, configure } = manager();
+  await configure(null, machine, true);
+  assert.equal(await check(account), 'notSubmitted');
+  account.rateLimits.primary.resetsAt = Date.now() / 1000 + 1;
+  fresh.rateLimits.primary.resetsAt = null;
+  assert.equal(await check(account), 'notSubmitted');
 });
 
 test('a failed ZCode status check retries safely, but a lost POST response stays guarded', async t => {
@@ -192,8 +273,8 @@ test('a failed ZCode status check retries safely, but a lost POST response stays
     const data = { available_five_hour_resets: [{ expire_at: card.expiresAt }], available_week_resets: [] };
     return { ok: true, json: async () => ({ code: 0, data }) };
   };
-  connection.call = async (method, params) => method === consume
-    ? zcodeResets(plan, params, fetcher)
+  connection.call = async (method, params) => method === prepare || method === consume
+    ? zcodeResets(plan, { ...params, prepareOnly: method === prepare }, fetcher)
     : { ...account, rateLimitResetCredits: await zcodeResets(plan, null, fetcher) };
   const { check, configure } = manager();
   await configure(null, machine, true);
@@ -271,13 +352,14 @@ test('empty reset inventory skips duplicate reads and an account switch cancels 
   const { manager, machine, account, connection, reads, writes } = autoFixture(t);
   const { check, configure } = manager();
   await configure(null, machine, true);
-  await check({ ...account, rateLimitResetCredits: { availableCount: 0, credits: [] } });
+  connection.read = () => ({ ...account, rateLimitResetCredits: { availableCount: 0, credits: [] } });
+  await check(connection.read());
   await check({ ...account, rateLimitResetCredits: { availableCount: 1, credits: [{ ...account.rateLimitResetCredits.credits[0], resetType: 'WEEK' }] } });
   await check({ ...account, rateLimits: { primary: account.rateLimits.primary } });
-  assert.equal(reads.length, 0);
+  assert.equal(reads.length, 1);
   connection.read = () => ({ ...account, rateLimits: { ...account.rateLimits, resetScope: 'account-b' } });
   await check(account);
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 2);
   assert.equal(writes.length, 0);
 });
 
@@ -359,14 +441,17 @@ test('background polling waits a full minute after a delayed empty inventory res
 
 test('a cached model switch keeps the original background inventory deadline', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const { manager, account, machine, reads, writes } = autoFixture(t);
+  const { manager, account, machine, reads, writes, connection } = autoFixture(t);
   const { check, configure } = manager();
   await configure(null, machine, true);
-  await check({ ...account, rateLimitResetCredits: { availableCount: 0, credits: [] } }, 'first');
+  const empty = { ...account, rateLimitResetCredits: { availableCount: 0, credits: [] } };
+  connection.read = () => empty;
+  await check(empty, 'first');
+  connection.read = () => account;
   t.mock.timers.tick(59000);
   await check({ rateLimits: account.rateLimits }, 'second');
   await check();
-  assert.equal(reads.length, 0);
+  assert.equal(reads.length, 1);
   t.mock.timers.tick(1000);
   assert.equal(await check(), 'reset');
   assert.deepEqual(writes.map(item => item.model), ['second']);
@@ -381,19 +466,74 @@ test('empty 5-hour inventory is cached across models for one minute per account'
   const light = { rateLimits: account.rateLimits };
   await check(account, 'first');
   for (let n = 0; n < 5; n++) await check(light, 'model-' + n);
-  assert.equal(reads.length, 0);
+  assert.equal(reads.length, 1);
   account.rateLimits.resetScope = 'other';
   await check(light);
   await check(light);
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 2);
   account.rateLimits.resetScope = 'account-a';
   t.mock.timers.tick(59999);
   await check(light);
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 2);
   t.mock.timers.tick(1);
   await check(light);
-  assert.equal(reads.length, 2);
+  assert.equal(reads.length, 3);
   account.rateLimitResetCredits = { availableCount: 1, credits: [card] };
   assert.equal(await check(account), 'reset');
-  assert.equal(reads.length, 3);
+  assert.equal(reads.length, 4);
+});
+
+test('low quota refreshes an empty snapshot, including after a new threshold crossing', async t => {
+  const { manager, machine, account, connection, reads, writes } = autoFixture(t);
+  const { check, configure } = manager();
+  await configure(null, machine, true);
+  const empty = { ...account, rateLimitResetCredits: { availableCount: 0, credits: [] } };
+  connection.read = () => empty;
+  await check(empty);
+  await check(empty);
+  assert.equal(reads.length, 1);
+  await check({ rateLimits: { ...account.rateLimits, primary: { ...account.rateLimits.primary, usedPercent: 60 } } });
+  connection.read = () => account;
+  assert.equal(await check(empty), 'reset');
+  assert.equal(reads.length, 2);
+  assert.equal(writes.length, 1);
+});
+
+test('disabling during the final ZCode inventory check cancels the spend even if re-enabled', async t => {
+  const { manager, machine, account, connection, writes, preferences } = autoFixture(t);
+  const { check, configure } = manager();
+  const started = Promise.withResolvers(), inventory = Promise.withResolvers();
+  const call = connection.call;
+  connection.call = (method, ...args) => {
+    if (method !== prepare) return call(method, ...args);
+    started.resolve();
+    return inventory.promise;
+  };
+  await configure(null, machine, true);
+  const result = check(account);
+  await started.promise;
+  await configure(null, machine, false);
+  await configure(null, machine, true);
+  inventory.resolve({ outcome: 'prepared', ticket: 'cancelled' });
+  assert.equal(await result, 'notSubmitted');
+  assert.equal(writes.length, 0);
+  assert.equal(preferences.read().zcodeAutoReset[machine].attempts, undefined);
+  connection.call = call;
+  assert.equal(await check(account), 'reset');
+});
+
+test('quota recovery during preparation cancels only the matching account reset', async t => {
+  const { manager, machine, account, connection, writes } = autoFixture(t);
+  const { check, configure } = manager();
+  await configure(null, machine, true);
+  const call = connection.call;
+  const recovered = { ...account.rateLimits.primary, usedPercent: 0 };
+  for (const resetScope of ['account-a', 'account-b']) {
+    connection.call = async (method, ...args) => {
+      if (method === prepare) await check({ rateLimits: { resetScope, primary: recovered } });
+      return call(method, ...args);
+    };
+    await check(account);
+    assert.equal(writes.length, resetScope === 'account-a' ? 0 : 1);
+  }
 });

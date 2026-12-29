@@ -110,17 +110,19 @@ async function claudeSkills(cwd, config) {
 }
 
 function nativeInput(input) {
-  return input.flatMap(part => {
-    if (part.type === 'text') return [{ type: 'text', text: part.text }];
+  const content = input.map(part => {
+    if (part.type === 'text') return { type: 'text', text: part.text };
     if (part.type === 'skill') {
       if (typeof part.name !== 'string' || !/^[\w.-]+$/.test(part.name)) throw new Error('Invalid Claude Code skill name.');
-      return [{ type: 'text', text: `Use the Skill tool to invoke /${part.name} for this request.` }];
+      return { type: 'text', text: `Use the Skill tool to invoke /${part.name} for this request.` };
     }
     if (part.type !== 'image') throw new Error('Claude Code does not support this attachment type.');
     const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/=]+)$/.exec(part.url || '');
     if (!match || match[2].length > Math.ceil(maxImageBytes / 3) * 4) throw new Error('Claude Code requires a supported image of at most 20 MB.');
-    return [{ type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } }];
+    return { type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } };
   });
+  const prompt = userContent(content.filter((_, index) => input[index].type !== 'skill'));
+  return { content, prompt };
 }
 function assistantItem(id, part, at, status = 'completed') {
   const base = { id, startedAtMs: at };
@@ -844,7 +846,7 @@ class ClaudeCodeConnection extends EventEmitter {
     if (this.locks.has(record.id)) throw new Error('This Claude Code conversation is already running.');
     const mode = params.sandboxPolicy?.type;
     if (mode === 'readOnly') throw new Error('Claude Code does not provide a read-only filesystem sandbox. Choose Ask before changes or Plan mode.');
-    const content = nativeInput(params.input || []);
+    const { content, prompt } = nativeInput(params.input || []);
     if (!content.length) throw new Error('Enter a Claude Code message.');
     const session = this.session, threadId = record.id;
     if (this.closing.has(threadId)) {
@@ -890,11 +892,11 @@ class ClaudeCodeConnection extends EventEmitter {
       }
       const cwd = workspace(params.cwd || record.cwd);
       const model = this.model(params.model || record.model), at = Date.now();
-      const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: userContent(content), startedAtMs: at }] };
+      const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: prompt, startedAtMs: at }] };
       const permission = params.collaborationMode?.mode === 'plan' ? 'plan' : mode === 'dangerFullAccess' ? 'bypassPermissions' : 'default';
       const args = [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(resume ? ['--resume', native.file] : ['--session-id', threadId])];
       if (this.conversationMcp?.configPath && fs.existsSync(this.conversationMcp.configPath)) args.push('--mcp-config', this.conversationMcp.configPath);
-      const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(content).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
+      const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(prompt).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
       const child = this.spawnProcess(this.launch.command, args, { cwd, env: this.launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       const run = { record, turn, child, streams: new Map(), steering: new Map(), stopped: false, result: null, stderr: '' };
       try {
@@ -933,11 +935,11 @@ class ClaudeCodeConnection extends EventEmitter {
   steer(record, params) {
     const run = this.runs.get(record.id);
     if (!run || run.turn.id !== params.expectedTurnId || run.stopped || run.result || !run.child.stdin.writable || run.child.stdin.writableEnded) throw new Error('This Claude Code turn already finished.');
-    const content = nativeInput(params.input || []);
+    const { content, prompt } = nativeInput(params.input || []);
     if (!content.length) throw new Error('Enter a Claude Code message.');
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      const pending = { item: { id, type: 'userMessage', content: userContent(content), startedAtMs: Date.now() }, resolve, reject };
+      const pending = { item: { id, type: 'userMessage', content: prompt, startedAtMs: Date.now() }, resolve, reject };
       run.steering.set(id, pending);
       pending.timeout = setTimeout(() => {
         if (run.steering.get(id) === pending) this.expireSteering(run);
