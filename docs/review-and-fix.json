@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "shortcuts": [
+    {
+      "label": "Review & fix",
+      "prompt": "Review the working tree changes for bugs and missing regression tests. Report actionable findings with file names and line numbers. If the review is incomplete, say why. Do not edit files during the review.",
+      "mode": "fill",
+      "workflow": {
+        "condition": "The review is complete and reports no unresolved bugs or missing regression tests.",
+        "steps": [
+          "Fix the review findings with minimal changes. Preserve unrelated work. Add regression tests where needed, run the relevant tests, and report their results. Do not commit or push."
+        ],
+        "maxIterations": 5
+      }
+    }
+  ]
+}
