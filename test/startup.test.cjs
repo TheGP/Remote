@@ -14,7 +14,10 @@ const conversationModule = require('../conversation-state.cjs');
 const { stateKey } = require('../sync-state.cjs');
 
 async function fixture(t, saved, ids = ['codex'], savedPreferences) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-startup-'));
+  const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-startup-'));
+  const directory = path.join(appData, 'Remote Codex');
+  fs.mkdirSync(directory);
+  const paths = { appData };
   const file = path.join(directory, 'connection.json');
   if (saved !== undefined) fs.writeFileSync(file, saved);
   if (savedPreferences !== undefined) fs.writeFileSync(path.join(directory, 'preferences.json'), JSON.stringify(savedPreferences));
@@ -25,7 +28,7 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
   class ConversationState extends conversationModule.ConversationState {
     constructor(options) { super(options); conversations = this; }
   }
-  Object.assign(app, { requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(), getPath: () => directory, getVersion: () => 'test', getApplicationNameForProtocol: () => 'Test editor', exit: code => exits.push(code), dock: { setIcon() {} } });
+  Object.assign(app, { requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(), getPath: name => paths[name], setPath: (name, value) => { paths[name] = value; }, setName: name => { app.name = name; }, getVersion: () => 'test', getApplicationNameForProtocol: () => 'Test editor', exit: code => exits.push(code), dock: { setIcon() {} } });
   ipcMain.handle = (name, handler) => handlers.set(name, handler);
   class BrowserWindow extends EventEmitter {
     constructor() {
@@ -65,7 +68,7 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
   };
   const main = path.resolve(__dirname, '../main.cjs'), realRequire = createRequire(main);
   app.quit = () => app.emit('before-quit', { preventDefault() {} });
-  t.after(() => { app.quit(); fs.rmSync(directory, { recursive: true, force: true }); });
+  t.after(() => { app.quit(); fs.rmSync(appData, { recursive: true, force: true }); });
   vm.runInNewContext(fs.readFileSync(main, 'utf8'), {
     require: name => name === 'electron' ? electron : name === './agent-pool.cjs' ? { ...pool, AgentPool: Connection } : name === './conversation-state.cjs' ? { ...conversationModule, ConversationState } : name === './links.cjs' ? { ...links, openFileLink: (value, options) => links.openFileLink(value, { ...options, sshHost: async settings => settings.host }) } : realRequire(name),
     __dirname: path.dirname(main), process: { platform: process.platform, argv: [] },
@@ -73,6 +76,9 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
   }, { filename: main });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(errors, []); assert.deepEqual(exits, []); assert.equal(windows.length, 1);
+  assert.equal(app.name, 'Remote');
+  assert.equal(paths.userData, directory);
+  assert.equal(paths.sessionData, directory);
   const event = { sender: windows[0].webContents, senderFrame: { url: pathToFileURL(windows[0].file).href } };
   return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, powerMonitor: electron.powerMonitor, quit: app.quit, send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
 }

@@ -9121,7 +9121,7 @@ document.addEventListener('drop', event => { if (queueDrag.source && event.dataT
 document.addEventListener('drop', event => { if (projectDrag.source && event.dataTransfer?.types.includes(projectDrag.type)) { event.preventDefault(); clearProjectDrag(); } });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') { hideSyncTooltip(); filePathMenu.hidePopover(); $('thread-menu').hidden = true; $('project-menu').hidden = true; clearProjectDrag(); } });
 async function init() {
-  if (!api) { showError('Open Remote Codex as a desktop app to connect to Codex.'); return; }
+  if (!api) { showError('Open Remote as a desktop app to connect to Codex.'); return; }
   api.onNotification(handleNotification);
   const [saved, options] = await Promise.all([api.preferences(), api.settings()]);
   Object.assign(preferences, saved); applyTheme(preferences.theme);

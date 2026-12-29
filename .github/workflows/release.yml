@@ -85,14 +85,15 @@ jobs:
         run: |
           binary_arch="$RELEASE_ARCH"
           if [ "$binary_arch" = x64 ]; then binary_arch=x86_64; fi
-          lipo "dist/Remote Codex-darwin-$RELEASE_ARCH/Remote Codex.app/Contents/MacOS/Remote Codex" -verify_arch "$binary_arch"
+          lipo "dist/Remote Codex-darwin-$RELEASE_ARCH/Remote.app/Contents/MacOS/Remote" -verify_arch "$binary_arch"
       - name: Verify packaged version
         shell: bash
         run: |
           node <<'NODE'
           const fs = require('node:fs'), path = require('node:path'), asar = require('@electron/asar');
-          const root = path.join('dist', `Remote Codex-${process.env.RELEASE_PLATFORM}-${process.env.RELEASE_ARCH}`);
-          const resources = process.env.RELEASE_PLATFORM === 'darwin' ? path.join(root, 'Remote Codex.app/Contents/Resources') : path.join(root, 'resources');
+          const product = process.env.RELEASE_PLATFORM === 'darwin' ? 'Remote Codex' : 'Remote';
+          const root = path.join('dist', `${product}-${process.env.RELEASE_PLATFORM}-${process.env.RELEASE_ARCH}`);
+          const resources = process.env.RELEASE_PLATFORM === 'darwin' ? path.join(root, 'Remote.app/Contents/Resources') : path.join(root, 'resources');
           const app = JSON.parse(asar.extractFile(path.join(resources, 'app.asar'), 'package.json'));
           if (app.version !== process.env.RELEASE_VERSION) throw new Error('Packaged app version does not match release.');
           fs.mkdirSync('release-assets', { recursive: true });
@@ -100,11 +101,11 @@ jobs:
       - name: Archive macOS app
         if: matrix.platform == 'darwin'
         shell: bash
-        run: ditto -c -k --norsrc --noextattr --noacl --keepParent "dist/Remote Codex-darwin-$RELEASE_ARCH/Remote Codex.app" "release-assets/Remote-Codex-$RELEASE_VERSION-macos-$RELEASE_ARCH.zip"
+        run: ditto -c -k --norsrc --noextattr --noacl --keepParent "dist/Remote Codex-darwin-$RELEASE_ARCH/Remote.app" "release-assets/Remote-$RELEASE_VERSION-macos-$RELEASE_ARCH.zip"
       - name: Archive Windows app
         if: matrix.platform == 'win32'
         shell: pwsh
-        run: Compress-Archive -Path 'dist/Remote Codex-win32-x64' -DestinationPath "release-assets/Remote-Codex-$env:RELEASE_VERSION-windows-x64.zip"
+        run: Compress-Archive -Path 'dist/Remote-win32-x64' -DestinationPath "release-assets/Remote-$env:RELEASE_VERSION-windows-x64.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}-${{ matrix.arch }}
@@ -143,7 +144,7 @@ jobs:
               exit 0
             fi
           else
-            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" --draft --generate-notes --title "Remote Codex $RELEASE_VERSION"
+            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" --draft --generate-notes --title "Remote $RELEASE_VERSION"
           fi
           gh release upload "$RELEASE_TAG" ./*.zip SHA256SUMS.txt --clobber
           gh release edit "$RELEASE_TAG" --draft=false --latest

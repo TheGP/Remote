@@ -1,14 +1,14 @@
-# Remote Codex
+# Remote
 
 **Run Codex, Claude Code, and ZCode side by side on your computer or over SSH.** Queue the next task while an agent works, inspect the diff in chat, and turn a review you repeat every day into one button.
 
-[**Download for macOS, Windows, or Android**](https://github.com/TheGP/RemoteCodex/releases/latest) · [Quick start](#quick-start) · [Try a review workflow](#turn-a-code-review-into-one-button) · [User guide](docs/guide.md)
+[**Download for macOS, Windows, or Android**](https://github.com/TheGP/Remote/releases/latest) · [Quick start](#quick-start) · [Try a review workflow](#turn-a-code-review-into-one-button) · [User guide](docs/guide.md)
 
-![Remote Codex connected over SSH, showing a pinned explanation, changes to two files, and another chat working in the background](docs/screenshots/workspace.png)
+![Remote connected over SSH, showing a pinned explanation, changes to two files, and another chat working in the background](docs/screenshots/workspace.png)
 
 ## Quick start
 
-1. **Pick a build** from [Releases](https://github.com/TheGP/RemoteCodex/releases/latest). On Mac, choose `macos-arm64` for Apple silicon or `macos-x64` for Intel. On Windows, extract the whole `windows-x64` ZIP and open `Remote Codex.exe`.
+1. **Pick a build** from [Releases](https://github.com/TheGP/Remote/releases/latest). On Mac, choose `macos-arm64` for Apple silicon or `macos-x64` for Intel. On Windows, extract the whole `windows-x64` ZIP and open `Remote.exe`.
 2. **Choose where the code runs.** Start locally with an installed, signed-in CLI. For a server, click the machine card at the bottom left, choose **Remote machine · SSH**, and connect to an account with the CLI installed and signed in.
 3. **Open a project.** Codex is enabled by default. Enable Claude Code or ZCode under **Settings → Coding agents**, then choose **New conversation**, a folder, and a model. To [hand off an idle chat](docs/guide.md#coding-agents), pick a model under another agent and send your next message.
 
@@ -55,9 +55,9 @@ Took the wrong approach? **Clone conversation** to explore another solution, or 
 | Find a decision from an older chat | Ask a local Codex or Claude Code agent to “find the webhook chat in Atlas and summarize why we changed delivery.” The [conversation MCP tools](docs/guide.md#conversation-mcp) can search titles and read replies across projects. |
 | Track usage before a long run | Check context and quota beside the prompt. Open the [usage panel](docs/guide.md#usage-and-resets) for reset times and available credits. |
 
-## Desktop preview
+## Find and recover conversations
 
-The following features are in development and aren’t included in [v0.1.20](https://github.com/TheGP/RemoteCodex/releases/tag/v0.1.20). Screenshots use sample conversations.
+Upgrading from Remote Codex? Your existing settings and conversations carry over. Screenshots use sample conversations.
 
 **Find a message.** Press **Cmd+F** on Mac or **Ctrl+F** on Windows. Use **Enter** and **Shift+Enter** to jump between matches, then **Escape** to close. Older matches appear as history loads. Choose **Load surrounding history** to read nearby messages. Offline search covers loaded messages only.
 
@@ -68,7 +68,7 @@ The following features are in development and aren’t included in [v0.1.20](htt
 
 </details>
 
-**Restore a chat.** Undo an archive within 10 seconds, or open the archive beside Refresh and search by title, folder, or ID. Choose **Restore** to bring the conversation back. The archive lists connected agents. Codex and Claude Code keep their own archives. Remote Codex hides ZCode chats without moving their history.
+**Restore a chat.** Undo an archive within 10 seconds, or open the archive beside Refresh and search by title, folder, or ID. Choose **Restore** to bring the conversation back. The archive lists connected agents. Codex and Claude Code keep their own archives. Remote hides ZCode chats without moving their history.
 
 <img src="docs/screenshots/archive.png" alt="Archive search for webhook showing Codex, Claude Code, and ZCode conversations with Restore buttons" width="540">
 

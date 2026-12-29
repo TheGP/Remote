@@ -24,8 +24,8 @@ const fields = {
 const id = { type: 'string', minLength: 1, maxLength: 200 };
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const tools = [
-  { name: 'list_shortcuts', description: 'List Remote Codex shortcut IDs, labels and modes. Pass an ID to inspect the full prompt and workflow.', inputSchema: schema({ id }) },
-  { name: 'create_shortcut', description: 'Propose a new Remote Codex shortcut or workflow for desktop approval. Does not run it.', inputSchema: schema(fields, ['label', 'prompt']) },
+  { name: 'list_shortcuts', description: 'List Remote shortcut IDs, labels and modes. Pass an ID to inspect the full prompt and workflow.', inputSchema: schema({ id }) },
+  { name: 'create_shortcut', description: 'Propose a new Remote shortcut or workflow for desktop approval. Does not run it.', inputSchema: schema(fields, ['label', 'prompt']) },
   { name: 'update_shortcut', description: 'Propose changes to a shortcut by ID for desktop approval. Omitted fields stay unchanged. Supply a complete workflow to replace it, or null and a mode to convert to a simple shortcut.',
     inputSchema: schema({ id, ...fields, workflow: { anyOf: [fields.workflow, { type: 'null' }] } }, ['id']) }
 ].map(tool => ({ ...tool, annotations: { readOnlyHint: tool.name === 'list_shortcuts', openWorldHint: false } }));

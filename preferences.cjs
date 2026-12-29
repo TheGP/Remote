@@ -68,7 +68,7 @@ function parseShortcutFile(text, existing) {
   let file;
   try { file = JSON.parse(text); } catch { throw new Error('Choose a valid JSON shortcut file.'); }
   if (file?.version !== 1 || !Array.isArray(file.shortcuts) || !file.shortcuts.length || file.shortcuts.length > 50) {
-    throw new Error('Choose a Remote Codex shortcut file with 1–50 shortcuts.');
+    throw new Error('Choose a Remote shortcut file with 1–50 shortcuts.');
   }
   const incoming = normalizeShortcuts(file.shortcuts.map(item => ({
     id: randomUUID(), label: item?.label, prompt: item?.prompt, mode: item?.mode, workflow: item?.workflow

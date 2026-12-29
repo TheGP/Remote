@@ -230,7 +230,7 @@ class WorkspaceRuntime extends EventEmitter {
     if (message.method === 'v4/conversation/frame') { this.frame(message.params); return; }
     if (message.id !== undefined && message.method) {
       if (['interaction/requestPermission', 'interaction/requestUserInput'].includes(message.method)) return;
-      this.write({ id: message.id, error: { code: -32601, message: 'Remote Codex does not support this host request.' } });
+      this.write({ id: message.id, error: { code: -32601, message: 'Remote does not support this host request.' } });
       const sessionId = message.params?.sessionId;
       this.owner.notify('error', { threadId: typeof sessionId === 'string' && sessionId ? threadId(this.cwd, sessionId) : undefined, message: `ZCode requested an unsupported host feature: ${message.method}` });
     }

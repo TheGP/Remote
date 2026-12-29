@@ -12,7 +12,7 @@ The workflow runs unit tests and the Electron UI suite, then builds:
 
 The release appears only after all builds succeed. Downloads include `SHA256SUMS.txt` and generated release notes. Intermediate Actions artifacts expire after one day.
 
-On macOS, extract the ZIP and move **Remote Codex.app** into Applications. These builds are unsigned and not notarized. On Windows, extract the entire ZIP and run **Remote Codex.exe** from inside its folder; keep the accompanying files together.
+On macOS, extract the ZIP and move **Remote.app** into Applications. These builds are unsigned and not notarized. On Windows, extract the entire ZIP and run **Remote.exe** from inside its folder; keep the accompanying files together.
 
 Git tags record the released version. `package.json` sets the starting version for the series; each build stamps its computed version into the packaged app without adding automated commits to `master`. Changing the major/minor series requires an explicit source change.
 

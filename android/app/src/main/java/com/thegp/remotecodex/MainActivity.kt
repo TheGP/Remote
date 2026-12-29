@@ -54,7 +54,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
             !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            setContentView(TextView(this).apply { text = "Update Android System WebView to open Remote Codex." })
+            setContentView(TextView(this).apply { text = "Update Android System WebView to open Remote." })
             return
         }
         web = WebView(this)
@@ -160,7 +160,7 @@ class MainActivity : Activity() {
             "app/settings" -> answer(reply, id, JSONObject().put("configured", loadProfile() != null))
             "app/pair" -> { showPairing(); answer(reply, id, JSONObject.NULL) }
             "app/copy" -> {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Remote Codex", data.optString("text")))
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Remote", data.optString("text")))
                 answer(reply, id, JSONObject.NULL)
             }
             "app/openLink" -> {

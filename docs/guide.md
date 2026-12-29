@@ -1,4 +1,4 @@
-# Remote Codex user guide
+# Remote user guide
 
 [Back to the README](../README.md) · [Android setup](../android/README.md) · [Agent adapters](providers.md)
 
@@ -32,7 +32,7 @@ The desktop model menu groups models by agent. To hand off an idle chat, choose 
 
 **What gets shared?** The new agent receives the title, recent user and assistant text from up to eight turns (20,000 characters total), and up to 30 changed file paths. Earlier attachments, command output, and private reasoning are excluded. The receiving agent uses this context to continue. A handoff can use more input tokens than a regular prompt.
 
-Remote Codex links the native sessions into one timeline on this desktop. Switch back to resume the previous session with updated context. Earlier sessions remain readable in the timeline. Other computers and native CLIs can still show separate sessions. See [providers.md](providers.md) for the adapter contract.
+Remote links the native sessions into one timeline on this desktop. Switch back to resume the previous session with updated context. Earlier sessions remain readable in the timeline. Other computers and native CLIs can still show separate sessions. See [providers.md](providers.md) for the adapter contract.
 
 **Settings → Coding agents** enables Codex, ZCode and Claude Code independently. ZCode and Claude Code start disabled; enable each after installing and configuring its CLI. Executable paths are optional under local settings; use an absolute CLI executable or `.cjs` entry path when automatic discovery is unsuitable. Changing an agent's settings waits for its running tasks to finish while other agents' chats keep running. You can disable every agent and keep the app offline. ZCode and Claude Code offer **Ask before changes** and **Full access** using their native permission modes. Claude Code also supports Plan mode and custom Anthropic-compatible gateways. See [Claude Code setup](providers.md#claude-code-adapter).
 
@@ -42,7 +42,7 @@ Invalid saved connection settings open **Settings** with an error and keep the a
 
 ## Connections
 
-Open **Remote Codex**. It reconnects to your last machine automatically. Click the machine card at bottom left, choose **This machine · Local** or **Remote machine · SSH**, then **Save & connect**. Existing SSH settings stay remote; fresh installations start locally. Local and remote workspace settings are saved separately.
+Open **Remote**. It reconnects to your last machine automatically. Click the machine card at bottom left, choose **This machine · Local** or **Remote machine · SSH**, then **Save & connect**. Existing SSH settings stay remote; fresh installations start locally. Local and remote workspace settings are saved separately.
 
 **Connect** appears only while disconnected. Connection changes are blocked while any chat is working; connecting again with the same settings reuses the running Codex process. Reading chat history never restarts that process.
 
@@ -80,7 +80,7 @@ Click **New conversation → Browse** or **Choose project** to select a folder o
 
 Saved projects appear as collapsible sidebar groups, with five recent conversations and **Load more conversations** below each group. Use **+** beside a project to start a chat in its saved folder. Right-click a project or use its **⋯** menu to rename it or move it up/down. Drag a project heading above or below another project to reorder them; names and order are saved in Codex. **New conversation** continues using the selected project. Drag a conversation onto a project group or back onto **Other conversations** to move it, including into collapsed projects. You can also right-click and choose **Move to project…**, or **No project** to return it to other conversations. Project definitions and conversation membership use Codex's native project API and persist on the connected machine; local and SSH projects stay separate.
 
-Hover a conversation and click its pin icon to move it to the top of its project, or above other conversations when it has no project. Click the pin again to unpin. Pins persist after restarting the app, stay visible beyond the first page of history, and are separate for local Codex and each SSH host/port. Optional sync shares pins between Remote Codex installations.
+Hover a conversation and click its pin icon to move it to the top of its project, or above other conversations when it has no project. Click the pin again to unpin. Pins persist after restarting the app, stay visible beyond the first page of history, and are separate for local Codex and each SSH host/port. Optional sync shares pins between Remote installations.
 
 Hover over a message and click its pin icon to keep a short preview in the slim row above the conversation. Click the preview to show the original message; Codex fetches it directly and caches it until you close the conversation. **Load surrounding history** loads earlier pages only when requested; older agents without direct reads use paginated history. Automatic scrolling pauses while you read. **Jump to latest** resumes following new output. Click the pin again or **×** beside its preview to unpin. Up to 50 message pins per conversation survive restarts, separately for each machine; pins also work while Codex is running.
 
@@ -108,11 +108,11 @@ Right-click an idle chat and choose **Archive conversation** to hide it and clea
 
 ## Conversation titles
 
-New chats show the beginning of the first prompt until a title is ready. Right-click a chat and choose **Rename conversation** to set a permanent title. ZCode’s automatic titles are temporary. Remote Codex requests its own title after the first accepted prompt or when you open an older ZCode chat with the first prompt available.
+New chats show the beginning of the first prompt until a title is ready. Right-click a chat and choose **Rename conversation** to set a permanent title. ZCode’s automatic titles are temporary. Remote requests its own title after the first accepted prompt or when you open an older ZCode chat with the first prompt available.
 
 ### OpenRouter setup
 
-Set `OPENROUTER_API_KEY` in the environment that launches Remote Codex, then start the app. The desktop app also accepts an encrypted `title-key.enc` in its settings folder. The main process reads the key for generated titles and [workflow decisions](#workflows). You can use ordinary chats without an OpenRouter key.
+Set `OPENROUTER_API_KEY` in the environment that launches Remote, then start the app. The desktop app also accepts an encrypted `title-key.enc` in its settings folder. The main process reads the key for generated titles and [workflow decisions](#workflows). You can use ordinary chats without an OpenRouter key.
 
 Title generation sends up to 4,000 characters of the first prompt to OpenRouter and excludes images. The app tries `openai/gpt-4.1-nano` and falls back to `qwen/qwen3-30b-a3b-instruct-2507`. If a title fails the language check, the next attempt tries the other model first. Failed requests leave the preview visible and retry twice at one-minute intervals. Reconnecting or refreshing the sidebar can trigger a later retry. Archiving cancels pending retries. Logs record title outcomes without the prompt or title text.
 
@@ -208,7 +208,7 @@ The default is five iterations, adjustable from 1 to 10. A final check reports w
 
 ## Conversation MCP
 
-Ask a local Codex or Claude Code agent launched by Remote Codex to “find the webhook chat in Atlas and summarize the last reply.” The app registers two read-only tools for the active connection.
+Ask a local Codex or Claude Code agent launched by Remote to “find the webhook chat in Atlas and summarize the last reply.” The app registers two read-only tools for the active connection.
 
 - `search_conversations` accepts an optional query and project name or folder. It returns titles, IDs, providers, dates, working folders and transcript paths when available.
 - `read_conversation` takes a conversation ID and returns user and assistant text. Follow `nextCursor` for older pages. It excludes tool logs, reasoning and attachments. If history is unavailable, open the chat in the app first.
@@ -223,7 +223,7 @@ For local ZCode, add this entry under `mcp.servers` in `~/.zcode/cli/config.json
     "type": "stdio",
     "command": "node",
     "args": [
-      "/Users/you/src/RemoteCodex/conversation-stdio.cjs",
+      "/Users/you/src/Remote/conversation-stdio.cjs",
       "/Users/you/Library/Application Support/Remote Codex/conversation-mcp.json"
     ]
   }
@@ -234,7 +234,7 @@ For local ZCode, add this entry under `mcp.servers` in `~/.zcode/cli/config.json
 
 Ask an agent to “create a workflow that reviews my changes, fixes issues and repeats up to five times.” Use `list_shortcuts` to list shortcuts or inspect one by ID, and `create_shortcut` or `update_shortcut` to propose a change. Review the prompts and settings on the desktop and choose **Save shortcut** within 50 seconds. Saving uses normal shortcut sync and never runs the shortcut.
 
-Local clients configured above get these tools too. For SSH sessions, Remote Codex automatically connects Codex, Claude Code and ZCode to a separate endpoint with only the three shortcut tools. The SSH account can read shortcut and workflow prompts while connected. This needs Node.js on the server and SSH remote Unix socket forwarding. No public port is required.
+Local clients configured above get these tools too. For SSH sessions, Remote automatically connects Codex, Claude Code and ZCode to a separate endpoint with only the three shortcut tools. The SSH account can read shortcut and workflow prompts while connected. This needs Node.js on the server and SSH remote Unix socket forwarding. No public port is required.
 
 ## Diagnostics
 
@@ -285,8 +285,8 @@ npm run package:win
 
 For local macOS updates, run `npm run package:mac` then `npm run install:mac`. Reuse the fixed `dist/Remote Codex-darwin-x64` output instead of per-feature build folders. The installer verifies the staged app, swaps it without restarting running chats, and keeps just one compressed rollback at `~/Applications/.Remote-Codex-rollback.zip`. Old `.Remote-Codex-before-*` folders are removed unless a running app still uses them; after restarting, `npm run cleanup:mac` removes those remaining copies. Cleanup verifies the rollback archive before deleting backups. Builds exclude tests, installer scripts, and icon design previews.
 
-The app bundles its runtime; SSH mode does not need a local Node.js installation. The local macOS script targets Intel Macs and macOS 12+. GitHub releases include separate Intel and Apple silicon builds. Electron 43 is pinned because Electron 44+ requires macOS 13. For an Apple Silicon build, use the same packager command with `--arch=arm64`. Builds are unsigned local builds. Windows output is a portable folder containing `Remote Codex.exe`; copy the whole folder.
+The app bundles its runtime; SSH mode does not need a local Node.js installation. The local macOS script targets Intel Macs and macOS 12+. GitHub releases include separate Intel and Apple silicon builds. Electron 43 is pinned because Electron 44+ requires macOS 13. For an Apple Silicon build, use the same packager command with `--arch=arm64`. Builds are unsigned local builds. Windows output is a portable folder containing `Remote.exe`; copy the whole folder.
 
 The app uses the official [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server) over local or SSH stdio. The desktop client uses a sandboxed renderer, isolated preload, sanitized Markdown and strict SSH host verification. The conversation MCP endpoint listens on loopback.
 
-Remote Codex prevents automatic idle sleep while any chat is working; the screen can still sleep. The hold releases when all chats finish, stop, fail, or disconnect, and when the app exits.
+Remote prevents automatic idle sleep while any chat is working; the screen can still sleep. The hold releases when all chats finish, stop, fail, or disconnect, and when the app exits.

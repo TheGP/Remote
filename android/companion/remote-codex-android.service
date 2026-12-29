@@ -1,5 +1,5 @@
 [Unit]
-Description=Remote Codex Android companion and shared schedule worker
+Description=Remote Android companion and shared schedule worker
 
 [Service]
 Type=simple

@@ -85,6 +85,6 @@ async function main() {
 
 module.exports = { relay };
 if (require.main === module) main().catch(() => {
-  console.error('Connect Remote Codex and restart this MCP client.');
+  console.error('Connect Remote and restart this MCP client.');
   process.exit(1);
 });

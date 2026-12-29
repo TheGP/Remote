@@ -127,7 +127,7 @@ internal class PairingKey(context: Context) {
             var passphrase: ByteArray? = null
             try {
                 passphrase = importedKey.passphrase?.let(::unseal)
-                client.addIdentity("Remote Codex Android", raw, null, passphrase)
+                client.addIdentity("Remote Android", raw, null, passphrase)
             } finally {
                 raw.fill(0)
                 passphrase?.fill(0)
@@ -140,7 +140,7 @@ internal class PairingKey(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, iv))
         val raw = cipher.doFinal(sealed)
-        try { client.addIdentity("Remote Codex Android", raw, null, null) }
+        try { client.addIdentity("Remote Android", raw, null, null) }
         finally { raw.fill(0) }
     }
 }
@@ -166,7 +166,7 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
             override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
             override fun remove(host: String?, type: String?) = Unit
             override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
-            override fun getKnownHostsRepositoryID(): String = "Pinned Remote Codex server"
+            override fun getKnownHostsRepositoryID(): String = "Pinned Remote server"
             override fun getHostKey(): Array<HostKey> = emptyArray()
             override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
         }
@@ -238,7 +238,7 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
                 details.any { "Android companion is unavailable" in it } ->
                     "SSH connected, but the Android companion socket is unavailable. Run systemctl --user status remote-codex-android on the server."
                 details.any { "Cannot find module" in it && "/android/companion/relay.cjs" in it } ->
-                    "SSH connected, but the Android companion relay is missing. Install the Remote Codex Android companion for this SSH account."
+                    "SSH connected, but the Android companion relay is missing. Install the Remote Android companion for this SSH account."
                 else -> {
                     val summary = if (receivedLine) "The Android companion connection closed."
                         else "SSH connected, but the Android companion closed before responding."

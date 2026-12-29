@@ -35,7 +35,13 @@ const manualNames = new Set();
 let titleQueue = Promise.resolve();
 const smoke = process.argv.includes('--smoke-test');
 const localSmoke = smoke && process.argv.includes('--local');
-if (smoke) app.setPath('userData', path.join(app.getPath('temp'), localSmoke ? 'remote-codex-local-smoke' : 'remote-codex-smoke'));
+// Keep the existing profile, single-instance lock and OS credential store across the rename.
+const profile = smoke ? path.join(app.getPath('temp'), localSmoke ? 'remote-codex-local-smoke' : 'remote-codex-smoke')
+  : path.join(app.getPath('appData'), 'Remote Codex');
+fs.mkdirSync(profile, { recursive: true });
+app.setPath('userData', profile);
+app.setPath('sessionData', profile);
+app.setName('Remote Codex');
 if (!app.requestSingleInstanceLock()) app.exit(0);
 app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.show(); window.focus(); } });
 
@@ -44,6 +50,7 @@ function checkSender(event) {
 }
 
 app.whenReady().then(async () => {
+  app.setName('Remote');
   const agents = new Map();
   connection.on('connection', ({ provider, connection: driver }) => {
     const wakeLock = new AgentWakeLock(powerSaveBlocker, driver, working => driver.emit('diagnostic', { event: 'power.keep-awake', details: { working } }));
@@ -494,7 +501,7 @@ app.whenReady().then(async () => {
       view.send('shortcut-proposal', { id, ...proposal });
     });
   }
-  const shortcutFilters = [{ name: 'Remote Codex shortcuts', extensions: ['json'] }];
+  const shortcutFilters = [{ name: 'Remote shortcuts', extensions: ['json'] }];
   ipcMain.handle('export-shortcuts', async (event, shortcuts) => {
     checkSender(event);
     const data = shortcutFile(shortcuts);
@@ -1004,7 +1011,7 @@ app.whenReady().then(async () => {
   });
   if (process.platform === 'darwin') app.dock.setIcon(path.join(__dirname, 'assets/icon.png'));
   const createWindow = () => {
-    window = new BrowserWindow({ width: 1180, height: 800, minWidth: 800, minHeight: 580, show: !smoke, title: 'Remote Codex', icon: path.join(__dirname, 'assets/icon.png'), backgroundColor: '#f9f9f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    window = new BrowserWindow({ width: 1180, height: 800, minWidth: 800, minHeight: 580, show: !smoke, title: 'Remote', icon: path.join(__dirname, 'assets/icon.png'), backgroundColor: '#f9f9f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -1017,7 +1024,7 @@ app.whenReady().then(async () => {
     window.on('closed', () => { startingRuns.clear(); restartable.clear(); releaseEditors(); connection.disconnect(); window = null; });
   };
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    ...(process.platform === 'darwin' ? [{ label: 'Remote Codex', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'quit' }] }] : []),
+    ...(process.platform === 'darwin' ? [{ label: 'Remote', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'quit' }] }] : []),
     { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
     { label: 'View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }] }
   ]));

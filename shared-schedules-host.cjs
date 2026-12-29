@@ -61,7 +61,7 @@ class SharedScheduleDatabase {
       CREATE TRIGGER IF NOT EXISTS reserve_recurring_delivery BEFORE UPDATE OF status ON tasks
         WHEN NEW.status='claimed' AND json_extract(OLD.summary,'$.repeatHours')>0
           AND json_extract(NEW.summary,'$.delivery.occurrence') IS NULL
-        BEGIN SELECT RAISE(ABORT,'Update Remote Codex to send recurring schedules.'); END;
+        BEGIN SELECT RAISE(ABORT,'Update Remote to send recurring schedules.'); END;
       CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, task_id TEXT, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS server_schedule_runners(machine TEXT PRIMARY KEY, owner TEXT NOT NULL);`);

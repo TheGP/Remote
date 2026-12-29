@@ -541,7 +541,7 @@ test('shared repeats survive older edits and cannot be consumed by a one-shot he
   const updated = f.a('edit', { id: task.id, token, patch: { text: 'Changed', runAt: task.runAt } });
   f.a('unlock', { token });
   assert.equal(updated.repeatHours, 24);
-  assert.throws(() => f.first.put({ ...updated, status: 'claimed', delivery: { owner: 'older', token: 'old' } }, due), /Update Remote Codex/);
+  assert.throws(() => f.first.put({ ...updated, status: 'claimed', delivery: { owner: 'older', token: 'old' } }, due), /Update Remote/);
   const claim = f.a('claim', { id: task.id }, due);
   f.a('begin', { id: task.id, token: claim.token }, due);
   assert.equal(f.b('claim', { id: task.id }, due + 86400000), null);

@@ -11,7 +11,7 @@ const cursor = { type: 'string', description: 'Pass nextCursor with the same fil
 const tools = [
   {
     name: 'search_conversations',
-    description: 'Find Remote Codex chats on the connected machine. Search by title or keyword, optionally filtering by project name or folder. Omit query for recent chats. Continue while nextCursor is present, even on empty filtered pages.',
+    description: 'Find Remote chats on the connected machine. Search by title or keyword, optionally filtering by project name or folder. Omit query for recent chats. Continue while nextCursor is present, even on empty filtered pages.',
     inputSchema: { type: 'object', properties: { query: { type: 'string' }, project: { type: 'string' }, cursor }, additionalProperties: false }
   },
   {
@@ -85,7 +85,7 @@ async function createConversationMcp(connection, conversations, directory, { con
     const page = args.cursor ? pages.get(args.cursor) : {};
     if (args.cursor && (page?.key !== key || page.launch !== launch)) throw new Error('Invalid or expired cursor. Start again without a cursor.');
     const valid = () => current() && connection.launchOptions === launch && conversations.shared.key === namespace;
-    const check = () => { if (!valid()) throw new Error('Connection changed. Reconnect to Remote Codex.'); };
+    const check = () => { if (!valid()) throw new Error('Connection changed. Reconnect to Remote.'); };
     check();
     const next = position => {
       const token = randomUUID();
@@ -178,7 +178,7 @@ async function createConversationMcp(connection, conversations, directory, { con
       : older ? next({ ...position, cursor: older, separate: page.separate || Boolean(text) }) : null;
     // Keep just the next split page. Interleaved or oversized reads use the digest-checked fallback.
     if (start && text.length <= maxCachedCharacters) cachedPage = { ...snapshot, token: nextCursor };
-    const notice = !text && !args.cursor && !nextCursor ? 'No message text is available from this provider. Open the chat in Remote Codex to load its history, then retry.' : undefined;
+    const notice = !text && !args.cursor && !nextCursor ? 'No message text is available from this provider. Open the chat in Remote to load its history, then retry.' : undefined;
     const row = withOverrides(thread);
     return { ...describe(row), transcript: text.slice(start, end), nextCursor, notice };
   });

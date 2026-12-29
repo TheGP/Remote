@@ -31,7 +31,7 @@ function preserveWorkflows(saved, shortcuts, removedIds) {
     const item = merged[index];
     if (item?.workflow) continue;
     if (item?.mode !== 'fill' || item.prompt !== old.prompt || item.label !== old.label) {
-      throw new Error('Update Remote Codex before editing or deleting workflow shortcuts.');
+      throw new Error('Update Remote before editing or deleting workflow shortcuts.');
     }
     merged[index] = old;
   }
@@ -63,7 +63,7 @@ class StateDatabase {
       WHEN OLD.kind='shortcuts' AND OLD.value<>NEW.value
         AND EXISTS (SELECT 1 FROM json_each(OLD.value) WHERE type='object' AND json_type(value,'$.workflow')='object')
       BEGIN
-        SELECT RAISE(ABORT, 'Update Remote Codex before editing or deleting workflow shortcuts.')
+        SELECT RAISE(ABORT, 'Update Remote before editing or deleting workflow shortcuts.')
           FROM json_each(OLD.value) AS saved WHERE json_type(saved.value,'$.workflow')='object'
           AND NOT EXISTS (SELECT 1 FROM json_each(NEW.value) AS item
             WHERE item.value->>'id'=saved.value->>'id' AND item.value->>'prompt'=saved.value->>'prompt'

@@ -190,7 +190,7 @@ class CodexConnection extends EventEmitter {
           fragments.push(decoder.end()); receive(fragments.join('')); fragments = [];
         });
       }
-      const result = await this.call('initialize', { clientInfo: { name: 'remote_codex', title: 'Remote Codex', version }, capabilities: { experimentalApi: true } });
+      const result = await this.call('initialize', { clientInfo: { name: 'remote_codex', title: 'Remote', version }, capabilities: { experimentalApi: true } });
       this.write({ method: 'initialized', params: {} });
       if (options.mode === 'ssh' && this.conversationMcp) this.conversationMcp = await this.conversationMcp;
       if (this.child !== child) throw new Error('The agent connection changed.');
