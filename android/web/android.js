@@ -8,7 +8,7 @@
   const agent = { id: 'codex', name: 'Codex', enabled: true, available: true, connected: false };
   let profile = read('android-profile', { mode: 'ssh', sharedServer: true, host: 'Shared Codex server', port: 22, cwd: '/', machine: 'access:android-unpaired', agents: [agent] });
   let sequence = 0, connected = false, active = true, attempted = false, configured = false, metadataTask = null, connectTask = null;
-  let disconnectReason = null;
+  let disconnectReason = null, retryTimer, failures = 0, connectedAt = null;
   const callbacks = new Map();
   const maxInFlight = 12;
   const maxRequestBytes = 1024 * 1024;
@@ -34,6 +34,7 @@
       call.start();
     }
   };
+  let dictationChanged = null;
   const listeners = new Set();
   const emit = message => {
     for (const listener of listeners) listener(message);
@@ -44,6 +45,7 @@
   };
   const request = (method, params = {}, signal, onValidated) => {
     const id = ++sequence;
+    if (method === 'setPin' || method === 'savePreferences') firstMetadata = null;
     const sending = method === 'rpc' && ['turn/start', 'turn/steer'].includes(params.method);
     let cancel;
     return new Promise((resolve, reject) => {
@@ -55,13 +57,22 @@
       }
       onValidated?.();
       const start = () => {
-        const timer = setTimeout(() => {
+        let due = Date.now() + 95000;
+        const call = { resolve, reject, sending };
+        const expire = () => {
+          if (Date.now() > due + 5000) {
+            // The page was asleep. The answer may be waiting to be delivered right after this.
+            due = Date.now() + 10000;
+            call.timer = setTimeout(expire, 10000);
+            return;
+          }
           callbacks.delete(id);
           reject(requestFailure('The shared server did not respond.', sending));
-        }, 95000);
-        callbacks.set(id, { resolve, reject, timer, sending });
+        };
+        call.timer = setTimeout(expire, 95000);
+        callbacks.set(id, call);
         try { bridge.postMessage(line); }
-        catch (error) { callbacks.delete(id); clearTimeout(timer); reject(error); }
+        catch (error) { callbacks.delete(id); clearTimeout(call.timer); reject(error); }
       };
       if (method.startsWith('app/') || callbacks.size < maxInFlight) { start(); return; }
       if (method === 'rpc' && params.method === 'turn/start' && !signal) {
@@ -79,32 +90,87 @@
       drain();
     });
   };
-  const disconnected = message => {
+  const disconnected = (message, paused = false) => {
     if (disconnectReason !== null) return;
     message ||= 'The Android companion connection closed.';
     disconnectReason = message;
     for (const call of waiting) call.reject(Object.assign(new Error(message), { requestNotSent: true }));
     waiting.clear();
     connected = false;
+    early.clear(); opening = null; firstMetadata = null;
     for (const call of callbacks.values()) {
       clearTimeout(call.timer);
       call.reject(requestFailure(message, call.sending));
     }
     callbacks.clear();
-    emit({ method: 'connection/closed', params: { message } });
+    emit({ method: 'connection/closed', params: { message, ...(paused && { paused }) } });
+  };
+  // After connecting, the page asks for the models, the chat list and the last chat, one after the other. Over a phone's
+  // connection every step takes a while. The questions are nearly the same each time, so those of last time go out together
+  // at once, and the page finds the answers waiting.
+  const early = new Map(), earlyMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/turns/list'];
+  let opening = null, firstMetadata = null;
+  const earlyKey = ({ method, params, provider }) => JSON.stringify([method, params, provider ?? null]);
+  const askEarly = () => {
+    const scope = 'android-opening:' + profile.machine, chat = read('android-last-draft:' + profile.machine, null)?.threadId ?? null;
+    const known = read(scope, []);
+    early.clear();
+    for (const { ofChat, ...call } of known) {
+      if (ofChat && !chat) continue;
+      if (ofChat) call.params = { ...call.params, threadId: chat };
+      const answer = request('rpc', call);
+      answer.catch(() => {});
+      early.set(earlyKey(call), { answer, chat: ofChat ? chat : null, list: call.method === 'thread/list' });
+    }
+    // Several parts of the page want these at the start. One answer is enough for all of them.
+    if (known.length) {
+      const metadata = firstMetadata = refreshMetadata(), forget = () => { if (firstMetadata === metadata) firstMetadata = null; };
+      metadata.then(() => setTimeout(forget, 3000), forget);
+    }
+    const current = opening = { chat, calls: new Map() };
+    setTimeout(() => {
+      if (opening !== current) return;
+      opening = null;
+      early.clear();
+      const calls = [...current.calls.values()];
+      if (connected && calls.some(call => call.method === 'thread/list')) write(scope, calls);
+    }, 25000);
+  };
+  const noteOpening = call => {
+    if (!opening || opening.calls.size >= 8 || !earlyMethods.includes(call.method) || call.params?.cursor || call.params?.searchTerm) return;
+    const chat = call.params?.threadId;
+    if (chat && chat !== opening.chat) return;
+    opening.calls.set(earlyKey(call), { ...call, ...(chat && { params: { ...call.params, threadId: null }, ofChat: true }) });
+  };
+  // News about a chat makes an answer that is still waiting old.
+  const outdate = ({ method = '', params }) => {
+    const chat = params?.threadId ?? params?.thread?.id;
+    if (chat) for (const [key, entry] of early) if (entry.chat === chat || entry.list && /^(thread|turn)\//.test(method)) early.delete(key);
+  };
+  // A phone loses its connection often: a weak signal, another network, a server that is busy. While the app is open it tries again.
+  const tryAgain = () => {
+    if (connectedAt !== null && Date.now() - connectedAt > 30000) failures = 0;
+    connectedAt = null;
+    clearTimeout(retryTimer);
+    if (active) retryTimer = setTimeout(() => window.resumeRemoteAndroid(), [3000, 6000, 12000, 20000][Math.min(failures++, 3)]);
   };
   bridge.onmessage = event => {
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.notification) {
-      if (message.notification.method === 'connection/closed') disconnected(message.notification.params.message);
-      else emit(message.notification);
+      if (message.notification.method === 'connection/closed') {
+        disconnected(message.notification.params.message);
+        if (message.notification.params.retry) tryAgain();
+      }
+      else if (message.notification.method === 'dictation/changed') dictationChanged?.(message.notification.params);
+      else { outdate(message.notification); emit(message.notification); }
       return;
     }
     const callback = callbacks.get(message.id);
     if (!callback) return;
     callbacks.delete(message.id);
     clearTimeout(callback.timer);
+    if (message.retry) tryAgain();
     if (message.error) {
       const error = requestFailure(message.error, callback.sending && (message.deliveryUnknown || /timed out|disconnected|connection changed/i.test(message.error)));
       if (message.deliveryUnknown) error.deliveryUnknown = true;
@@ -117,6 +183,7 @@
   const cachedMetadata = () => read('android-metadata:' + profile.machine, { preferences: {}, pins: [] });
   const refreshMetadata = () => {
     if (!connected) return Promise.resolve(cachedMetadata());
+    if (firstMetadata) return firstMetadata;
     if (!metadataTask) {
       const scope = profile.machine;
       metadataTask = request('metadata').then(value => {
@@ -167,6 +234,8 @@
       profile = server;
       write('android-profile', server);
       connected = true;
+      connectedAt = Date.now();
+      askEarly();
       document.body.classList.toggle('server-scheduling', server.serverScheduling === true);
       setTimeout(() => {
         if (!connected) return;
@@ -192,9 +261,16 @@
     },
     providers: async () => profile.agents ?? [agent],
     connect,
-    rpc: (method, params, context) => request('rpc', { method, params, provider: context?.provider, searchPreview: context?.searchPreview }, context?.signal),
+    rpc: (method, params, context) => {
+      const call = { method, params, provider: context?.provider }, key = earlyKey(call), waiting = early.get(key);
+      const ask = () => request('rpc', { ...call, searchPreview: context?.searchPreview }, context?.signal);
+      noteOpening(call);
+      early.delete(key);
+      return waiting ? waiting.answer.catch(ask) : ask();
+    },
     respond: (id, result) => request('respond', { id, result }),
     onNotification: callback => { listeners.add(callback); return () => listeners.delete(callback); },
+    dictation: { act: action => request('app/dictation', { action }), onChange: callback => { dictationChanged = callback; } },
     copyText: text => request('app/copy', { text }),
     openLink: href => request('app/openLink', { href }),
     linkMenu: href => request('app/copy', { text: href }),
@@ -206,7 +282,7 @@
         write('android-metadata:' + profile.machine, { ...cachedMetadata(), preferences: saved });
         return { ...localPreferences(), ...saved };
       }
-      const saved = localPreferences();
+      const saved = localPreferences(), before = localPreferences();
       if (patch.conversationNote) {
         const { machine, threadId, text } = patch.conversationNote;
         saved.conversationNotes ||= {};
@@ -222,6 +298,7 @@
         saved.startupProjects = { ...saved.startupProjects, [machine]: projectId };
       } else Object.assign(saved, patch);
       write('android-preferences', saved);
+      window.remoteCodexSettingsChanged?.(before, saved);
       return { ...saved, ...cachedMetadata().preferences };
     },
     saveConversationState: ({ machine, unread, completions }) => {
@@ -386,11 +463,16 @@
 
   window.pauseRemoteAndroid = () => {
     active = false;
-    if (connected || connectTask) disconnected('Paused. Reconnect to check for new messages.');
+    clearTimeout(retryTimer);
+    failures = 0;
+    if (connected || connectTask) disconnected('Paused. Reconnect to check for new messages.', true);
   };
   window.resumeRemoteAndroid = () => {
     active = true;
-    if (configured && attempted && !connected && !connectTask && typeof state !== 'undefined' && !state.connecting) void window.connectAndroid();
+    if (!configured || !attempted || connected || connectTask || typeof state === 'undefined') return;
+    // An attempt that the pause interrupted needs a moment to end.
+    if (state.connecting) setTimeout(() => { if (active) window.resumeRemoteAndroid(); }, 100);
+    else void window.connectAndroid();
   };
   window.connectAndroid = () => {
     if (!configured) return request('app/pair');

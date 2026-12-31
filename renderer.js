@@ -26,11 +26,16 @@ const composerSending = () => Boolean(composerSend());
 const resending = () => composerSend()?.edit;
 const threadErrors = new Map(), providerErrors = new Map(), draftErrors = new Map();
 let visibleError;
-const timelineView = { following: true, reading: null };
+const timelineView = { following: true, reading: null, height: 0 };
 let previousTimelineTop = 0, previousTimelineSelection = null;
 const recentTimelines = new Map();
-const initialTurnLimit = 8, olderTurnLimit = 25, olderTurnPreloadDistance = 160;
-const cachedTimelineLimit = 4, historyRefreshPageLimit = 4;
+// The chat a phone had open when its connection closed. Coming back to the app shows it as it was and adds only what is new.
+let heldTimeline = null;
+const olderTurnLimit = 25, olderTurnPreloadDistance = 160, savedTurnLimit = 8, handoffTurnLimit = 8;
+// A phone shows the newest messages first and asks for older ones in small steps, because a few turns can be megabytes.
+const initialTurnLimit = api?.mobile ? 2 : 8, olderTurnStep = api?.mobile ? 8 : olderTurnLimit;
+const savedChatLimit = api?.mobile ? 60 : 24;
+const cachedTimelineLimit = api?.mobile ? 12 : 4, historyRefreshPageLimit = 4;
 const pinnedMessages = { saving: false, jumping: null };
 const conversationSync = { paths: {}, pathsMachine: null, status: null, statusOptions: null, refreshing: false, again: false, ownership: new Map(), historyEnabled: false };
 const observedTurns = new Map();
@@ -127,13 +132,13 @@ async function sendHandoff(message, provider, sameConnection) {
     }
   }
   checkReady();
-  const query = { threadId: source.id, limit: initialTurnLimit, sortDirection: 'desc', itemsView: 'full' };
+  const query = { threadId: source.id, limit: handoffTurnLimit, sortDirection: 'desc', itemsView: 'full' };
   const history = await readTimelinePage(query);
   const latest = history.data[0];
   checkReady();
   if (!latest?.id || latest.historic || latest.status === 'inProgress') throw new Error('Wait for the current conversation to finish loading before switching agents.');
   const name = titleOf(source);
-  const context = handoffText(history.data.slice(0, initialTurnLimit), threadProvider(source), name);
+  const context = handoffText(history.data.slice(0, handoffTurnLimit), threadProvider(source), name);
   const result = previous ? await rpc('thread/resume', { threadId: previous.id, excludeTurns: true })
     : await rpc('thread/start', { provider, cwd: source.cwd, historyMode: 'paginated', ...message.access,
       ...(provider === 'codex' && { serviceTier: null }), ...(message.model && { model: message.model }) });
@@ -675,6 +680,15 @@ function changeDraftProvider(projectId) {
     showError(`Could not switch the draft’s provider: ${error.message}`);
   }
 }
+// Shows the last conversation from its saved copy, without waiting for the server.
+async function openSavedThread() {
+  const target = api.lastDraft?.(accessKey())?.target;
+  if (target?.kind !== 'composer' || !target.threadId) return;
+  const preview = state.sidebarPreview;
+  const thread = sidebarThreads(null).get(target.threadId) || [...preview?.threads || [], ...preview?.pinned || []].find(row => row.id === target.threadId)
+    || (await readOfflineHistory([accessKey(), target.threadId]).catch(() => null))?.thread;
+  if (thread && !state.connected && !state.thread) await openThread(thread).catch(showError);
+}
 async function restoreLastDraft(preferredThread = null) {
   if (!api.lastDraft && !preferredThread) return;
   const options = state.options; const saved = api.lastDraft?.(accessKey());
@@ -743,7 +757,7 @@ async function restoreLastDraft(preferredThread = null) {
 const titleOf = thread => activeHandoff(thread.id)?.name || state.names.get(thread.id) || rawThreadTitle(thread);
 const displayedTitle = thread => titleWithIcons(titleOf(thread));
 const isLocal = () => state.options?.mode === 'local';
-const canUseOffline = () => !api?.mobile && state.options?.mode === 'ssh';
+const canUseOffline = () => state.options?.mode === 'ssh';
 const connectedStatus = () => isLocal() ? 'Connected locally' : 'Connected via SSH';
 
 function applyTheme(value) {
@@ -1200,6 +1214,8 @@ function updateBusy(threadId = null) {
   renderFinishedButton();
   renderConversationSyncNotice();
   renderWorkflow();
+  renderUnfinished();
+  renderHelpers();
   for (const button of $('shortcut-buttons').children) {
     if (button.dataset.mode !== 'workflow') button.disabled = shortcutUnavailable({ mode: button.dataset.mode });
   }
@@ -1216,16 +1232,21 @@ function updateBusy(threadId = null) {
   $('attach-images').disabled = composerSending() || state.loading || opening;
   const offline = !state.connected && canUseOffline();
   const offlineStatus = state.offlineHistory === 'cached' ? 'Offline · Saved messages · Drafts stay here'
-    : state.offlineHistory === 'unavailable' ? 'Offline · No saved messages on this computer' : 'Offline · Drafts stay here';
+    : state.offlineHistory === 'unavailable' ? `Offline · No saved messages on this ${api.mobile ? 'phone' : 'computer'}` : 'Offline · Drafts stay here';
   const historyStatus = state.offlineHistory === 'cached'
     ? state.connecting || state.loading ? 'Saved messages · Refreshing conversation…' : 'Saved messages · Live history unavailable'
     : '';
-  $('prompt').disabled = opening || state.loading || state.connecting && !offline || drafts.suspended;
+  // A phone has no other place that says it is still connecting or loading.
+  const linking = Boolean(api.mobile && state.connecting && !state.loading), fetching = Boolean(api.mobile && (state.connecting || state.loading));
+  // Disabling the box closes a phone's keyboard, so the chat that stays open during a reconnect can still be written in.
+  const writable = fetching && state.offlineHistory === 'cached' && !opening;
+  $('prompt').disabled = !writable && (opening || state.loading || state.connecting && !offline || drafts.suspended);
   $('prompt').readOnly = composerSending() || Boolean(state.commandBusy);
   $('timeline').classList.toggle('loading', state.loading && !state.historyView);
-  $('activity').classList.toggle('busy', busy && !waiting);
+  $('timeline').classList.toggle('fetching', Boolean(fetching && state.thread));
+  $('activity').classList.toggle('busy', (busy || fetching) && !waiting);
   $('activity').classList.toggle('waiting', Boolean(waiting));
-  $('activity').textContent = opening ? 'Opening conversation…' : sending ? 'Sending…' : historyStatus && state.connected ? historyStatus : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (compact ? 'Compacting context…' : busy ? `${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…` : offline ? offlineStatus : '');
+  $('activity').textContent = opening ? 'Opening conversation…' : sending ? 'Sending…' : linking && !state.connected ? 'Connecting…' : historyStatus && state.connected ? historyStatus : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (linking ? 'Loading…' : compact ? 'Compacting context…' : busy ? `${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…` : offline ? offlineStatus : '');
   $('model').disabled = state.loading || busy || composerSending() || Boolean(state.messageEdit);
   $('workspace').readOnly = state.sending;
   $('effort').disabled = state.loading || busy;
@@ -1530,8 +1551,19 @@ function setTimelineFollowing(following, reading = null) {
 }
 function timelineAtBottom() {
   const timeline = $('timeline');
-  return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 24;
+  // A message box that just grew hides the end of the chat for a moment. Nobody has scrolled then.
+  // The same goes for a phone that is folded or turned, which breaks all lines anew.
+  if (timelineView.width && timelineView.width !== timeline.clientWidth) return timelineView.following;
+  const covered = Math.max(0, timelineView.height - timeline.clientHeight);
+  return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight - covered < 24;
 }
+// A long message, the phone's keyboard and the rows above the message box take space from the chat. Its end stays in view.
+new ResizeObserver(() => {
+  const { clientHeight: height, clientWidth: width } = $('timeline'), moved = height < timelineView.height || width !== timelineView.width;
+  timelineView.width = width;
+  if (moved && timelineView.following && !timelineView.reading && !state.messageEdit) scrollToBottom();
+  timelineView.height = height;
+}).observe($('timeline'));
 function scrollToBottom(force = false) {
   if (force) setTimelineFollowing(true);
   else if (state.messageEdit) {
@@ -3140,6 +3172,7 @@ function resetThread(folder, projectProvider) {
   rememberTimeline();
   state.historyView = null;
   state.offlineHistory = null;
+  setUnfinished();
   setTimelineFollowing(true);
   pinnedMessages.jumping = null; state.olderHistory = null; $('older-turns').disabled = false;
   saveComposerDraft(); drafts.target = null;
@@ -3309,10 +3342,11 @@ function historyReset(view, epoch, previousEpoch) {
   const cached = epoch && (previousEpoch || view?.historyEpoch || view && historyEpoch(view.turns.values()));
   return cached && cached !== epoch;
 }
-async function readInitialTurns(threadId, view, current) {
+const readLatestTurns = threadId => readTimelinePage({ threadId, sortDirection: 'desc', itemsView: 'full', limit: initialTurnLimit });
+async function readInitialTurns(threadId, view, current, first) {
   const params = { threadId, sortDirection: 'desc', itemsView: 'full' };
-  const readLatest = () => readTimelinePage({ ...params, limit: initialTurnLimit });
-  const latest = await readLatest();
+  const readLatest = () => readLatestTurns(threadId);
+  const latest = await (first || readLatest());
   if (!view || !current()) return latest;
   let epoch = pageHistoryEpoch(latest);
   if (historyReset(view, epoch)) return { ...latest, replaceCached: true, resetEpoch: epoch };
@@ -3338,7 +3372,7 @@ async function readInitialTurns(threadId, view, current) {
   };
   while (history.nextCursor && !seen.has(history.nextCursor) && seen.size < historyRefreshPageLimit && !history.data.some(overlaps)) {
     seen.add(history.nextCursor);
-    const page = await readTimelinePage({ ...params, cursor: history.nextCursor, limit: olderTurnLimit });
+    const page = await readTimelinePage({ ...params, cursor: history.nextCursor, limit: olderTurnStep });
     if (!current()) return latest;
     const pageEpoch = pageHistoryEpoch(page);
     if (historyReset(view, pageEpoch, epoch)) {
@@ -3604,7 +3638,7 @@ const offlineTextFields = (type, text) => type === 'userMessage' ? { content: [{
 function prependOfflineHistory(previous, turns, remaining) {
   const overlap = previous?.turns.findIndex(turn => turn.id === turns[0].id) ?? -1;
   if (overlap <= 0) return;
-  const older = previous.turns.slice(Math.max(0, overlap + turns.length - initialTurnLimit), overlap);
+  const older = previous.turns.slice(Math.max(0, overlap + turns.length - savedTurnLimit), overlap);
   for (const { id, items: savedItems } of older.reverse()) {
     if (!remaining) break;
     const items = [];
@@ -3627,7 +3661,7 @@ async function writeOfflineHistory(key, snapshot, olderTextBudget = 0) {
       store.put({ ...snapshot, turns: snapshot.turns.filter(turn => turn.items.length) }, key);
       const count = store.count();
       count.onsuccess = () => {
-        let excess = count.result - 24;
+        let excess = count.result - savedChatLimit;
         if (excess <= 0) return;
         const oldest = store.index('savedAt').openKeyCursor();
         oldest.onsuccess = () => {
@@ -3652,7 +3686,7 @@ async function writeOfflineHistory(key, snapshot, olderTextBudget = 0) {
 }
 function cacheOfflineHistory(thread) {
   if (!canUseOffline() || !state.connected || state.offlineHistory || state.historyView?.threadId !== thread.id || state.historyLoadFailed) return;
-  const turns = new Map([...state.historyView.turns.keys()].slice(-initialTurnLimit).map(id => [id, { id, items: [] }]));
+  const turns = new Map([...state.historyView.turns.keys()].slice(-savedTurnLimit).map(id => [id, { id, items: [] }]));
   let remaining = 128 * 1024;
   for (let row = $('messages').lastElementChild; row; row = row.previousElementSibling) {
     const record = state.items.get(row.dataset.itemId);
@@ -3669,9 +3703,54 @@ function cacheOfflineHistory(thread) {
     remaining -= clipped.length;
     if (!remaining) break;
   }
-  const snapshot = { thread: { ...sidebarThread(thread), cwd: thread.cwd }, savedAt: Date.now(), turns: [...turns.values()] };
-  writeOfflineHistory([accessKey(), thread.id], snapshot, state.turnCursor && turns.size < initialTurnLimit ? remaining : 0)
+  const snapshot = { thread: { ...sidebarThread(thread), cwd: thread.cwd }, savedAt: Date.now(), updatedAt: thread.updatedAt, turns: [...turns.values()] };
+  writeOfflineHistory([accessKey(), thread.id], snapshot, state.turnCursor && turns.size < savedTurnLimit ? remaining : 0)
     .catch(error => trace('history.offline.cache.failed', { error: error.message }));
+}
+// Phones save the newest chats before anyone opens them. They then show at once, and can be read without a connection.
+const recentChats = { count: 8, slow: 6000, timer: null, running: false };
+function saveRecentChats(delay = 1500) {
+  if (!api.mobile || !canUseOffline()) return;
+  clearTimeout(recentChats.timer);
+  recentChats.timer = setTimeout(() => {
+    if (recentChats.running || !state.connected) return;
+    if (state.connecting || state.loading) { saveRecentChats(); return; }
+    recentChats.running = true;
+    saveChangedChats().catch(error => trace('history.offline.recent.failed', { error: error.message })).finally(() => { recentChats.running = false; });
+  }, delay);
+}
+async function saveChangedChats() {
+  const options = state.options, machine = accessKey();
+  const newest = [...new Map([...state.pinnedThreads.values(), ...state.threads].map(thread => [thread.id, thread])).values()]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, recentChats.count);
+  for (const thread of newest) {
+    if (thread.id === state.thread?.id || thread.needsFolder || state.active.has(thread.id)) continue;
+    const saved = await readOfflineHistory([machine, thread.id]);
+    if (saved && (saved.updatedAt || 0) >= (thread.updatedAt || 0)) continue;
+    // What the person does comes first.
+    if (!state.connected || state.options !== options) return;
+    if (state.loading || state.sending || document.hidden) { saveRecentChats(5000); return; }
+    const started = performance.now();
+    const history = await readLatestTurns(thread.id);
+    if (state.options !== options) return;
+    let remaining = 128 * 1024;
+    const turns = history.data.map(({ id, items = [] }) => {
+      const kept = [];
+      for (const item of [...items].reverse()) {
+        const text = ['userMessage', 'agentMessage', 'plan'].includes(item.type) && offlineItemText(item);
+        if (typeof text !== 'string' || !text || !remaining) continue;
+        const clipped = text.slice(0, remaining);
+        kept.unshift({ id: item.id, type: item.type, startedAtMs: item.startedAtMs, completedAtMs: item.completedAtMs, ...offlineTextFields(item.type, clipped) });
+        remaining -= clipped.length;
+      }
+      return { id, items: kept };
+    }).reverse();
+    if (turns.length && thread.id !== state.thread?.id) {
+      await writeOfflineHistory([machine, thread.id], { thread: { ...sidebarThread(thread), cwd: thread.cwd }, savedAt: Date.now(), updatedAt: thread.updatedAt, turns }, history.nextCursor ? remaining : 0);
+    }
+    // A weak signal is needed for the chat on screen.
+    if (performance.now() - started > recentChats.slow) return;
+  }
 }
 async function showOfflineHistory(thread, selection) {
   const snapshot = await readOfflineHistory([accessKey(), thread.id]).catch(error => trace('history.offline.read.failed', { error: error.message }));
@@ -3757,6 +3836,7 @@ function applyInitialTurns(history, thread, view, completions = [], previous) {
   if (!keepOlder && !history.keepCursor) state.turnCursor = history.nextCursor;
   $('older-turns').hidden = !state.turnCursor;
   const latest = fresh.at(-1);
+  setUnfinished(thread.id, latest);
   if (!messages.childElementCount && !state.turnCursor && latest?.status === 'interrupted' && !latest.items?.length) {
     const notice = document.createElement('p');
     notice.className = 'muted interrupted-empty';
@@ -3788,7 +3868,10 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
   const previousLoadingThread = switching && state.loading ? state.thread?.id : null;
   if (switching) rememberTimeline();
   const stored = recentTimelines.get(thread.id);
-  const cached = !offline && switching && !refreshHistory && stored?.view.options === state.options ? stored : null;
+  const held = !offline && keepOffline && !refreshHistory && heldTimeline?.view.threadId === thread.id ? heldTimeline : null;
+  if (!offline || switching) heldTimeline = null;
+  if (held) held.position = timelinePosition();
+  const cached = held || (!offline && switching && !refreshHistory && stored?.view.options === state.options ? stored : null);
   recentTimelines.delete(thread.id);
   if (!keepOffline && !recoverDrafts) setTimelineFollowing(true);
   pinnedMessages.jumping = null; state.olderHistory = null; $('older-turns').disabled = false;
@@ -3812,7 +3895,8 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
       pendingPrompts.push({ pending, item: record.item });
     }
   }
-  if (keepOffline || recoverDrafts) state.historyView ||= newHistoryView(thread);
+  if (held) restoreCachedTimeline(held);
+  else if (keepOffline || recoverDrafts) state.historyView ||= newHistoryView(thread);
   else {
     state.historyView = null;
     state.offlineHistory = offline ? 'unavailable' : null;
@@ -3827,6 +3911,15 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
       return;
     }
     setThread(thread, true);
+    // Over a phone's connection each answer takes a while, so both questions go out together and the saved messages show until then.
+    const latest = api.mobile && !recoverDrafts ? readLatestTurns(thread.id) : null;
+    latest?.catch(() => {});
+    if (latest && switching && !cached && !refreshHistory) {
+      await showOfflineHistory(thread, selection);
+      if (selection !== state.selection) return;
+      updateBusy(thread.id);
+      if (timelineView.following) scrollToBottom();
+    }
     reopening = reopenedDrafts(thread.id);
     resumeQueueAfterNavigation(previousLoadingThread);
     if (cached) {
@@ -3852,18 +3945,18 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
     if (threadProvider(result.thread) === 'zcode') requestTitle({ ...result.thread, preview: result.titlePrompt });
     const existing = recoverDrafts ? state.historyView : cached?.view;
     const view = existing && (existing.path == null || existing.path === result.thread.path) && existing.cwd === result.thread.cwd ? existing : null;
-    const history = await readInitialTurns(thread.id, view, () => selection === state.selection);
+    const history = await readInitialTurns(thread.id, view, () => selection === state.selection, latest);
     if (selection !== state.selection) return;
     if (handoffTurn?.id && handoffTurn.status === 'inProgress' && state.active.get(thread.id) === handoffTurn.id &&
         !state.finished.has(handoffTurn.id) && !history.data.some(turn => turn.id === handoffTurn.id)) {
       history.data.unshift(handoffTurn);
     }
-    const latest = history.data[0], send = composerSends.get(queueKey(thread.id));
-    if (latest?.id) observedTurns.set(queueKey(thread.id), latest.id);
+    const newest = history.data[0], send = composerSends.get(queueKey(thread.id));
+    if (newest?.id) observedTurns.set(queueKey(thread.id), newest.id);
     const activeDuringRead = state.active.get(thread.id);
     const awaitingTurn = send?.stop ? send.edit.latestTurnId : workflows.get(thread.id)?.turnId;
-    if (awaitingTurn && latest?.id === awaitingTurn && latest.id === activeDuringRead && isTerminalTurn(latest)) {
-      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: latest } });
+    if (awaitingTurn && newest?.id === awaitingTurn && newest.id === activeDuringRead && isTerminalTurn(newest)) {
+      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: newest } });
     }
     clearActiveForHistory(thread.id);
     compacting.delete(thread.id);
@@ -3952,6 +4045,8 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
         refreshReopenedDrafts(thread.id, deferred.completedTurn);
       }
       flushQueue(thread.id).catch(threadErrorHandler(thread.id));
+      // Two short turns may not fill the screen, and then there is nothing to scroll.
+      if (api.mobile && !state.historyLoadFailed) preloadOlderTurns();
     }
   }
 }
@@ -4568,9 +4663,77 @@ function placeFileSummary(card, turnId) {
   while (last && (last === card || last.dataset.turnId !== turnId)) last = last.previousElementSibling;
   if (last && last.nextElementSibling !== card) moveDiffElement($('messages'), card, last.nextElementSibling);
 }
+const helperMarks = { running: '◌', completed: '✓', failed: '×', stopped: '■' };
+const helperTitle = item => item.helper.title || item.command?.split(/\r?\n/)[0] || 'Background agent';
+function helperTime(helper) {
+  const seconds = Math.max(0, Math.round(((helper.endedAtMs || Date.now()) - helper.startedAtMs) / 1000)), minutes = Math.floor(seconds / 60);
+  return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+}
+function helperFacts(helper) {
+  const { steps, tokens } = helper;
+  return [steps ? `${steps} ${steps === 1 ? 'step' : 'steps'}` : '', tokens >= 1000 ? `${Math.round(tokens / 1000)}k tokens` : '', helper.status === 'running' ? '' : helperTime(helper)].filter(Boolean);
+}
+function helperText({ helper, arguments: input, command, aggregatedOutput }) {
+  const task = input?.prompt || command;
+  return [task && `Task\n${task}`, (helper.report || command && aggregatedOutput) && `Report\n${helper.report || aggregatedOutput}`].filter(Boolean).join('\n\n') || 'No details yet.';
+}
+let helperClock;
+/** What works in the background for the open chat, as in the terminal. The steps themselves stay in the activity log. */
+// A failure is only announced once. Whoever opens the chat later has to see why it does not go on.
+function setUnfinished(threadId, turn) {
+  const stopped = turn?.statusKnown !== false && stopsQueue(turn?.status) && turn.items?.length !== 0;
+  state.unfinished = stopped ? { threadId, status: turn.status, reason: String(turn.error?.message || '').split('\n')[0].trim() } : null;
+  renderUnfinished();
+}
+function renderUnfinished() {
+  const note = $('unfinished'), { threadId, status, reason } = state.unfinished || {};
+  note.hidden = !threadId || threadId !== state.thread?.id || state.active.has(threadId);
+  if (note.hidden) return;
+  const text = `${status === 'failed' ? 'This answer stopped because of a problem.' : 'This answer was stopped before it was finished.'}${reason ? ' ' + reason : ''} Nothing is running now. Send a message to go on.`;
+  if (note.textContent === text) return;
+  note.textContent = text;
+  scrollToBottom();
+}
+function renderHelpers() {
+  const bar = $('helpers'), list = bar.lastElementChild, turnId = state.active.get(state.thread?.id);
+  const helpers = turnId ? [...state.items.values()].filter(record => record.turnId === turnId && record.item.helper).map(record => record.item) : [];
+  const hidden = !helpers.length;
+  if (bar.hidden !== hidden) bar.hidden = hidden;
+  const running = helpers.filter(item => item.helper.status === 'running');
+  clearTimeout(helperClock);
+  if (hidden) { list.replaceChildren(); bar.open = false; return; }
+  const agents = running.filter(item => item.helper.kind !== 'command').length, commands = running.length - agents, rest = helpers.length - running.length;
+  bar.firstElementChild.textContent = [agents && `${agents} ${agents === 1 ? 'agent' : 'agents'} working`, commands && `${commands} ${commands === 1 ? 'command' : 'commands'} running`, rest && `${rest} done`].filter(Boolean).join(' · ');
+  bar.classList.toggle('busy', running.length > 0);
+  const rows = new Map([...list.children].map(row => [row.dataset.helper, row]));
+  // What still works comes first.
+  const ordered = [...running, ...helpers.filter(item => !running.includes(item))];
+  for (const [index, item] of ordered.entries()) {
+    const { helper } = item;
+    let row = rows.get(item.id);
+    if (!row) {
+      row = document.createElement('details'); row.className = 'helper'; row.dataset.helper = item.id;
+      const summary = document.createElement('summary'), text = document.createElement('span'), body = document.createElement('pre');
+      for (const [parent, name] of [[summary, 'mark'], [text, 'title'], [text, 'activity']]) { const part = document.createElement('span'); part.className = 'helper-' + name; parent.append(part); }
+      text.className = 'helper-text'; const time = document.createElement('span'); time.className = 'helper-time';
+      summary.append(text, time); row.append(summary, body);
+    }
+    rows.delete(item.id);
+    row.dataset.status = helper.status;
+    const set = (selector, text) => { const part = row.querySelector(selector); if (part.textContent !== text) part.textContent = text; };
+    const doing = { completed: 'Done', failed: 'Failed', stopped: 'Stopped' }[helper.status] || helper.activity || (helper.kind === 'command' ? 'Running' : 'Thinking');
+    set('.helper-mark', helper.status === 'running' ? '' : helperMarks[helper.status]); set('.helper-title', helperTitle(item));
+    set('.helper-activity', [doing, ...helperFacts({ ...helper, status: 'running' })].join(' · ')); set('.helper-time', helperTime(helper)); set('pre', helperText(item));
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  }
+  for (const row of rows.values()) row.remove();
+  if (running.length) helperClock = setTimeout(renderHelpers, 1000);
+}
 function renderToolBody(record, deferImages) {
   const { item, body } = record;
-  if (item.type === 'commandExecution') {
+  if (item.helper) {
+    body.textContent = helperText(item);
+  } else if (item.type === 'commandExecution') {
     body.textContent = (item.command || 'Command') + '\n\n' + (item.aggregatedOutput || (isLocal() ? 'Running locally…' : 'Running on the server…'));
   } else if (item.type === 'fileChange') {
     body.textContent = item.changes?.map(change => `${change.path}\n${change.diff || ''}`).join('\n\n') || '';
@@ -4684,7 +4847,7 @@ function renderItem(item, prepend = false, turnId = null, container = $('message
       if (source) record.body.append(messageImage(source, item.type === 'imageView' ? 'Image preview' : 'Generated image', fromHistory));
       else record.body.textContent = item.failure?.message || (item.status === 'inProgress' ? 'Generating image…' : 'Image is unavailable.');
     } else markdown(record.body, item.type === 'exitedReviewMode' ? item.review : item.text, fromHistory, record);
-  } else if (item.type === 'commandExecution') {
+  } else if (item.type === 'commandExecution' && !item.helper) {
     const command = item.command || 'Command';
     record.label.textContent = `${item.status === 'inProgress' ? '◌' : item.exitCode ? '×' : '✓'} ${command.split(/\r?\n/)[0]}`;
     record.label.title = 'Expand command and output';
@@ -4694,9 +4857,13 @@ function renderItem(item, prepend = false, turnId = null, container = $('message
     record.label.textContent = 'Thinking';
   } else if (item.type === 'contextCompaction') {
     record.label.textContent = { failed: 'Context compaction failed', interrupted: 'Context compaction stopped' }[item.status] || 'Context compaction';
+  } else if (item.helper) {
+    record.label.textContent = `${helperMarks[item.helper.status] || '◌'} ${helperTitle(item)}${helperFacts(item.helper).map(fact => ' · ' + fact).join('')}`;
+    record.label.title = 'Expand task and report';
   } else {
     record.label.textContent = item.type === 'functionCallOutput' ? `${item.namespace || ''} ${item.name || 'Tool result'}` : `${item.server || ''} ${item.tool || item.type} · ${item.status || ''}`;
   }
+  if (item.helper && !historyBatch) renderHelpers();
   if (!isMessage) {
     const deferOutput = item.type === 'commandExecution' || item.type === 'reasoning';
     const canRender = () => record.element.open && (!deferOutput || record.group.open);
@@ -5718,6 +5885,8 @@ function turnSettings(message) {
     ...(threadProvider(message.thread) === 'codex' && (message.review || message.legacySpeed
       ? { serviceTier: speed === 'default' ? null : speed } : { serviceTierForTurn: speed })),
     ...(message.model ? { model: message.model } : {}), ...(effort ? { effort } : {}),
+    // An order from the open Mac screen goes along with a picture of it.
+    ...(message.screen && threadProvider(message.thread) === 'claude' ? { screen: true } : {}),
     approvalPolicy: message.access.approvalPolicy,
     sandboxPolicy: message.access.sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [message.thread.cwd], networkAccess: true } : { type: message.access.sandbox === 'read-only' ? 'readOnly' : 'dangerFullAccess' }
   };
@@ -6709,7 +6878,7 @@ async function send(event, steer = false, action = null) {
   const recoveredSkills = !shortcut && drafts.recovery?.skills;
   const cachedSkills = skillInputs(text, action?.skills || recoveredSkills || []);
   const access = policy();
-  const message = { draftId: crypto.randomUUID(), text, images, input: [...input, ...cachedSkills], access, review: Boolean(action?.review), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings(), machine: accessKey(), thread: state.thread };
+  const message = { draftId: crypto.randomUUID(), text, images, input: [...input, ...cachedSkills], access, review: Boolean(action?.review), ...(action?.screen && { screen: true }), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings(), machine: accessKey(), thread: state.thread };
   const provider = selectedProvider();
   if (delayHours && !api.mobile) message.repeatHours = Number($('send-repeat').value);
   const expectedModel = !message.thread ? composerReasoningModel(provider, message.model)?.model ?? message.model : null;
@@ -6723,6 +6892,7 @@ async function send(event, steer = false, action = null) {
   if (shortcut && message.thread && !switching) {
     try {
       const queue = await enqueueMessage(message, action.paused);
+      if (state.thread?.id === message.thread.id && !turnBlocksSend(message.thread.id)) setTimelineFollowing(true);
       flushQueue(message.thread.id, true).catch(threadErrorHandler(message.thread.id));
       return { failed: queue.paused && !queue.interruptionPause, options, selection };
     } catch (error) { showError(error); return { failed: true, options, selection }; }
@@ -6866,6 +7036,8 @@ async function send(event, steer = false, action = null) {
     operation.previousTurnId = observedTurns.get(key);
     const resume = !steer && !message.review && beginQueueResume(queue, options);
     let turn;
+    // People want to see what they just sent, wherever they were reading.
+    if (sourceVisible()) setTimelineFollowing(true);
     try { turn = await submitMessage(message, steer, true); }
     catch (error) {
       if (!error.sendUnconfirmed) markMobileSend(false);
@@ -7380,6 +7552,7 @@ async function resendMessage(target, text) {
     await refreshEditedThread(result.thread);
     if (!current()) return;
     if (turnBlocksSend(thread.id)) throw new Error('A turn started while the edit was being saved.');
+    setTimelineFollowing(true);
     await submitMessage(message, false, true);
     const previous = queue.messages;
     queue.messages = queue.messages.filter(entry => entry !== message);
@@ -7561,14 +7734,7 @@ async function connect(options) {
     state.connecting = false; status(state.connected ? connectedStatus() : canUseOffline() ? 'Offline' : 'Not connected');
     $('settings-error').textContent = error.message;
     if (!state.connected && !canUseOffline() && !api.mobile && !$('settings-dialog').open) $('settings-dialog').showModal();
-    if (!state.connected && canUseOffline() && !state.thread && !$('prompt').value && !state.images.length) {
-      const target = api.lastDraft?.(accessKey())?.target;
-      if (target?.kind === 'composer' && target.threadId) {
-        const preview = state.sidebarPreview;
-        const thread = sidebarThreads(null).get(target.threadId) || [...preview?.threads || [], ...preview?.pinned || []].find(row => row.id === target.threadId);
-        if (thread) await openThread(thread).catch(showError);
-      }
-    }
+    if (!state.connected && canUseOffline() && !state.thread && !$('prompt').value && !state.images.length) await openSavedThread();
     showError(error); return;
   }
   const offlineThread = !state.connected && canUseOffline() ? state.thread : null;
@@ -7587,7 +7753,8 @@ async function connect(options) {
   state.nativeQueues.clear();
   threadErrors.clear(); providerErrors.clear(); draftErrors.clear(); displayError();
   state.options = options;
-  const keepOffline = previousMachine === accessKey() && state.offlineHistory === 'cached';
+  // A phone reconnects whenever its app is opened again, so there even a chat without saved messages stays open.
+  const keepOffline = Boolean(offlineThread) && previousMachine === accessKey() && (state.offlineHistory === 'cached' || Boolean(api.mobile));
   newChatHistory.clear();
   recentTimelines.clear();
   if (!keepOffline) state.historyView = null;
@@ -7656,6 +7823,11 @@ async function connect(options) {
     showError(error);
   } finally {
     drafts.suspended = false;
+    if (api.mobile && keepOffline && state.thread?.id === offlineThread.id) {
+      const written = $('prompt').value;
+      activateComposerDraft();
+      if ($('prompt').value !== written) { $('prompt').value = written; saveComposerDraft(); }
+    }
     if (state.connected && state.selection === selection) {
       try { await restoreLastDraft(previousMachine === accessKey() ? offlineThread : null); }
       catch (error) { showError(`Could not reopen conversation: ${error.message}`); }
@@ -7663,6 +7835,7 @@ async function connect(options) {
     activateComposerDraft();
     state.connecting = false; status(state.connected ? connectedStatus() : connected ? 'Not connected' : 'Agents disabled');
     refreshAutomaticNewChatModel();
+    if (state.connected) saveRecentChats();
     resumeInterruptedRuns(continuations);
     if (api.mobile && state.connected) for (const queue of state.queues.values()) {
       if (queue.machine === accessKey()) flushQueue(queue.thread.id).catch(threadErrorHandler(queue.thread.id));
@@ -7865,6 +8038,7 @@ function handleNotification(message, reconciledRetry) {
     for (const operation of composerSends.values()) operation.stop?.reject(new Error('Disconnected before confirming the stop.'));
     flushStreamedItems();
     activeChecks.clear();
+    if (api.mobile && state.historyView) { rememberTimeline(); heldTimeline = recentTimelines.get(state.thread?.id) || null; }
     recentTimelines.clear();
     if (canUseOffline() && state.historyView && !state.historyLoadFailed) {
       state.offlineHistory = 'cached';
@@ -7892,7 +8066,7 @@ function handleNotification(message, reconciledRetry) {
     $('folder-dialog').close();
     if (canUseOffline() && !$('search').value.trim()) renderThreads();
     status(canUseOffline() ? 'Offline' : 'Disconnected'); renderRequests();
-    showError(params.message || 'Connection closed', { provider: message.provider, kind: 'connection' });
+    if (!params.paused) showError(params.message || 'Connection closed', { provider: message.provider, kind: 'connection' });
     return;
   }
   if (id !== undefined) {
@@ -8071,6 +8245,7 @@ function handleNotification(message, reconciledRetry) {
       }
     }
     if (requestsChanged) renderRequests(params.threadId); else updateBusy(params.threadId);
+    if (currentTurn && state.thread?.id === params.threadId) setUnfinished(params.threadId, { ...params.turn, items: undefined });
     if (params.turn.error) showError(params.turn.error, { threadId: params.threadId, provider: message.provider });
     if (firstCompletion) refreshCompletedProject(params.threadId);
     if (currentTurn && (firstCompletion || pending?.reopened)) refreshReopenedDrafts(params.threadId, completedDraftTurn);
@@ -8090,6 +8265,7 @@ function handleNotification(message, reconciledRetry) {
     }
     showError(params.error?.message || params.message || `${agentName(provider)} reported an error.`, context);
   }
+  if (firstCompletion && params.threadId !== state.thread?.id) saveRecentChats(4000);
   if (!state.thread || params.threadId !== state.thread.id) return;
   if (state.historyEvents && (method.startsWith('item/') || method === 'turn/completed' || method === 'turn/started')) { state.historyEvents.push(message); return; }
   if (state.historyView?.threadId === state.thread.id && (method.startsWith('item/') || method === 'turn/completed' || method === 'turn/started')) {
@@ -8948,7 +9124,7 @@ function loadOlderTurns() {
   const current = () => state.olderHistory === operation && state.selection === selection && state.connected && state.turnCursor === turnCursor;
   $('older-turns').disabled = true;
   operation.promise = (async () => { try {
-    const result = await readTimelinePage({ threadId: thread.id, cursor: turnCursor, limit: olderTurnLimit, sortDirection: 'desc', itemsView: 'full' });
+    const result = await readTimelinePage({ threadId: thread.id, cursor: turnCursor, limit: olderTurnStep, sortDirection: 'desc', itemsView: 'full' });
     if (!current()) return;
     if (historyReset(state.historyView, pageHistoryEpoch(result))) return openThread(thread, true);
     const height = $('timeline').scrollHeight, top = $('timeline').scrollTop;
@@ -9129,13 +9305,15 @@ async function init() {
   state.options = options;
   restoreSidebar();
   if (state.sidebarPreview) { restoreUnread(); renderThreads(); }
+  renderShortcuts(); renderShortcutSaveStatus(preferences.shortcutMoveQueued);
   if (canUseOffline()) {
     connectionLabels();
     $('workspace').value = options.cwd;
     $('thread-path').textContent = options.cwd;
-    activateComposerDraft();
+    if (api.mobile) await openSavedThread();
+    if (!state.thread) activateComposerDraft();
   }
-  renderShortcuts(); renderShortcutSaveStatus(preferences.shortcutMoveQueued);
+  if (api.mobile) document.body.classList.add('started');
   await restoreQueues();
   await refreshSchedules();
   agents.available = await api.providers();
