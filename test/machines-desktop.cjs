@@ -30,6 +30,7 @@ for (const { id, name } of profiles) {
   }
   registerDraftIpc({ on: (key, fn) => ipcMain.on(prefix + key, fn), handle }, drafts, () => {});
   handle('settings', settings);
+  handle('logo', () => 'classic');
   handle('schedule-sharing', () => ({ enabled: false }));
   handle('providers', () => providers);
   handle('connect', () => { connections.push(id); return { options: settings(), connected: true }; });
@@ -54,8 +55,9 @@ for (const { id, name } of profiles) {
 }
 const broken = randomUUID();
 profiles.push({ id: broken, name: 'Broken', error: 'Invalid saved scheduled tasks.' });
-ipcMain.handle('update-machine', (_, change) => {
+ipcMain.handle('update-machine', async (_, change) => {
   if (change.action === 'add') {
+    await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(change.options.host, 'user@test');
     assert.equal(change.autoConnect, false);
     profiles.push({ id: remote, name: change.name, autoConnect: false });
@@ -66,7 +68,7 @@ ipcMain.handle('update-machine', (_, change) => {
 });
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, preload: path.resolve(__dirname, '..', 'preload.cjs') } });
-  win.webContents.on('console-message', (_, details) => { if (details.level === 'error') console.error(details.message); });
+  win.webContents.on('console-message', event => { if (event.level === 'error') console.error(event.message); });
   const evaluate = script => win.webContents.executeJavaScript(script);
   const wait = async check => {
     for (let i = 0; i < 160; i++) {
@@ -232,7 +234,7 @@ app.whenReady().then(async () => {
     const form = document.getElementById('machine-settings');
     form.elements.add.click(); form.elements.host.value = 'user@test'; form.elements.displayName.value = 'Studio';
     form.elements.autoConnect.checked = false; form.elements.save.click()`);
-  await wait(child + "?.querySelector('#server-status')?.textContent === 'Not connected'");
+  await wait("document.querySelector('iframe')?.contentDocument?.querySelector('#server-status')?.textContent === 'Not connected'");
   assert.deepEqual(connections.sort(), ['primary', remote].sort());
   await evaluate(child + ".querySelector('#connect').click()");
   await wait(() => connections.length === 3);
