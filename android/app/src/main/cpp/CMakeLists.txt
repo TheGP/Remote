@@ -24,6 +24,8 @@ FetchContent_Declare(transcribe
     URL https://github.com/handy-computer/transcribe.cpp/archive/refs/tags/v0.6.0.tar.gz
     URL_HASH SHA256=ae169b69f2406878d61401c2779f7ba33e7de9328b6703362add4aabfcb28253)
 FetchContent_MakeAvailable(transcribe)
+# v0.6.0 assumes it is the top-level CMake project when exporting headers.
+target_include_directories(transcribe PUBLIC "${transcribe_SOURCE_DIR}/include")
 
 add_library(speech SHARED speech.cpp)
 target_compile_features(speech PRIVATE cxx_std_17)
