@@ -1,4 +1,4 @@
-# Remote Codex for iPhone
+# Remote for iPhone
 
 The iPhone app uses the same chat page as the desktop and Android apps and connects over SSH to the Mac or Linux server where Codex or Claude Code runs. It needs iOS 18 or newer. The scope matches the [Android app](../android/README.md): shared pins, shortcuts and schedules work, while file editing, image attachments and ZCode are outside this build.
 

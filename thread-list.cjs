@@ -9,7 +9,7 @@ class ThreadList {
   async list(params, load, current, maxLimit = Number.MAX_SAFE_INTEGER) {
     const search = params.searchTerm?.toLowerCase() || '', sort = params.sortKey === 'created_at' ? 'createdAt' : 'updatedAt';
     const direction = params.sortDirection === 'asc' ? 1 : -1;
-    const signature = JSON.stringify([search, sort, direction]), limit = params.limit ?? 50;
+    const signature = JSON.stringify([search, sort, direction, params.archived === true]), limit = params.limit ?? 50;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > maxLimit) throw new Error('Invalid conversation list page size.');
     const filter = params.workspaceFilter;
     if (filter != null && (!Array.isArray(filter.folders) || filter.folders.some(folder => typeof folder !== 'string') || typeof filter.exclude !== 'boolean')) throw new Error('Invalid conversation workspace filter.');
@@ -23,13 +23,15 @@ class ThreadList {
       view = snapshot?.views.get(filterKey);
       if (!snapshot || snapshot.signature !== signature || !view || view.id !== viewId || !Number.isSafeInteger(offset) || offset < 1 || offset >= view.data.length) throw expired();
     } else {
-      let loading = this.loads.get(signature);
+      // Only the first page selects archived IDs. Further pages use the same snapshot.
+      const loadKey = params.archivedIds ? JSON.stringify([signature, params.archivedIds]) : signature;
+      let loading = this.loads.get(loadKey);
       if (!loading) {
         loading = (async () => ({ id: randomUUID(), signature, data: await load({ search, sort, direction }), views: new Map() }))();
-        this.loads.set(signature, loading);
+        this.loads.set(loadKey, loading);
       }
       try { snapshot = await loading; }
-      finally { if (this.loads.get(signature) === loading) this.loads.delete(signature); }
+      finally { if (this.loads.get(loadKey) === loading) this.loads.delete(loadKey); }
       view = snapshot.views.get(filterKey);
       if (!view) {
         const folders = filter && new Set(filter.folders);

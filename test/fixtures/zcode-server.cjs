@@ -79,7 +79,9 @@ function command(request) {
   const envelope = request.params, payload = envelope.payload || {};
   const value = sessions.get(envelope.sessionId);
   if (envelope.type === 'createSession') {
-    const id = payload.sessionId || 'created-session'; sessions.set(id, snapshot(id, 'New conversation'));
+    const id = payload.sessionId || 'created-session', created = snapshot(id, 'New conversation');
+    created.meta.titleSource = 'default';
+    sessions.set(id, created);
     return ack(request, envelope, { type: 'createSession', sessionId: id });
   }
   if (envelope.type === 'sendText' || envelope.type === 'editUserQuery') {
@@ -173,6 +175,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'skills/referenceCatalog') return respond(request, { skills: [{ name: 'scout', description: 'Verify an activity', path: request.params.workspace.workspacePath + '/scout skill/SKILL.md', enabled: true }] });
   if (request.method === 'mcp/list') return respond(request, { statuses: { scout: request.params.mode === 'connect' ? { status: 'connected', toolCount: 5 } : { status: 'disconnected', toolCount: 0 } } });
   if (request.method === 'remote-codex/account') return respond(request, { account: { provider: 'Fixture', name: 'Test user' } });
+  if (request.method === 'remote-codex/use-reset') return respond(request, { outcome: 'reset' });
   if (request.method === 'remote-codex/usage') return respond(request, {
     rateLimits: { limitId: 'zcode', primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 1800000000 } },
     plan: { name: 'GLM Coding Plan', expiresAt: 1800010000 }
@@ -219,6 +222,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 process.on('message', control => {
   const value = sessions.get(control.sessionId || 'history-session');
+  if (control.action === 'title') return delta(value.sessionId, [{ op: 'state.updated', patch: { meta: control.meta } }]);
   if (control.action === 'publish-edit') { const publish = deferredEdits.get(value.sessionId); deferredEdits.delete(value.sessionId); return publish?.(); }
   if (control.action === 'close') return process.exit(0);
   if (control.action === 'long-turn') {

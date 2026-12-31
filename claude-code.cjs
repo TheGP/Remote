@@ -11,11 +11,12 @@ const { rawThreadTitle, matchesTitleText } = require('./title-icons.js');
 const { readClaudeTokenUsage } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
 
-const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile'];
+const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/unarchive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile', 'skills/list'];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxImageBytes = 20 * 1024 * 1024;
 const historyCacheLimit = 4;
 const historyCacheBytes = 64 * 1024 * 1024;
+const peerReadAttempts = 3;
 const steeringAckTimeoutMs = 90000;
 const steeringResultGraceMs = 10000;
 const pendingHistorySaves = new Map();
@@ -69,6 +70,12 @@ function page(data, params, defaultLimit = 50) {
   return { data: data.slice(offset, offset + limit), nextCursor: offset + limit < data.length ? String(offset + limit) : null };
 }
 
+function latestHeader(headers) {
+  let latest;
+  for (const header of headers) if (!latest || header.startedAtMs >= latest.startedAtMs) latest = header;
+  return latest;
+}
+
 function userContent(content) {
   return blocksOf(content).flatMap(part => {
     if (part.type === 'text') return [{ type: 'text', text: part.text }];
@@ -76,15 +83,46 @@ function userContent(content) {
     return [];
   });
 }
+async function claudeSkills(cwd, config) {
+  const skills = new Map();
+  for (const root of [config, path.join(cwd, '.claude')]) {
+    const directory = path.join(root, 'skills');
+    const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if ((!entry.isDirectory() && !entry.isSymbolicLink()) || !/^[\w.-]+$/.test(entry.name)) continue;
+      const file = path.join(directory, entry.name, 'SKILL.md');
+      try {
+        const stat = await fs.promises.stat(file);
+        if (!stat.isFile()) continue;
+        const source = stat.size <= 256 * 1024 ? await fs.promises.readFile(file, 'utf8') : '';
+        const header = source.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || '';
+        const description = header.match(/^description:[ \t]*(.+)$/m)?.[1]?.trim() || '';
+        skills.set(entry.name, { name: entry.name, description, path: file, enabled: true });
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
+      }
+    }
+  }
+  return { cwd, skills: [...skills.values()] };
+}
+
 function nativeInput(input) {
-  return input.flatMap(part => {
-    if (part.type === 'text') return [{ type: 'text', text: part.text }];
-    if (part.type === 'skill') return [];
+  const content = input.map(part => {
+    if (part.type === 'text') return { type: 'text', text: part.text };
+    if (part.type === 'skill') {
+      if (typeof part.name !== 'string' || !/^[\w.-]+$/.test(part.name)) throw new Error('Invalid Claude Code skill name.');
+      return { type: 'text', text: `Use the Skill tool to invoke /${part.name} for this request.` };
+    }
     if (part.type !== 'image') throw new Error('Claude Code does not support this attachment type.');
     const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/=]+)$/.exec(part.url || '');
     if (!match || match[2].length > Math.ceil(maxImageBytes / 3) * 4) throw new Error('Claude Code requires a supported image of at most 20 MB.');
-    return [{ type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } }];
+    return { type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } };
   });
+  const prompt = userContent(content.filter((_, index) => input[index].type !== 'skill'));
+  return { content, prompt };
 }
 function assistantItem(id, part, at, status = 'completed') {
   const base = { id, startedAtMs: at };
@@ -193,7 +231,9 @@ class ClaudeCodeConnection extends EventEmitter {
     this.historyCache = new Map();
     this.historyReads = new Map();
     this.runs = new Map();
-    this.starting = new Set();
+    this.locks = new Map();
+    this.closing = new Map();
+    this.peerChecks = new Map();
     this.pendingSaves = new Map();
     this.discoverySequence = 0;
     this.appliedDiscovery = 0;
@@ -223,17 +263,19 @@ class ClaudeCodeConnection extends EventEmitter {
       if (!file.endsWith('.json') || !uuid.test(file.slice(0, -5))) continue;
       const threadId = file.slice(0, -5);
       try {
-        const record = sessionMetadata(await fs.promises.readFile(path.join(this.store, file), 'utf8'), threadId);
+        let record = sessionMetadata(await fs.promises.readFile(path.join(this.store, file), 'utf8'), threadId);
         if (this.session !== session) throw new Error('Claude Code connection changed.');
         // Migrate the old session snapshot only after every turn is saved separately.
-        if (record.turns?.length) {
+        if (record.turns?.length) this.withWriter(threadId, () => {
+          record = this.readMetadata(threadId);
+          if (!record.turns?.length) return;
           for (const turn of record.turns) {
             if (!Array.isArray(turn?.items) || !turn.items.length) throw new Error('Invalid Claude Code turn.');
             if (!fs.existsSync(this.turnFile(record.id, turn.id))) this.saveTurn(record.id, turn);
           }
           record.indexStamp = null;
           this.saveMetadata(record);
-        }
+        });
         delete record.turns;
         this.sessions.set(record.id, record);
       } catch (error) {
@@ -262,8 +304,153 @@ class ClaudeCodeConnection extends EventEmitter {
     return value;
   }
   writeJson(file, value) {
-    fs.writeFileSync(file + '.tmp', JSON.stringify(this.redact(value)), { mode: 0o600 });
-    fs.renameSync(file + '.tmp', file);
+    const temp = file + '.' + randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(temp, JSON.stringify(this.redact(value)), { mode: 0o600 });
+      fs.renameSync(temp, file);
+    } catch (error) {
+      try { fs.unlinkSync(temp); } catch {}
+      throw error;
+    }
+  }
+  // SQLite releases the exclusive file lock even if the SSH bridge dies.
+  sessionLock(id) {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(path.join(this.store, id + '.lock'));
+    try { db.exec('BEGIN EXCLUSIVE'); return db; }
+    catch (error) {
+      db.close();
+      if (error.errcode === 5) return null;
+      throw error;
+    }
+  }
+  releaseSession(id, child) {
+    const lock = this.locks.get(id);
+    this.locks.delete(id);
+    const release = () => {
+      try { fs.rmSync(path.join(this.store, id + '.running'), { force: true }); }
+      catch (error) { this.emit('diagnostic', { event: 'claude.marker.remove.failed', details: { threadId: id, reason: error.code } }); }
+      finally { lock.close(); }
+    };
+    if (!child || child.exitCode != null || child.signalCode != null) return release();
+    // A kill request does not mean the CLI has stopped writing native history.
+    const timer = setTimeout(() => child.kill('SIGKILL'), 1000);
+    timer.unref();
+    this.closing.set(id, new Promise(resolve => {
+      const exited = () => {
+        child.off('exit', exited);
+        child.off('close', exited);
+        clearTimeout(timer);
+        release();
+        this.closing.delete(id);
+        resolve();
+      };
+      child.once('exit', exited);
+      child.once('close', exited);
+    }));
+  }
+  peerRunning(id) {
+    if (this.locks.has(id) || this.closing.has(id) || !fs.existsSync(path.join(this.store, id + '.lock'))) return false;
+    const lock = this.sessionLock(id);
+    lock?.close();
+    return !lock;
+  }
+  stopPeerCheck(id) {
+    clearInterval(this.peerChecks.get(id)?.timer);
+    this.peerChecks.delete(id);
+  }
+  async pollPeer(id, check) {
+    const current = () => this.peerChecks.get(id) === check && !this.locks.has(id) && !this.closing.has(id);
+    if (check.reading || !current()) return;
+    const report = error => {
+      if (!check.reported) this.emit('diagnostic', { event: 'claude.peer.check.failed', details: { threadId: id, reason: error.code } });
+      check.reported = true;
+    };
+    const watchedId = check.turnId || check.pendingTurnId;
+    let saved, stamp;
+    try {
+      if (this.peerRunning(id)) return;
+      if (watchedId) {
+        stamp = this.indexStamp(id);
+        const metadata = this.readMetadata(id);
+        const headers = metadata?.turnIndex || [];
+        saved = headers.find(turn => turn.id === watchedId);
+        if (saved) {
+          check.turnId = saved.id;
+          saved = latestHeader(headers);
+        }
+        if (check.turnId && (!saved || saved.status === 'inProgress' || metadata.indexStamp !== stamp)) {
+          check.reading = true;
+          saved = this.header(await this.readSavedTurn(id, saved?.id || check.turnId));
+        }
+      }
+    } catch (error) {
+      if (!current()) return;
+      report(error);
+      if (stamp === undefined) return;
+      saved = null;
+    } finally { check.reading = false; }
+    if (!current()) return;
+    if (watchedId) {
+      // Validate both successful and failed reads against the same history before releasing the queue.
+      let lock;
+      try {
+        lock = this.sessionLock(id);
+        if (!lock || this.indexStamp(id) !== stamp) { check.retries = 0; return; }
+      } catch (error) { return report(error); }
+      finally { lock?.close(); }
+      // Let the writer retry a pending save before treating the turn as abandoned.
+      if ((!saved || saved.status === 'inProgress') && ++check.retries < peerReadAttempts) return;
+      if (check.turnId) saved ||= { id: check.turnId, status: 'interrupted' };
+    }
+    this.stopPeerCheck(id);
+    if (saved) {
+      // A second task can start and finish between polls. Match its completion to its own start.
+      if (saved.id !== check.turnId) this.notify('turn/started', { threadId: id, turn: { id: saved.id, status: 'inProgress', fromPeer: true } });
+      // Only a confirmed completion can release queued messages.
+      const turn = ['completed', 'failed'].includes(saved.status) ? saved : { id: saved.id, status: 'interrupted' };
+      this.notify('turn/completed', { threadId: id, turn, fromPeer: true });
+    }
+    this.notify('thread/status/changed', { threadId: id, status: { type: 'idle' } });
+  }
+  observePeer(id, headers) {
+    if (!this.peerRunning(id)) return;
+    let check = this.peerChecks.get(id);
+    if (!check) {
+      check = { retries: 0 };
+      check.timer = setInterval(() => this.pollPeer(id, check), 1000);
+      check.timer.unref();
+      this.peerChecks.set(id, check);
+    }
+    if (!headers) return true;
+    let turnId;
+    try { turnId = fs.readFileSync(path.join(this.store, id + '.running'), 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (headers.some(header => header.id === turnId && header.status === 'inProgress')) {
+      if (check.turnId !== turnId) check.retries = 0;
+      check.turnId = turnId;
+      return turnId;
+    }
+    // The writer publishes the ID before startup succeeds. Only a saved turn can complete.
+    if (!check.turnId && uuid.test(turnId)) check.pendingTurnId = turnId;
+    return true;
+  }
+  withWriter(id, write) {
+    if (this.locks.has(id)) return write();
+    const lock = this.sessionLock(id);
+    if (!lock) throw new Error('This Claude Code conversation is already running on another connection.');
+    try { return write(); } finally { lock.close(); }
+  }
+  readMetadata(id) {
+    try { return sessionMetadata(fs.readFileSync(path.join(this.store, id + '.json'), 'utf8'), id); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  refreshMetadata(record) {
+    const latest = this.readMetadata(record.id);
+    if (!latest) return;
+    const { turns, turnIndex, indexStamp, ...fields } = latest;
+    Object.assign(record, fields);
+    return latest;
   }
   saveMetadata(record) {
     const { turns, index, loadingIndex, ...metadata } = record;
@@ -301,16 +488,16 @@ class ClaudeCodeConnection extends EventEmitter {
   async readSavedTurn(id, turnId) {
     const turn = JSON.parse(await fs.promises.readFile(this.turnFile(id, turnId), 'utf8'));
     if (turn.id !== turnId || !Array.isArray(turn.items) || !turn.items.length) throw new Error('Invalid saved Claude Code turn.');
-    if (turn.status === 'inProgress') turn.status = 'interrupted';
     return turn;
   }
-  async loadIndex(record) {
+  async loadIndex(record, refreshed, readOnly = false) {
     let stamp = this.indexStamp(record.id);
     if (record.index && record.indexStamp === stamp) return record.index;
     const session = this.session;
     if (!record.loadingIndex) record.loadingIndex = (async () => {
-      let headers = record.turnIndex;
-      const rebuild = record.indexStamp !== stamp || !Array.isArray(headers) || headers.some(entry => !uuid.test(entry?.id || '') || !Number.isFinite(entry.startedAtMs));
+      const snapshot = refreshed || (record.indexStamp === stamp ? record : this.readMetadata(record.id));
+      let headers = snapshot?.turnIndex;
+      const rebuild = snapshot?.indexStamp !== stamp || !Array.isArray(headers) || headers.some(entry => !uuid.test(entry?.id || '') || !Number.isFinite(entry.startedAtMs));
       while (rebuild) {
         let files;
         try { files = await fs.promises.readdir(path.join(this.store, record.id)); }
@@ -328,16 +515,16 @@ class ClaudeCodeConnection extends EventEmitter {
       if (this.session !== session) throw new Error('Claude Code connection changed.');
       record.indexStamp = stamp;
       delete record.turnIndex;
-      record.index = new Map(headers.map(entry => [entry.id, entry.status === 'inProgress' ? { ...entry, status: 'interrupted' } : entry]));
+      record.index = new Map(headers.map(entry => [entry.id, entry]));
       record.turns ||= new Map();
       for (const turn of record.turns.values()) record.index.set(turn.id, this.header(turn));
-      if (rebuild && this.sessions.get(record.id) === record && !this.pendingSaves.has(record.id)) {
+      if (rebuild && !readOnly && this.sessions.get(record.id) === record && !this.pendingSaves.has(record.id)) {
         // A peer may have renamed or archived the chat during the scan.
         try {
-          const file = path.join(this.store, record.id + '.json');
-          const { turns, turnIndex, indexStamp, ...latest } = sessionMetadata(fs.readFileSync(file, 'utf8'), record.id);
-          Object.assign(record, latest);
-          if (!turns?.length && !record.archived) this.saveMetadata({ ...latest, index: record.index, indexStamp: stamp });
+          this.withWriter(record.id, () => {
+            const latest = this.refreshMetadata(record);
+            if (latest && !latest.turns?.length && !record.archived) this.saveMetadata(record);
+          });
         } catch (error) {
           this.emit('diagnostic', { event: 'claude.index.save.failed', details: { threadId: record.id, reason: error.code || 'invalid snapshot' } });
         }
@@ -349,7 +536,7 @@ class ClaudeCodeConnection extends EventEmitter {
   persist(record, turn) {
     let pending = this.pendingSaves.get(record.id);
     if (!pending) {
-      this.pendingSaves.set(record.id, pending = { record, turns: new Map() });
+      this.pendingSaves.set(record.id, pending = { record, turns: new Map(), changed: new Set() });
       pendingHistorySaves.set(this.store, this.pendingSaves);
     }
     if (turn) {
@@ -357,6 +544,7 @@ class ClaudeCodeConnection extends EventEmitter {
       record.index.set(turn.id, this.header(turn));
       record.turns.set(turn.id, turn);
       pending.turns.set(turn.id, this.redact(turn));
+      pending.changed.add(turn.id);
     }
     this.flushSaves(record.id);
   }
@@ -364,15 +552,30 @@ class ClaudeCodeConnection extends EventEmitter {
     for (const [threadId, pending] of this.pendingSaves) {
       if (id && threadId !== id) continue;
       let failure;
-      for (const [turnId, turn] of pending.turns) {
-        try {
-          pending.record.indexStamp = this.saveIndexedTurn(pending.record, turn);
-          pending.turns.delete(turnId);
-          if (turn.status !== 'inProgress') pending.record.turns.delete(turnId);
-        } catch (error) { failure ||= error; }
-      }
-      try { this.saveMetadata(pending.record); }
-      catch (error) { failure ||= error; }
+      try {
+        this.withWriter(threadId, () => {
+          if (!this.locks.has(threadId)) {
+            const { record, changed } = pending;
+            const { updatedAt, nativeHistory } = record;
+            const latest = this.refreshMetadata(record);
+            if (latest) {
+              record.updatedAt = Math.max(updatedAt || 0, latest.updatedAt || 0);
+              record.nativeHistory ||= nativeHistory;
+              for (const header of latest.turnIndex || []) {
+                if (!changed.has(header.id)) record.index.set(header.id, header);
+              }
+            }
+          }
+          for (const [turnId, turn] of pending.turns) {
+            try {
+              pending.record.indexStamp = this.saveIndexedTurn(pending.record, turn);
+              pending.turns.delete(turnId);
+              if (turn.status !== 'inProgress') pending.record.turns.delete(turnId);
+            } catch (error) { failure ||= error; }
+          }
+          this.saveMetadata(pending.record);
+        });
+      } catch (error) { failure ||= error; }
       if (!failure) this.pendingSaves.delete(threadId);
       else if (!pending.reported) {
         pending.reported = true;
@@ -399,12 +602,16 @@ class ClaudeCodeConnection extends EventEmitter {
     const native = new Map(), metadata = new Map();
     for (const directory of directories.filter(entry => entry.isDirectory())) {
       const folder = path.join(root, directory.name);
-      for (const entry of await fs.promises.readdir(folder, { withFileTypes: true }).catch(() => [])) {
-        const id = entry.name.slice(0, -6);
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl') || !uuid.test(id)) continue;
-        const file = path.join(folder, entry.name), stat = await fs.promises.stat(file).catch(() => null);
-        if (!stat || (native.get(id)?.mtime || 0) > stat.mtimeMs) continue;
-        native.set(id, { file, mtime: stat.mtimeMs, createdAt: stat.birthtimeMs });
+      const files = await fs.promises.readdir(folder, { withFileTypes: true }).catch(() => []);
+      for (let offset = 0; offset < files.length; offset += 32) {
+        await Promise.all(files.slice(offset, offset + 32).map(async entry => {
+          const id = entry.name.slice(0, -6);
+          if (!entry.isFile() || !entry.name.endsWith('.jsonl') || !uuid.test(id)) return;
+          const file = path.join(folder, entry.name), stat = await fs.promises.stat(file).catch(() => null);
+          if (stat && (!native.has(id) || native.get(id).mtime < stat.mtimeMs)) {
+            native.set(id, { file, mtime: stat.mtimeMs, createdAt: stat.birthtimeMs });
+          }
+        }));
       }
     }
     for (const [id, entry] of native) {
@@ -441,24 +648,29 @@ class ClaudeCodeConnection extends EventEmitter {
     if (!this.models().includes(model)) throw new Error('Choose an available Claude Code model.');
     return model;
   }
-  record(id) {
+  record(id, allowArchived = false) {
     if (!uuid.test(id || '')) throw new Error('Invalid Claude Code conversation identity.');
     const record = this.sessions.get(id) || this.nativeMetadata.get(id);
-    if (!record || record.archived) throw new Error('Claude Code conversation not found.');
+    if (!record || record.archived && !allowArchived) throw new Error('Claude Code conversation not found.');
     return record;
   }
   thread(record) {
     return { id: record.id, cwd: record.cwd, name: record.name, preview: record.preview, model: record.model, createdAt: record.createdAt,
+      transcriptPath: this.native.get(record.id)?.file,
       updatedAt: Math.max(record.updatedAt || record.createdAt, seconds(this.native.get(record.id)?.mtime || 0)),
-      status: { type: this.runs.has(record.id) ? 'active' : 'idle' }, historyMode: 'paginated' };
+      status: { type: this.locks.has(record.id) ? 'active' : 'idle' }, historyMode: 'paginated' };
   }
   async list(params) {
     const session = this.session, current = () => this.ready && this.session === session;
     return this.threadList.list(params, async ({ search, sort, direction }) => {
-      await this.discover();
+      const [, files] = await Promise.all([this.discover(), fs.promises.readdir(this.store)]);
       if (!current()) throw new Error('Claude Code connection changed.');
-      const data = [...new Map([...this.nativeMetadata, ...this.sessions]).values()].filter(record => !record.archived).map(record => this.thread(record))
+      const running = new Set(files.filter(file => file.endsWith('.running')).map(file => file.slice(0, -8)));
+      const data = [...new Map([...this.nativeMetadata, ...this.sessions]).values()].filter(record => Boolean(record.archived) === (params.archived === true)).map(record => this.thread(record))
         .filter(thread => !search || (thread.name + ' ' + thread.preview + ' ' + thread.id).toLowerCase().includes(search) || matchesTitleText(rawThreadTitle(thread), search));
+      for (const thread of data) {
+        if (running.has(thread.id) && this.observePeer(thread.id)) thread.status.type = 'active';
+      }
       return data.sort((a, b) => direction * (a[sort] - b[sort]) || a.id.localeCompare(b.id));
     }, current, 1000);
   }
@@ -511,7 +723,7 @@ class ClaudeCodeConnection extends EventEmitter {
     for (;;) {
       current();
       record = this.record(record.id);
-      if (!record.index || record.indexStamp !== this.indexStamp(record.id)) { await this.loadIndex(record); continue; }
+      if (!record.index || record.indexStamp !== this.indexStamp(record.id)) { await this.loadIndex(record, undefined, params.readOnly); continue; }
       const groups = new Map([...record.index.values()].flatMap(header => (header.steeredIds || []).map(id => [id, header.id])));
       const running = this.runs.get(record.id);
       for (const id of running?.steering.keys() || []) groups.set(id, running.turn.id);
@@ -536,19 +748,26 @@ class ClaudeCodeConnection extends EventEmitter {
           continue;
         }
       }
+      const active = running?.turn.id || (result.data.some(header => header.status === 'inProgress') && this.observePeer(record.id, result.data));
+      const peer = this.peerChecks.get(record.id);
       const data = result.data.map(header => {
+        const fromPeer = header.id === peer?.turnId || header.id === peer?.pendingTurnId;
+        const interrupted = header.status === 'inProgress' && header.id !== active;
         if (params.itemsView === 'notLoaded') {
           const { startedAtMs, hasReply, steeredIds, ...summary } = header;
+          if (fromPeer) summary.fromPeer = true;
+          if (interrupted) summary.status = 'interrupted';
           return { ...summary, items: [] };
         }
-        const saved = record.turns.get(header.id) || loaded.get(header);
+        let saved = record.turns.get(header.id) || loaded.get(header);
         if (!saved) return native.get(header.id);
+        if (interrupted) saved = { ...saved, status: 'interrupted' };
         const recovered = recoveredTurn(native.get(header.id), saved);
-        if (recovered !== saved && JSON.stringify(recovered.items) !== JSON.stringify(saved.items)) {
+        if (!params.readOnly && recovered !== saved && JSON.stringify(recovered.items) !== JSON.stringify(saved.items)) {
           record.nativeHistory = true;
           this.persist(record, recovered);
         }
-        return recovered;
+        return fromPeer ? { ...recovered, fromPeer: true } : recovered;
       });
       // Build the page and capture its notification boundary without yielding.
       return this.redact({ data, nextCursor, receivedSequence: this.receivedSequence });
@@ -568,6 +787,11 @@ class ClaudeCodeConnection extends EventEmitter {
       return { data: this.models().map(model => ({ model, displayName: model, isDefault: model === this.defaultModel(), supportedReasoningEfforts: [] })), nextCursor: null };
     }
     if (method === 'collaborationMode/list') return { data: [{ mode: 'default', name: 'Default' }, { mode: 'plan', name: 'Plan' }], nextCursor: null };
+    if (method === 'skills/list') {
+      const config = this.launch.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+      const cwds = params.cwds || [params.threadId && this.record(params.threadId).cwd];
+      return { data: await Promise.all(cwds.map(cwd => claudeSkills(workspace(cwd || this.options.localCwd), config))) };
+    }
     if (method === 'fs/readDirectory') {
       const dir = params.path || params.directory || this.options.localCwd;
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -586,18 +810,30 @@ class ClaudeCodeConnection extends EventEmitter {
       this.saveMetadata(record); this.sessions.set(record.id, record);
       return { thread: this.thread(record) };
     }
-    const record = this.record(params.threadId);
-    if (method === 'thread/read' || method === 'thread/resume') return { thread: this.thread(record) };
+    const restoring = method === 'thread/unarchive';
+    const record = this.record(params.threadId, restoring);
+    if (method === 'thread/read' || method === 'thread/resume') {
+      if (!this.locks.has(record.id) && !this.pendingSaves.has(record.id)) this.refreshMetadata(record);
+      if (record.archived) throw new Error('Claude Code conversation not found.');
+      const thread = this.thread(record);
+      if (this.observePeer(record.id, [])) thread.status.type = 'active';
+      return { thread };
+    }
     if (method === 'thread/turns/list') return this.turns(record, params);
     if (method === 'thread/tokenUsage/read') {
       if (!this.native.has(record.id)) await this.discover();
       return { total: await readClaudeTokenUsage(this.native.get(record.id)?.file, this.tokenUsageCache), recorded: true };
     }
-    if (method === 'thread/name/set' || method === 'thread/archive') {
-      if (method === 'thread/archive' && (this.runs.has(record.id) || this.starting.has(record.id))) throw new Error('Stop Claude Code before archiving this conversation.');
-      const patch = method === 'thread/name/set' ? { name: String(params.name || '').slice(0, 500) } : { archived: true };
-      this.saveMetadata({ ...record, ...patch });
-      Object.assign(record, patch); this.sessions.set(record.id, record); return {};
+    if (method === 'thread/name/set' || method === 'thread/archive' || restoring) {
+      if (method === 'thread/archive' && this.locks.has(record.id)) throw new Error('Stop Claude Code before archiving this conversation.');
+      const patch = method === 'thread/name/set' ? { name: String(params.name || '').slice(0, 500) } : { archived: !restoring };
+      return this.withWriter(record.id, () => {
+        const latest = this.refreshMetadata(record);
+        if (record.archived && !restoring) throw new Error('Claude Code conversation not found.');
+        this.saveMetadata({ ...(latest || record), ...patch });
+        Object.assign(record, patch); this.sessions.set(record.id, record);
+        return restoring ? { thread: this.thread(record) } : {};
+      });
     }
     if (method === 'turn/start') return this.start(record, params);
     if (method === 'turn/steer') return this.steer(record, params);
@@ -609,37 +845,67 @@ class ClaudeCodeConnection extends EventEmitter {
     throw new Error('Unsupported Claude Code operation.');
   }
   async start(record, params) {
-    if (this.runs.has(record.id) || this.starting.has(record.id)) throw new Error('This Claude Code conversation is already running.');
+    if (this.locks.has(record.id)) throw new Error('This Claude Code conversation is already running.');
     const mode = params.sandboxPolicy?.type;
     if (mode === 'readOnly') throw new Error('Claude Code does not provide a read-only filesystem sandbox. Choose Ask before changes or Plan mode.');
-    const content = nativeInput(params.input || []);
+    const { content, prompt } = nativeInput(params.input || []);
     if (!content.length) throw new Error('Enter a Claude Code message.');
     const session = this.session, threadId = record.id;
-    this.starting.add(threadId);
+    if (this.closing.has(threadId)) {
+      await this.closing.get(threadId);
+      if (this.session !== session) throw new Error('Claude Code connection changed.');
+    }
+    const lock = this.sessionLock(threadId);
+    if (!lock) throw new Error('This Claude Code conversation is already running on another connection.');
+    this.locks.set(threadId, lock);
     try {
+      const id = randomUUID();
+      fs.writeFileSync(path.join(this.store, threadId + '.running'), id, { mode: 0o600 });
       await this.discover(threadId);
       if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.');
       record = this.record(threadId);
-      await this.loadIndex(record);
+      const latest = this.refreshMetadata(record);
+      if (record.archived) throw new Error('Claude Code conversation not found.');
+      await this.loadIndex(record, latest);
       if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.');
       if (record.archived) throw new Error('Claude Code conversation not found.');
       this.flushSaves(threadId);
       const native = this.native.get(threadId), resume = Boolean(native);
+      // Another client may have stopped a task after the queue checked history.
+      if (params.expectedCompletedTurnId !== undefined) {
+        const last = latestHeader(record.index.values());
+        if (last?.id !== params.expectedCompletedTurnId || last.status !== 'completed') {
+          throw new Error('Claude Code history changed. Check the latest task before retrying the queued message.');
+        }
+      }
+      if (params.expectedTurnId) {
+        const history = native && await this.readNativeHistory(native.file, () => {
+          if (this.session !== session) throw new Error('Claude Code connection changed.');
+        });
+        const expected = record.index.get(params.expectedTurnId);
+        const prompts = [params.expectedTurnId, ...(expected?.steeredIds || [])];
+        if (expected?.status !== 'interrupted' || [...record.index.values()].some(turn => turn.startedAtMs > expected.startedAtMs) ||
+            !prompts.every((id, index) => history?.at(index - prompts.length)?.id === id)) {
+          throw new Error('Claude Code did not confirm the interrupted prompt. Check the conversation before continuing.');
+        }
+      }
       if (!resume && (record.nativeHistory || record.file || [...record.index.values()].some(turn => turn.status === 'completed' || turn.hasReply))) {
         throw new Error('Native Claude Code history is missing. Restore this conversation’s JSONL history before continuing.');
       }
       const cwd = workspace(params.cwd || record.cwd);
-      const id = randomUUID(), model = this.model(params.model || record.model), at = Date.now();
-      const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: userContent(content), startedAtMs: at }] };
+      const model = this.model(params.model || record.model), at = Date.now();
+      const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: prompt, startedAtMs: at }] };
       const permission = params.collaborationMode?.mode === 'plan' ? 'plan' : mode === 'dangerFullAccess' ? 'bypassPermissions' : 'default';
       const args = [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(resume ? ['--resume', native.file] : ['--session-id', threadId])];
-      const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(content).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
+      if (this.conversationMcp?.configPath && fs.existsSync(this.conversationMcp.configPath)) args.push('--mcp-config', this.conversationMcp.configPath);
+      const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(prompt).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
       const child = this.spawnProcess(this.launch.command, args, { cwd, env: this.launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       const run = { record, turn, child, streams: new Map(), steering: new Map(), stopped: false, result: null, stderr: '' };
       try {
         patch.indexStamp = this.saveIndexedTurn(record, turn);
         this.saveMetadata({ ...record, ...patch });
       } catch (error) {
+        this.releaseSession(threadId, child);
         child.once('error', () => {}); child.kill();
         fs.rmSync(this.turnFile(threadId, id), { force: true });
         throw error;
@@ -647,12 +913,13 @@ class ClaudeCodeConnection extends EventEmitter {
       Object.assign(record, patch);
       record.turns.set(id, turn);
       this.sessions.set(threadId, record);
+      this.stopPeerCheck(threadId);
       this.runs.set(threadId, run);
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', chunk => { run.stderr = (run.stderr + chunk).slice(-8192); });
       child.stdin.on('error', error => this.fail(run, 'Claude Code input closed: ' + error.message));
       child.once('error', error => this.fail(run, 'Could not launch Claude Code: ' + error.message));
-      child.once('close', code => this.finish(run, code));
+      child.once('close', code => this.finish(run, code, true));
       const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       lines.on('line', line => {
         if (this.runs.get(threadId) !== run) return;
@@ -663,16 +930,18 @@ class ClaudeCodeConnection extends EventEmitter {
       this.notify('item/completed', { threadId, turnId: id, item: turn.items[0] });
       child.stdin.write(JSON.stringify({ type: 'user', uuid: id, session_id: threadId, parent_tool_use_id: null, message: { role: 'user', content } }) + '\n');
       return { turn: { id, status: 'inProgress', items: [turn.items[0]] } };
-    } finally { this.starting.delete(threadId); }
+    } finally {
+      if (!this.runs.has(threadId) && this.locks.get(threadId) === lock) this.releaseSession(threadId);
+    }
   }
   steer(record, params) {
     const run = this.runs.get(record.id);
     if (!run || run.turn.id !== params.expectedTurnId || run.stopped || run.result || !run.child.stdin.writable || run.child.stdin.writableEnded) throw new Error('This Claude Code turn already finished.');
-    const content = nativeInput(params.input || []);
+    const { content, prompt } = nativeInput(params.input || []);
     if (!content.length) throw new Error('Enter a Claude Code message.');
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      const pending = { item: { id, type: 'userMessage', content: userContent(content), startedAtMs: Date.now() }, resolve, reject };
+      const pending = { item: { id, type: 'userMessage', content: prompt, startedAtMs: Date.now() }, resolve, reject };
       run.steering.set(id, pending);
       pending.timeout = setTimeout(() => {
         if (run.steering.get(id) === pending) this.expireSteering(run);
@@ -827,7 +1096,7 @@ class ClaudeCodeConnection extends EventEmitter {
     run.child.kill('SIGKILL');
     this.finish(run, null);
   }
-  finish(run, code) {
+  finish(run, code, closed = false) {
     if (this.runs.get(run.record.id) !== run) return;
     clearTimeout(run.timeout);
     clearTimeout(run.steeringResultTimeout);
@@ -850,11 +1119,13 @@ class ClaudeCodeConnection extends EventEmitter {
     run.record.updatedAt = seconds(Date.now());
     run.record.nativeHistory ||= run.turn.status === 'completed' || run.turn.items.some(item => item.type !== 'userMessage');
     this.persist(run.record, run.turn);
+    this.releaseSession(run.record.id, closed ? null : run.child);
     this.notify('turn/completed', { threadId: run.record.id, turn: run.turn });
     this.notify('thread/status/changed', { threadId: run.record.id, status: { type: 'idle' } });
   }
   disconnect() {
     this.ready = false;
+    for (const id of this.peerChecks.keys()) this.stopPeerCheck(id);
     for (const run of this.runs.values()) { if (!run.result) run.stopped = true; run.child.kill(); this.finish(run, null); }
     clearTimeout(this.saveRetry); this.saveRetry = null;
     this.flushSaves();
@@ -862,6 +1133,7 @@ class ClaudeCodeConnection extends EventEmitter {
     this.requests.clear(); this.session = null; this.historyCache.clear(); this.historyReads.clear(); this.threadList.clear();
     this.tokenUsageCache = new Map();
     this.emit('disconnected');
+    return Promise.all(this.closing.values());
   }
 }
 module.exports = { ClaudeCodeConnection, methods, connectionOptions };

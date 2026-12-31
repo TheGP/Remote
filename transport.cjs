@@ -10,6 +10,10 @@ const { version } = require('./package.json');
 const { stderrDiagnostic } = require('./diagnostics.cjs');
 const { tokenTotals, sumTokenTotals, readCodexTokenUsage } = require('./token-usage.cjs');
 
+// Reconnect creates a new adapter, even when the remote daemon stays alive.
+const disconnectedReviews = new Map();
+const reviewKey = (options, id) => JSON.stringify([options.mode, options.host, options.port, id]);
+
 function localLaunch(options) {
   const directories = executableDirectories([path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']);
   const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex'];
@@ -56,6 +60,10 @@ class CodexConnection extends EventEmitter {
       ({ command, args, env } = localLaunch(options));
       cwd = options.localCwd;
       if (localProxy) args.splice(-2, 2, 'proxy');
+      if (this.conversationMcp && !localProxy) {
+        args.push('-c', `mcp_servers.remote_codex_conversations.url=${JSON.stringify(this.conversationMcp.url)}`, '-c', 'mcp_servers.remote_codex_conversations.bearer_token_env_var="REMOTE_CODEX_CONVERSATIONS_TOKEN"');
+        env.REMOTE_CODEX_CONVERSATIONS_TOKEN = this.conversationMcp.token;
+      }
       if (schedulerMcp) {
         args.push('-c', `mcp_servers.remote_codex_scheduler.url=${JSON.stringify(schedulerMcp.url)}`, '-c', 'mcp_servers.remote_codex_scheduler.bearer_token_env_var="REMOTE_CODEX_SCHEDULER_TOKEN"');
         env.REMOTE_CODEX_SCHEDULER_TOKEN = schedulerMcp.token;
@@ -140,6 +148,14 @@ class CodexConnection extends EventEmitter {
             this.tiers.set(threadId, tier);
           }
         }
+        if (this.socket && disconnectedReviews.size && !message.error && request.method === 'thread/resume' && tier !== undefined) {
+          const key = reviewKey(options, threadId), review = disconnectedReviews.get(key);
+          if (review && !this.reviewTiers.has(threadId)) {
+            disconnectedReviews.delete(key);
+            this.reviewTiers.set(threadId, review);
+            this.restoreReviewTier(threadId, review);
+          }
+        }
         clearTimeout(request.timer);
         this.emit('diagnostic', { event: message.error ? 'rpc.failed' : 'rpc.completed', details: { ...request.diagnostic, durationMs: Date.now() - request.startedAt, status: message.result?.turn?.status || message.result?.thread?.status?.type, error: message.error?.message } });
         this.emit('rpc', { phase: 'finished', requestId: message.id, method: request.method, threadId: request.threadId, result: message.result });
@@ -174,8 +190,10 @@ class CodexConnection extends EventEmitter {
           fragments.push(decoder.end()); receive(fragments.join('')); fragments = [];
         });
       }
-      const result = await this.call('initialize', { clientInfo: { name: 'remote_codex', title: 'Remote Codex', version }, capabilities: { experimentalApi: true } });
+      const result = await this.call('initialize', { clientInfo: { name: 'remote_codex', title: 'Remote', version }, capabilities: { experimentalApi: true } });
       this.write({ method: 'initialized', params: {} });
+      if (options.mode === 'ssh' && this.conversationMcp) this.conversationMcp = await this.conversationMcp;
+      if (this.child !== child) throw new Error('The agent connection changed.');
       this.ready = true;
       return result;
     } catch (error) {
@@ -230,7 +248,8 @@ class CodexConnection extends EventEmitter {
       if (this.tiers.get(threadId) !== tier) throw new Error('Review speed changed before the review started. Try again.');
       const result = await this.call('review/start', params, timeout);
       review.turnId = result.turn?.id;
-      if (result.turn?.status !== 'inProgress' || review.completed === review.turnId) this.restoreReviewTier(threadId, review);
+      // A shared daemon can outlive this client. Restore its defaults as soon as the review has started.
+      if (this.socket || result.turn?.status !== 'inProgress' || review.completed === review.turnId) this.restoreReviewTier(threadId, review);
       return result;
     } catch (error) {
       this.restoreReviewTier(threadId, review);
@@ -253,6 +272,10 @@ class CodexConnection extends EventEmitter {
   }
 
   call(method, params = {}, timeout = 90000) {
+    if (this.options?.mode === 'ssh' && this.conversationMcp?.command && ['thread/start', 'thread/resume', 'thread/fork'].includes(method)) {
+      const { command, args } = this.conversationMcp;
+      params = { ...params, config: { ...params.config, 'mcp_servers.remote_codex_shortcuts': { command, args } } };
+    }
     if (method === 'review/start' && params.serviceTierForTurn !== undefined) return this.startReview(params, timeout);
     if (method === 'thread/tokenUsage/read') return this.readTokenUsage(params.threadId, timeout);
     return new Promise((resolve, reject) => {
@@ -305,6 +328,9 @@ class CodexConnection extends EventEmitter {
     }
     this.pending.clear();
     this.requests.clear();
+    if (socket) for (const [id, { tier, previous }] of this.reviewTiers) {
+      disconnectedReviews.set(reviewKey(this.options, id), { tier, previous });
+    }
     this.tiers.clear();
     this.reviewTiers.clear();
     this.emit('disconnected');

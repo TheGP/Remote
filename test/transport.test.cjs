@@ -62,6 +62,33 @@ test('local discovery prefers the current managed Codex over an older CLI on PAT
   f.connection.disconnect();
   await assert.rejects(fixture().connection.connect({ mode: 'local', codexPath: path.join(dir, 'missing-override') }), /executable not found/);
 });
+test('local Codex receives the conversation MCP token outside the command line', async () => {
+  const f = fixture();
+  f.connection.conversationMcp = { url: 'http://127.0.0.1:12345/mcp', token: 'conversation-token' };
+  await f.connection.connect({ mode: 'local', codexPath: process.execPath });
+  const [, args, options] = f.invocation();
+  assert.ok(args.includes('mcp_servers.remote_codex_conversations.url="http://127.0.0.1:12345/mcp"'));
+  assert.ok(!args.join(' ').includes('conversation-token'));
+  assert.equal(options.env.REMOTE_CODEX_CONVERSATIONS_TOKEN, 'conversation-token');
+  f.connection.disconnect();
+});
+test('SSH Codex installs only the remote shortcut command and preserves thread options', async () => {
+  const f = fixture();
+  const command = '/remote/node', args = ['/remote/shortcuts.cjs'];
+  f.connection.conversationMcp = Promise.resolve({ command, args, configPath: '/remote/config' });
+  await f.connection.connect({ mode: 'ssh' });
+  for (const method of ['thread/start', 'thread/resume', 'thread/fork', 'turn/start']) {
+    const params = { config: { 'features.goals': true } };
+    const result = f.connection.call(method, params);
+    const request = f.writes.at(-1);
+    f.child.stdout.write(JSON.stringify({ id: request.id, result: {} }) + '\n');
+    await result;
+    assert.deepEqual(request.params.config, method === 'turn/start' ? params.config :
+      { 'features.goals': true, 'mcp_servers.remote_codex_shortcuts': { command, args } });
+  }
+  f.connection.disconnect();
+});
+
 test('the app scheduler is injected only into local Codex without changing user config or exposing its token in arguments', async () => {
   const f = fixture(); const scheduler = { url: 'http://127.0.0.1:12345/mcp', token: 'private-scheduler-token' };
   await f.connection.connect({ mode: 'local', codexPath: process.execPath }, scheduler);
@@ -111,7 +138,8 @@ test('shared SSH attaches a WebSocket to the daemon through stdio without openin
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   server.on('upgrade', (request, stream, head) => sockets.handleUpgrade(request, stream, head, socket => sockets.emit('connection', socket)));
   t.after(() => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); server.close(); });
-  let invocation, remote;
+  let invocation, remote, restoring;
+  const restoreRequested = new Promise(resolve => { restoring = resolve; });
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
   const stream = Duplex.from({ readable: child.stdin, writable: child.stdout });
@@ -121,7 +149,10 @@ test('shared SSH attaches a WebSocket to the daemon through stdio without openin
     remote = socket;
     socket.on('message', data => {
       const message = JSON.parse(data); writes.push(message);
-      if (message.id !== undefined) socket.send(JSON.stringify({ id: message.id, result: message.method === 'initialize' ? { userAgent: 'shared-test' } : { data: ['shared-history'] } }));
+      if (message.method === 'thread/settings/update' && message.params.serviceTier === null) return restoring();
+      const result = message.method === 'initialize' ? { userAgent: 'shared-test' }
+        : message.method === 'review/start' ? { turn: { id: 'running', status: 'inProgress' } } : { data: ['shared-history'] };
+      if (message.id !== undefined) socket.send(JSON.stringify({ id: message.id, result }));
     });
   });
   const connection = new CodexConnection((...args) => { invocation = args; server.emit('connection', stream); return child; });
@@ -136,6 +167,12 @@ test('shared SSH attaches a WebSocket to the daemon through stdio without openin
   const notification = new Promise(resolve => connection.once('notification', resolve));
   remote.send(JSON.stringify({ method: 'turn/completed', params: { threadId: 'shared-thread' } }));
   assert.equal((await notification).params.threadId, 'shared-thread');
+  const review = connection.call('review/start', { threadId: 'shared-thread', serviceTierForTurn: 'priority' });
+  await restoreRequested;
+  assert.equal((await Promise.race([review, new Promise(resolve => setImmediate(resolve))]))?.turn.id, 'running');
+  assert.deepEqual(writes.slice(-3).map(message => [message.method, message.params.serviceTier]), [
+    ['thread/settings/update', 'priority'], ['review/start', undefined], ['thread/settings/update', null]
+  ]);
   connection.disconnect();
   assert.ok(child.killed);
   assert.equal(connection.socket, null);
@@ -534,4 +571,33 @@ test('a conflicting speed update before review start does not run or undo the ne
   assert.equal(writes.at(-1), update);
   assert.equal(connection.tiers.get(threadId), null);
   assert.equal(connection.reviewTiers.has(threadId), false);
+});
+
+test('a lost shared review acknowledgement restores only the unchanged temporary tier on reconnect', async t => {
+  const connect = async () => {
+    const f = fixture();
+    await f.connection.connect({ host: 'shared-review' });
+    f.connection.socket = { send: line => f.child.stdin.write(line), terminate() {} };
+    t.after(() => f.connection.disconnect());
+    return { ...f, reply: result => f.child.stdout.write(JSON.stringify({ id: f.writes.at(-1).id, result }) + '\n') };
+  };
+  for (const tier of ['priority', 'other']) {
+    const threadId = 'review-' + tier;
+    const first = await connect();
+    const review = first.connection.call('review/start', { threadId, serviceTierForTurn: 'priority' });
+    first.reply({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(first.writes.at(-1).method, 'review/start');
+    first.connection.disconnect();
+    await assert.rejects(review, /Disconnected/);
+    const next = await connect();
+    const resume = next.connection.call('thread/resume', { threadId });
+    next.reply({ thread: { id: threadId }, serviceTier: tier });
+    await resume;
+    if (tier === 'other') assert.equal(next.writes.at(-1).method, 'thread/resume');
+    else {
+      assert.deepEqual(next.writes.at(-1).params, { threadId, serviceTier: null });
+      next.reply({});
+    }
+  }
 });

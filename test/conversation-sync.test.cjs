@@ -60,7 +60,7 @@ test('legacy shortcut writes preserve workflows and current editors can convert 
   const legacyUpdate = b.database.db.prepare('UPDATE sync_entries SET value=? WHERE key=?');
   legacyUpdate.run(JSON.stringify([simple, legacy]), key);
   assert.deepEqual(b.database.state.get(key).value, [simple, workflow]);
-  assert.throws(() => legacyUpdate.run(JSON.stringify([simple]), key), /Update Remote Codex/);
+  assert.throws(() => legacyUpdate.run(JSON.stringify([simple]), key), /Update Remote/);
   oldSave([simple, workflow], 'old-reorder');
   const partial = { ...workflow, workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
   const previousSave = oldSave([updated, partial], 'old-workflow-editor');
@@ -91,8 +91,8 @@ test('legacy shortcut writes preserve workflows and current editors can convert 
   oldSave([simple, workflow], 'enable');
   const saved = oldSave([updated, legacy], 'old-move');
   assert.deepEqual(saved.current.value, [updated, workflow]);
-  assert.throws(() => oldSave([updated], 'old-delete'), /Update Remote Codex/);
-  assert.throws(() => oldSave([{ ...legacy, prompt: 'Changed' }], 'old-edit'), /Update Remote Codex/);
+  assert.throws(() => oldSave([updated], 'old-delete'), /Update Remote/);
+  assert.throws(() => oldSave([{ ...legacy, prompt: 'Changed' }], 'old-edit'), /Update Remote/);
   assert.deepEqual(b.database.state.get(key), saved.current);
   await a.sync.tick();
   assert.deepEqual(a.local.get(key), [updated, workflow]);

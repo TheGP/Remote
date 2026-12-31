@@ -261,7 +261,7 @@ private final class CompanionHandler: ChannelInboundHandler {
             return "SSH connected, but the companion is not running on the server."
         }
         if details.contains(where: { $0.contains("Cannot find module") && $0.contains("relay.cjs") || $0.contains("node: not found") || $0.contains("node: command not found") }) {
-            return "SSH connected, but the Remote Codex companion is not installed for this account. On a Mac, run “npm run companion:mac” in the Remote Codex folder."
+            return "SSH connected, but the Remote companion is not installed for this account. On a Mac, run “npm run companion:mac” in the Remote folder."
         }
         let summary = receivedLine ? "The companion connection closed." : "SSH connected, but the companion closed before responding."
         var explanation = String(details.prefix(4).joined(separator: "\n").prefix(800))

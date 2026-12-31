@@ -20,6 +20,7 @@ const editorDrafts = new Map();
 const composerSends = new Map();
 const unconfirmedDrafts = new Map();
 const workflows = new Map(), workflowResults = new Map();
+let workflowAccessRevision = 0;
 const composerSend = () => state.thread ? composerSends.get(queueKey(state.thread.id)) : state.sendOperation;
 const composerSending = () => Boolean(composerSend());
 const resending = () => composerSend()?.edit;
@@ -36,6 +37,17 @@ const observedTurns = new Map();
 const pinIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 9V3H8v6l-3 3v2h14v-2l-3-3M12 14v7"/></svg>';
 for (let hours = 1; hours < 24; hours++) $('send-time').add(new Option(`${hours} hour${hours === 1 ? '' : 's'}`, String(hours)));
 for (let days = 1; days <= 7; days++) $('send-time').add(new Option(`${days} day${days === 1 ? '' : 's'}`, String(days * 24)));
+const repeatLabels = new Map([...$('send-time').options].slice(1).map(option => [Number(option.value), 'Every ' + option.text.replace(/^1 /, '')]));
+for (const [hours, label] of repeatLabels) {
+  $('send-repeat').add(new Option(label, String(hours)));
+  $('scheduled-repeat').add(new Option(label, String(hours)));
+}
+$('scheduled-repeat-label').hidden = $('scheduled-repeat').hidden = Boolean(api.mobile);
+function setSendTime(hours = 0, repeatHours = 0) {
+  $('send-time').value = String(hours);
+  $('send-repeat').hidden = Boolean(api.mobile) || !Number($('send-time').value);
+  $('send-repeat').value = $('send-repeat').hidden ? '0' : String(repeatHours);
+}
 const threadDrag = { source: null, marker: null, renderPending: false, indicatorsPending: false, pending: new Set(), orderPending: new Map(), type: 'application/x-remote-codex-thread' };
 let threadPress = null, disclosurePress = null, pendingThreadSelection = null, threadLookup = null, threadNavigation = 0;
 const projectDrag = { source: null, pending: null, type: 'application/x-remote-codex-project' };
@@ -65,7 +77,92 @@ const slashCommands = [
 
 const identityProvider = value => /^agent:([a-z][a-z0-9-]*):/.exec(value || '')?.[1] || 'codex';
 const threadProvider = thread => thread?.provider || identityProvider(thread?.id);
-const selectedProvider = () => state.thread ? threadProvider(state.thread) : identityProvider($('model').value);
+const handoffAgents = new Set(['codex', 'claude', 'zcode']);
+const switchingAgent = () => Boolean(state.thread && agents.handoff?.id === state.thread.id);
+const selectedProvider = () => switchingAgent() ? agents.handoff.provider : state.thread ? threadProvider(state.thread) : identityProvider($('model').value);
+let handoffs;
+function sessionLinks() {
+  const key = accessKey() + ':handoffs:v1';
+  if (handoffs?.key !== key) {
+    let index;
+    try { index = handoffIndex(JSON.parse(localStorage.getItem(key) || '[]')); }
+    catch { index = new Map(); }
+    handoffs = { key, index };
+  }
+  return handoffs;
+}
+function activeHandoff(id) {
+  const group = sessionLinks().index.get(id);
+  return group?.parts.at(-1).id === id ? group : null;
+}
+function saveHandoff(links, group) {
+  const groups = new Set(links.index.values());
+  for (const part of group.parts) groups.delete(links.index.get(part.id));
+  groups.add(group);
+  links.index = handoffIndex(groups);
+  localStorage.setItem(links.key, JSON.stringify([...groups]));
+}
+function readTimelinePage(params, context) {
+  const group = activeHandoff(params.threadId);
+  const options = state.options;
+  const read = query => {
+    if (options !== state.options) throw new Error('Connection changed while loading history.');
+    return rpc('thread/turns/list', query, false, undefined, context);
+  };
+  return group ? handoffPage(group, params, read) : read(params);
+}
+function handoffBusy(id) {
+  return turnBlocksSend(id) || state.dispatching.has(queueKey(id)) || state.queues.get(queueKey(id))?.messages.length ||
+    state.nativeQueues.get(id)?.items.length || workflows.has(id) || scheduledFor(id).length;
+}
+async function sendHandoff(message, provider, sameConnection) {
+  const source = message.thread, links = sessionLinks(), group = activeHandoff(source.id);
+  if (!group && links.index.has(source.id)) throw new Error('Use the latest linked conversation to switch agents.');
+  const parts = group?.parts || [{ id: source.id, provider: threadProvider(source) }];
+  const previous = parts.findLast(part => part.provider === provider);
+  function checkReady() {
+    if (!sameConnection()) throw new Error('Connection changed. Try switching agents again.');
+    if (handoffBusy(source.id) || previous && (handoffBusy(previous.id) || composerSends.has(queueKey(previous.id)))) {
+      throw new Error('Finish running, queued and scheduled work before switching agents.');
+    }
+  }
+  checkReady();
+  const query = { threadId: source.id, limit: initialTurnLimit, sortDirection: 'desc', itemsView: 'full' };
+  const history = await readTimelinePage(query);
+  const latest = history.data[0];
+  checkReady();
+  if (!latest?.id || latest.historic || latest.status === 'inProgress') throw new Error('Wait for the current conversation to finish loading before switching agents.');
+  const name = titleOf(source);
+  const context = handoffText(history.data.slice(0, initialTurnLimit), threadProvider(source), name);
+  const result = previous ? await rpc('thread/resume', { threadId: previous.id, excludeTurns: true })
+    : await rpc('thread/start', { provider, cwd: source.cwd, historyMode: 'paginated', ...message.access,
+      ...(provider === 'codex' && { serviceTier: null }), ...(message.model && { model: message.model }) });
+  checkReady();
+  const target = result.thread;
+  if (!target?.id || threadProvider(target) !== provider || target.cwd !== source.cwd || target.status?.type === 'active' || result.queuedMessageCount || previous && target.id !== previous.id) {
+    throw new Error('Could not switch to an idle session in the same project.');
+  }
+  if (previous) {
+    const page = await rpc('thread/turns/list', { ...query, threadId: target.id, limit: 1 });
+    checkReady();
+    if (page.data[0]?.id !== previous.through || page.data[0].status === 'inProgress') throw new Error('The previous agent session changed separately. Check its history before switching back.');
+  }
+  const token = crypto.randomUUID();
+  target.model = message.model && message.model !== defaultModelFor(provider) ? message.model : result.model || target.model;
+  target.projectId ||= source.projectId;
+  const next = { name, parts: [...parts.slice(0, -1), { ...parts.at(-1), through: latest.id }, { id: target.id, provider, token }] };
+  state.owned.add(target.id);
+  const turn = await submitMessage({ ...message, thread: target, handoff: true, input: withHandoff(message.input, token, context) }, false, true);
+  try { saveHandoff(links, next); }
+  catch { showError('Message sent. The session link could not be saved for restart.', { threadId: target.id }); }
+  if (sameConnection()) {
+    recentTimelines.delete(target.id);
+    state.threads = [target, ...state.threads.filter(row => row.id !== target.id)];
+    renderThreads();
+  }
+  return { target, turn };
+}
+const conversationRoot = id => activeHandoff(id)?.parts[0].id || id;
 const agentMetadata = provider => state.options?.agents?.find(agent => agent.id === provider) || agents.available.find(agent => agent.id === provider) || (state.options?.agent?.id === provider ? state.options.agent : null);
 const agentName = (provider = selectedProvider()) => agentMetadata(provider)?.name || (provider === 'codex' ? 'Codex' : provider);
 const defaultModelFor = provider => agentMetadata(provider)?.defaultModel ?? (provider === 'codex' ? '' : `agent:${provider}:model:`);
@@ -80,7 +177,7 @@ const catalogMethods = new Set(['model/list', 'collaborationMode/list', 'thread/
 function rpc(method, params = {}, repairReasoning = false, signal, context) {
   const aggregate = catalogMethods.has(method) && !params.provider && !params.projectId && !params.threadId;
   const provider = params.provider || (params.threadId ? identityProvider(params.threadId) : params.model ? identityProvider(params.model) : params.projectId ? identityProvider(params.projectId) : selectedProvider());
-  if (!aggregate && method !== 'thread/archive' && !supports(method, provider)) return Promise.reject(new Error(`${agentName(provider)} does not support ${method}.`));
+  if (!aggregate && !['thread/archive', 'thread/unarchive'].includes(method) && !supports(method, provider)) return Promise.reject(new Error(`${agentName(provider)} does not support ${method}.`));
   return api.rpc(method, params, aggregate ? context : { ...context, provider, ...(repairReasoning ? { repairReasoning: true } : {}), ...(signal && { signal }) });
 }
 function reportProviderErrors(errors = [], kind, providers = []) {
@@ -113,8 +210,12 @@ async function refreshAgentCatalogs() {
   renderModels();
 }
 function syncComposerAgent() {
-  const provider = selectedProvider();
-  for (const option of $('model').options) option.disabled = option.dataset.unavailable === 'true' || Boolean(state.thread && identityProvider(option.value) !== provider) || agentMetadata(identityProvider(option.value))?.connected === false;
+  const provider = selectedProvider(), owner = threadProvider(state.thread);
+  for (const option of $('model').options) {
+    const id = identityProvider(option.value);
+    const unsupported = state.thread && id !== owner && (api.mobile || !handoffAgents.has(owner) || !handoffAgents.has(id));
+    option.disabled = option.dataset.unavailable === 'true' || unsupported || agentMetadata(id)?.connected === false;
+  }
   if (state.thread && identityProvider($('model').value) !== provider) $('model').value = defaultModelFor(provider);
   const changedProvider = agents.current !== provider;
   const usageModel = provider === 'zcode' ? $('model').value : null;
@@ -155,10 +256,10 @@ function selectSavedModel(model) {
 }
 function trace(event, details) { try { api.log?.(event, details); } catch {} }
 function composerTarget() { return { machine: accessKey(), kind: 'composer', threadId: state.thread?.id || null, cwd: state.thread?.cwd || $('workspace').value.trim(), projectId: state.thread?.projectId || projects.selected || null }; }
-const composerExpected = saved => Object.fromEntries(['text', 'hours', 'model', 'effort', 'explicitDefault', 'inheritEffort', 'mode', 'access'].map(key => [key, saved?.[key] ?? null]));
+const composerExpected = saved => Object.fromEntries(['text', 'hours', 'repeatHours', 'model', 'effort', 'explicitDefault', 'inheritEffort', 'mode', 'access'].map(key => [key, saved?.[key] ?? null]));
 function composerSnapshot() {
   const draftEffort = state.thread ? null : reasoning.draftEffort;
-  return { text: $('prompt').value, hours: Number($('send-time').value), model: $('model').value,
+  return { text: $('prompt').value, hours: Number($('send-time').value), repeatHours: Number($('send-repeat').value), model: $('model').value,
     effort: draftEffort ?? $('effort').value, explicitDefault: draftEffort === '', inheritEffort: !state.thread && draftEffort === null,
     mode: modes.plan ? 'plan' : 'default', access: $('permissions').value };
 }
@@ -188,6 +289,7 @@ function saveComposerDraft(deferred = false) {
   const expected = drafts.expected;
   const patch = { ...snapshot, ...(changedImages || pending?.hasImages ? { images } : {}) };
   const saved = revision => {
+    if (revision !== drafts.revision) drafts.recoveredTurnId = null;
     drafts.revision = revision ?? null;
     drafts.expected = composerExpected(snapshot.text || images.length ? snapshot : null);
     drafts.snapshot = snapshot;
@@ -243,7 +345,7 @@ function editorText(target, text) {
   if (previous?.unsaved) return previous.unsaved.text;
   try {
     const saved = api.draft?.(target);
-    editorDrafts.set(key, { fallback: text, expected: { text: saved?.text ?? null, ...(target.kind === 'edit-schedule' ? { runAt: saved?.runAt ?? null } : {}) } });
+    editorDrafts.set(key, { fallback: text, expected: { text: saved?.text ?? null, ...(target.kind === 'edit-schedule' ? { runAt: saved?.runAt ?? null, repeatHours: saved?.repeatHours ?? null } : {}) } });
     return saved?.text ?? text;
   } catch (error) { showError(`Could not restore editor draft: ${error.message}`); return text; }
 }
@@ -279,7 +381,12 @@ function refreshEditorDrafts(before) {
     }
     if (inline) editor.draftText = control.value;
     const expected = { text: saved?.text ?? null };
-    if (editor.draftTarget.kind === 'edit-schedule') { $('scheduled-time').value = saved?.runAt ?? editor.time; expected.runAt = saved?.runAt ?? null; }
+    if (editor.draftTarget.kind === 'edit-schedule') {
+      $('scheduled-time').value = saved?.runAt ?? editor.time;
+      $('scheduled-repeat').value = String(saved?.repeatHours ?? editor.task.repeatHours ?? 0);
+      expected.runAt = saved?.runAt ?? null;
+      expected.repeatHours = saved?.repeatHours ?? null;
+    }
     editorDrafts.set(key, { fallback: previous.fallback, expected });
   }
 }
@@ -321,8 +428,15 @@ function consumeSentDraft(target, revision, operation, message) {
   if (!api.settleDraft || !revision || !started) return api.consumeDraft(target, revision);
   const recovery = { previousTurnId: operation.previousTurnId, historyEpoch: started.historyEpoch, sourceCommandId: started.sourceCommandId, speed: message.speed, legacySpeed: message.legacySpeed,
     skills: message.input.filter(part => part.type === 'skill') };
-  if (isTerminalTurn(started) || !api.consumeDraft(target, revision, started.id, recovery)) return false;
+  const interrupted = isTerminalTurn(started);
+  if (interrupted && identityProvider(target.threadId) !== 'codex') return false;
+  if (!api.consumeDraft(target, revision, started.id, recovery)) return false;
+  if (interrupted && !editorForTurn(target, started.id)) {
+    api.settleDraft(target, started.id, 'restore');
+    return false;
+  }
   unconfirmedDrafts.set(pendingDraftKey(target.threadId, started.id, target.machine), { target, turnId: started.id, ...recovery, text: message.text, attachmentCount: message.images?.length });
+  if (interrupted) settleSentDraft(target.threadId, started);
   return true;
 }
 function reopenedDrafts(threadId) {
@@ -331,7 +445,11 @@ function reopenedDrafts(threadId) {
 }
 let draftRefreshAfterLoad = null;
 function refreshReopenedDrafts(threadId, completedTurn) {
-  if (state.thread?.id !== threadId || !state.connected || openingConversation() || (!completedTurn && !reopenedDrafts(threadId).length)) return;
+  if (state.thread?.id !== threadId || !state.connected || (!completedTurn && !reopenedDrafts(threadId).length)) return;
+  if (openingConversation()) {
+    if (completedTurn) threadLookup.refresh = { threadId, completedTurn };
+    return;
+  }
   if (state.loading) {
     if (completedTurn || draftRefreshAfterLoad?.selection !== state.selection) draftRefreshAfterLoad = { selection: state.selection, completedTurn };
     return;
@@ -347,6 +465,8 @@ function matchesDraftPrompt(entry, turn, prompt) {
 async function reconcileSentDrafts(thread, history, retried = false) {
   const selection = state.selection;
   if (!unconfirmedDrafts.size) return;
+  // Draft recovery follows native cursors, even when the visible timeline spans agents.
+  history = history.nativePage || history;
   const pending = new Map([...unconfirmedDrafts].filter(([, entry]) => entry.target.threadId === thread.id && entry.target.machine === accessKey()));
   if (!pending.size) return;
   // A reset can reuse an unconfirmed send's turn ID for a different prompt.
@@ -411,6 +531,10 @@ async function reconcileSentDrafts(thread, history, retried = false) {
     }
   }
 }
+function editorForTurn(target, turnId) {
+  const editor = composerSends.get(target.machine + ':' + target.threadId)?.edit || state.messageEdit;
+  if (editor?.turnId === turnId && editor.thread.id === target.threadId && editor.draftTarget.machine === target.machine) return editor;
+}
 async function settleSentDraft(threadId, turn, fromCompletion = false) {
   if (!unconfirmedDrafts.size) return;
   const key = pendingDraftKey(threadId, turn.id), pending = unconfirmedDrafts.get(key);
@@ -420,6 +544,11 @@ async function settleSentDraft(threadId, turn, fromCompletion = false) {
   if (!confirmed && (pending.confirmed || !isTerminalTurn(turn))) return;
   pending.confirmed = confirmed;
   const { target, turnId, message } = pending;
+  const editor = !confirmed && !message && identityProvider(threadId) === 'codex' && editorForTurn(target, turnId);
+  if (editor) {
+    editor.interruptedTurn = turn;
+    return;
+  }
   pending.saving = true;
   try {
     if (message) {
@@ -467,6 +596,7 @@ function activateComposerDraft() {
     drafts.target = target;
     drafts.revision = saved?.revision ?? null;
     drafts.recovery = saved?.recovery;
+    drafts.recoveredTurnId = saved?.recoveredTurnId;
     if (!target.threadId) {
       const key = newDraftKey(target);
       if (draftErrors.has(key) || visibleError?.draftKey) renderScopedError(true);
@@ -474,7 +604,8 @@ function activateComposerDraft() {
     drafts.syncedRevision = conversationSync.status?.draftRevision;
     drafts.expected = composerExpected(saved);
     if (saved) {
-      $('prompt').value = saved.text; state.images = saved.images; $('send-time').value = String(saved.hours ?? 0);
+      $('prompt').value = saved.text; state.images = saved.images; setSendTime(saved.hours, saved.repeatHours);
+      cacheDraftIndicator(target, Boolean(saved.text.trim() || saved.images.length));
       const hasContent = Boolean(saved.text || saved.images.length);
       if (!target.threadId && hasContent) automaticNewChatModel = null;
       const projectProvider = !target.threadId && target.projectId && hasContent ? identityProvider(target.projectId) : null;
@@ -491,7 +622,7 @@ function activateComposerDraft() {
       if (['read-only', 'workspace-write', 'danger-full-access'].includes(saved.access)) $('permissions').value = saved.access;
       modes.plan = saved.mode === 'plan'; if (state.thread) modes.threads.set(state.thread.id, modes.plan);
     } else {
-      $('prompt').value = ''; state.images = []; $('send-time').value = '0';
+      $('prompt').value = ''; state.images = []; setSendTime();
       if (!target.threadId) updateEfforts({ draftEffort: null });
     }
     renderImages(); drafts.snapshot = composerSnapshot(); drafts.images = state.images.map(image => ({ image, url: image.url })); drafts.dirty = false;
@@ -576,7 +707,7 @@ async function restoreLastDraft(preferredThread = null) {
       }
       if (state.options !== options || state.thread?.id !== thread.id) return;
       const record = find();
-      if (record?.item.type === 'userMessage' && !state.active.has(thread.id)) {
+      if (record?.item.type === 'userMessage' && (!nativeEdit || !state.active.has(thread.id))) {
         if (!nativeEdit && openMessageEdit(record)) return;
         if (nativeEdit && record.item.canEdit === true) {
           if (record.item.id === saved.target.itemId && openMessageEdit(record)) return;
@@ -609,7 +740,7 @@ async function restoreLastDraft(preferredThread = null) {
     resetThread(saved?.target.cwd, saved?.target.projectId ? identityProvider(saved.target.projectId) : undefined);
   }
 }
-const titleOf = thread => state.names.get(thread.id) || rawThreadTitle(thread);
+const titleOf = thread => activeHandoff(thread.id)?.name || state.names.get(thread.id) || rawThreadTitle(thread);
 const displayedTitle = thread => titleWithIcons(titleOf(thread));
 const isLocal = () => state.options?.mode === 'local';
 const canUseOffline = () => !api?.mobile && state.options?.mode === 'ssh';
@@ -645,6 +776,18 @@ $('file-opener').onchange = async () => {
   try { await savePreferences({ fileOpener: control.value }); }
   catch (error) { control.value = previous; showError(error); }
   finally { control.disabled = false; }
+};
+$('zcode-auto-reset').onchange = async () => {
+  const control = $('zcode-auto-reset'), machine = accessKey();
+  control.disabled = true;
+  try {
+    const enabled = await api.setZCodeAutoReset(machine, control.checked);
+    (preferences.zcodeAutoReset ||= {})[machine] = { enabled };
+  } catch (error) { $('settings-error').textContent = error.message; }
+  finally {
+    control.checked = preferences.zcodeAutoReset?.[accessKey()]?.enabled === true;
+    control.disabled = false;
+  }
 };
 $('skip-test-diffs').onchange = async () => {
   const control = $('skip-test-diffs'); const previous = preferences.skipTestDiffs !== false;
@@ -704,6 +847,7 @@ function connectionLabels() {
   $('workspace-label').textContent = local ? 'Local workspace' : 'Server workspace';
   $('workspace').setAttribute('aria-label', $('workspace-label').textContent);
   $('transport-note').textContent = local ? `Local connection · ${name} runs on this machine` : `Encrypted SSH connection · ${name} runs remotely`;
+  if (switchingAgent()) $('transport-note').textContent = 'Next message shares the title, recent text and changed file paths with ' + name + '.';
   const permissions = $('permissions'), provider = selectedProvider(), permissionOptions = agentMetadata(provider)?.permissionOptions;
   const labels = { 'read-only': 'Read only', 'workspace-write': 'Workspace access', 'danger-full-access': local ? 'Full local access' : 'Full server access' };
   for (const option of permissions.options) {
@@ -711,7 +855,7 @@ function connectionLabels() {
     option.hidden = option.disabled = Boolean(permissionOptions && !supported);
     option.textContent = supported?.label || labels[option.value];
   }
-  if (permissions.dataset.provider !== provider && !drafts.restoring && permissions.selectedOptions[0]?.disabled) permissions.value = 'workspace-write';
+  if (!switchingAgent() && permissions.dataset.provider !== provider && !drafts.restoring && permissions.selectedOptions[0]?.disabled) permissions.value = 'workspace-write';
   permissions.dataset.provider = provider;
   permissions.title = permissions.selectedOptions[0]?.disabled ? `This saved access setting is unsupported by ${name}. Choose an available option.` : 'Full access runs commands without approval prompts.';
   $('folder-title').textContent = local ? 'Choose a local folder' : 'Choose a server folder';
@@ -779,6 +923,9 @@ function updateSettingsActions() {
 }
 
 function fillSettings(options) {
+  $('share-shortcuts').hidden = !api.exportShortcuts || !api.importShortcuts;
+  $('zcode-auto-reset-setting').hidden = !api.setZCodeAutoReset;
+  $('zcode-auto-reset').checked = preferences.zcodeAutoReset?.[accessKey()]?.enabled === true;
   $('history-sync-interval').value = String(preferences.historySyncMinutes ?? 10);
   $('skip-test-diffs').checked = preferences.skipTestDiffs !== false;
   $('completion-sound').checked = preferences.completionSound !== false;
@@ -890,12 +1037,34 @@ function status(text) {
   updateSettingsActions();
   updateBusy();
 }
+const peerTurns = new Map();
+function setActiveTurn(threadId, turn) {
+  state.active.set(threadId, turn.id);
+  if (turn.fromPeer) peerTurns.set(threadId, turn.id);
+  else peerTurns.delete(threadId);
+}
+function requireQueueHistory(queue, turnId) {
+  // Recheck from the last local completion so an intervening stop cannot be skipped.
+  queue.awaitedTurn = queue.awaitedTurn?.completed ?? queue.awaitedTurn ?? turnId;
+}
+function clearActiveForHistory(threadId) {
+  // History can report an idle thread before its stop notification arrives.
+  const turnId = state.active.get(threadId);
+  if (turnId && identityProvider(threadId) === 'claude') {
+    const queue = state.queues.get(queueKey(threadId));
+    if (queue?.messages.length && !queue.paused) requireQueueHistory(queue, turnId);
+  }
+  state.active.delete(threadId);
+}
+function isPeerTurn(threadId) {
+  return peerTurns.has(threadId) && peerTurns.get(threadId) === state.active.get(threadId);
+}
 function composerTurnRunning() {
   return state.connected && (state.owned.has(state.thread?.id) && state.active.has(state.thread?.id)
     || threadProvider(state.thread) === 'zcode' && state.thread?.status?.type === 'active' && agentMetadata('zcode')?.connected !== false);
 }
 function canStopTurn() {
-  return state.connected && !state.connecting && !composerSending() && !state.loading && !state.commandBusy && composerTurnRunning() && !$('prompt').value.trim() && !state.images.length;
+  return state.connected && !state.connecting && !composerSending() && !state.loading && !state.commandBusy && composerTurnRunning() && !isPeerTurn(state.thread?.id) && !$('prompt').value.trim() && !state.images.length;
 }
 function conversationAccess(thread = state.thread) {
   if (state.options?.mode !== 'local' || !thread || threadProvider(thread) !== 'codex') return null;
@@ -999,7 +1168,7 @@ function updateSendButton() {
   $('send').setAttribute('aria-label', stop ? 'Stop task' : 'Send message');
   $('send').disabled = !stop && modelUnavailable() || agentMetadata(selectedProvider())?.connected === false || !state.connected || state.connecting || composerSending() || state.commandBusy || state.loading || openingConversation() || interrupting || queueLocked(state.queues.get(queueKey(state.thread?.id))) || state.images.some(image => !image.url);
   if (!stop && (state.messageEdit || conversationReadOnly())) $('send').disabled = true;
-  $('send-time').disabled = $('send').disabled;
+  $('send-time').disabled = $('send-repeat').disabled = $('send').disabled;
   renderConversationAccess();
 }
 async function stopTurn() {
@@ -1021,6 +1190,8 @@ async function stopTurn() {
   }
 }
 function updateBusy(threadId = null) {
+  $('open-find').hidden = !state.thread;
+  if (conversationFind && conversationFind.selection !== state.selection) closeFind();
   if (typeof threadId === 'string' && state.thread?.id !== threadId) {
     renderThreadIndicators(threadId);
     if ($('settings-dialog').open) updateSettingsActions();
@@ -1055,7 +1226,7 @@ function updateBusy(threadId = null) {
   $('activity').classList.toggle('busy', busy && !waiting);
   $('activity').classList.toggle('waiting', Boolean(waiting));
   $('activity').textContent = opening ? 'Opening conversation…' : sending ? 'Sending…' : historyStatus && state.connected ? historyStatus : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (compact ? 'Compacting context…' : busy ? `${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…` : offline ? offlineStatus : '');
-  $('model').disabled = state.loading || busy || state.sending && !state.thread;
+  $('model').disabled = state.loading || busy || composerSending() || Boolean(state.messageEdit);
   $('workspace').readOnly = state.sending;
   $('effort').disabled = state.loading || busy;
   $('speed').disabled = state.loading || composerSending();
@@ -1094,7 +1265,7 @@ function updateMessageEdits() {
   const running = turnBlocksSend(state.thread?.id) || composerTurnRunning();
   const wait = running && !canInterruptForEdit();
   const { sending, blocked } = editSendState();
-  const disabled = readOnly || state.commandBusy || state.loading || state.historyLoadFailed || state.offlineHistory === 'cached'
+  const disabled = switchingAgent() || readOnly || state.commandBusy || state.loading || state.historyLoadFailed || state.offlineHistory === 'cached'
     || (nativeEdit ? Boolean(state.nativeQueues.get(state.thread?.id)?.items.length) : !state.connected || modelUnavailable() || !supports('thread/revert'));
   $('resend-message').disabled = Boolean(sending || state.messageEdit?.uncertain || state.messageEdit?.stale || readOnly || wait);
   $('resend-message').title = wait ? 'Wait for the task to stop before resending' : '';
@@ -1127,12 +1298,13 @@ function applyRateLimit(snapshot) {
   usage.account = { ...account, rateLimits: !account.rateLimits || id === (account.rateLimits.limitId || 'codex') ? merged : account.rateLimits, rateLimitsByLimitId: { ...account.rateLimitsByLimitId, [id]: merged } };
 }
 async function refreshUsage() {
-  if (!state.connected || usage.reading || !supports('account/rateLimits/read')) return;
+  if (!state.connected || usage.reading || usage.resetting === usage.generation || !supports('account/rateLimits/read')) return;
+  const excludeResetCreditDetails = selectedProvider() === 'zcode' && !$('usage-panel').matches(':popover-open');
   const request = { options: state.options, generation: usage.generation, updates: [] }; usage.reading = request;
   renderUsage();
   try {
     const model = selectedProvider() === 'zcode' ? $('model').value : '';
-    const result = await rpc('account/rateLimits/read', { excludeResetCreditDetails: false, ...(model ? { model } : {}) });
+    const result = await rpc('account/rateLimits/read', { excludeResetCreditDetails, ...(model ? { model } : {}) });
     if (request.options !== state.options || request.generation !== usage.generation || !state.connected) return;
     usage.account = result;
     for (const snapshot of request.updates) applyRateLimit(snapshot);
@@ -1142,7 +1314,31 @@ async function refreshUsage() {
       if (selectedProvider() === 'zcode') usage.account = null;
       usage.error = error.message;
     }
-  } finally { if (usage.reading === request) { usage.reading = null; renderUsage(); } }
+  } finally {
+    if (usage.reading === request) {
+      usage.reading = null;
+      if (excludeResetCreditDetails && $('usage-panel').matches(':popover-open')) await refreshUsage();
+      else renderUsage();
+    }
+  }
+}
+async function useUsageReset(credit) {
+  if (usage.resetting != null || usage.reading || usage.error || !state.connected || !usage.account?.rateLimitResetCredits?.credits?.includes(credit)) return;
+  const generation = usage.generation;
+  usage.resetting = generation; usage.resetNotice = null; renderUsage();
+  let outcome;
+  try {
+    outcome = await api.useUsageReset({ machine: accessKey(), provider: selectedProvider(), model: usage.model, creditId: credit.id });
+  } catch { outcome = 'unconfirmed'; }
+  finally { usage.resetting = null; }
+  if (generation !== usage.generation || !state.connected || outcome === 'cancelled') { renderUsage(); return; }
+  const notices = {
+    reset: 'Reset applied.', alreadyRedeemed: 'Reset already applied.',
+    notSubmitted: 'Could not check available resets. No reset was sent. Try again.',
+    nothingToReset: 'No limits are eligible for a reset right now.', noCredit: 'This reset is no longer available.'
+  };
+  usage.resetNotice = { generation, text: notices[outcome] || 'Reset unconfirmed. Check your remaining resets before trying again.' };
+  await refreshUsage();
 }
 function usageWindowLabel(minutes, fallback) {
   if (!Number.isFinite(minutes) || minutes <= 0) return fallback;
@@ -1270,8 +1466,19 @@ function renderUsage() {
     const heading = document.createElement('h3'); heading.textContent = `Early resets · ${resets.availableCount} available`; section.append(heading);
     const available = (resets.credits || []).filter(credit => credit.status === 'available' && (credit.expiresAt == null || credit.expiresAt > Date.now() / 1000))
       .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
-    for (const credit of available) section.append(usageDateRow(`${credit.title || 'Reset'} · expires`, credit.expiresAt, credit.expiresAt === null ? 'No expiry' : 'Expiry unavailable'));
-    if (available.length < resets.availableCount) {
+    for (const credit of available) {
+      const label = (credit.title || 'Reset') + (credit.count > 1 ? ` × ${credit.count} · earliest expiry` : ' · expires');
+      const row = usageDateRow(label, credit.expiresAt, credit.expiresAt === null ? 'No expiry' : 'Expiry unavailable');
+      if (api.useUsageReset && resets.availableCount > 0 && credit.id) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'subtle'; button.textContent = 'Use reset';
+        button.disabled = Boolean(usage.reading || usage.error || usage.resetting != null);
+        button.onclick = () => useUsageReset(credit);
+        row.append(button);
+      }
+      section.append(row);
+    }
+    if (available.reduce((sum, credit) => sum + (credit.count || 1), 0) < resets.availableCount) {
       const unknown = document.createElement('p'); unknown.className = 'muted'; unknown.textContent = 'Some expiry dates unavailable.'; section.append(unknown);
     }
     details.push(section);
@@ -1282,6 +1489,15 @@ function renderUsage() {
     if (account.plan.renewsAt) details.push(usageDateRow('Plan renews', account.plan.renewsAt));
   }
   const notices = [];
+  if (usage.resetting === usage.generation) notices.push('Checking reset…');
+  else if (usage.resetNotice?.generation === usage.generation) notices.push(usage.resetNotice.text);
+  if (account?.resetMessage) notices.push(account.resetMessage);
+  if (selectedProvider() === 'claude' && api.openLink) {
+    const link = document.createElement('button');
+    link.type = 'button'; link.className = 'subtle'; link.textContent = 'Manage resets on Claude.ai ↗';
+    link.onclick = () => api.openLink('https://claude.ai/settings/usage').catch(showError);
+    details.push(link);
+  }
   if (account?.usageMessage) notices.push(account.usageMessage);
   if (!windows.length && !account?.usageMessage && !usage.error) notices.push(usage.reading ? 'Loading reset times…' : 'No reset time reported.');
   if (account?.ordinaryUsageAllowed === false) notices.push('Usage currently blocked.');
@@ -1300,6 +1516,7 @@ function positionUsagePanel() {
 }
 $('usage-meter').onclick = () => {
   if ($('usage-panel').matches(':popover-open')) { $('usage-panel').hidePopover(); return; }
+  usage.resetNotice = null;
   renderUsage(); $('usage-panel').showPopover(); positionUsagePanel();
   return refreshUsage();
 };
@@ -1324,7 +1541,7 @@ function scrollToBottom(force = false) {
   if (timelineView.following) $('timeline').scrollTop = $('timeline').scrollHeight;
 }
 $('jump-latest').onclick = () => { scrollToBottom(true); acknowledgeVisibleThread(); };
-function currentMessagePins() { return preferences.messagePins?.[accessKey()]?.[state.thread?.id] || []; }
+function currentMessagePins() { return preferences.messagePins?.[accessKey()]?.[conversationRoot(state.thread?.id)] || []; }
 function updateMessagePinButton(record) {
   if (!record.pinButton) return;
   const pinned = currentMessagePins().some(pin => pin.itemId === record.item.id);
@@ -1373,7 +1590,7 @@ async function saveMessagePin(pin, pinned) {
   const machine = accessKey(), threadId = state.thread.id;
   pinnedMessages.saving = true; renderMessagePins();
   try {
-    const saved = await api.savePreferences({ messagePin: { machine, threadId, ...pin, pinned } });
+    const saved = await api.savePreferences({ messagePin: { machine, threadId: conversationRoot(threadId), ...pin, pinned } });
     preferences.messagePins = saved.messagePins || {};
   } finally { pinnedMessages.saving = false; renderMessagePins(); scrollToBottom(); }
   if (pinned && state.thread?.id === threadId && accessKey() === machine) $('pinned-messages').scrollLeft = 0;
@@ -1394,9 +1611,9 @@ function showPinContext(record) {
   context.querySelector('.load-pin-context').disabled = !state.turnCursor || Boolean(pinnedMessages.jumping);
   updateMessageEdits();
 }
-function renderPinnedItem(entry, pin) {
+function renderPinnedItem(entry, pin, label = 'Pinned message') {
   if (entry.turnId !== pin.turnId || entry.item?.id !== pin.itemId) throw new Error('The coding agent returned a different pinned message.');
-  const context = document.createElement('section'); context.className = 'pin-context'; context.setAttribute('aria-label', 'Pinned message');
+  const context = document.createElement('section'); context.className = 'pin-context'; context.setAttribute('aria-label', label);
   const body = document.createElement('div');
   const footer = document.createElement('div'); footer.className = 'pin-context-footer';
   const note = document.createElement('span'); note.textContent = 'More recent messages below';
@@ -1417,7 +1634,7 @@ async function jumpToMessagePin(pin, context = false) {
   pinnedMessages.jumping = operation; setTimelineFollowing(false, context ? find()?.element : null); renderMessagePins();
   const current = () => pinnedMessages.jumping === operation && state.selection === operation.selection;
   try {
-    if (!find() && !context && agentMetadata(threadProvider(state.thread))?.methods?.includes('thread/items/read')) {
+    if (!find() && !context && !activeHandoff(state.thread.id) && agentMetadata(threadProvider(state.thread))?.methods?.includes('thread/items/read')) {
       if (!state.connected) throw new Error('Connect to load the pinned message.');
       try {
         const result = await rpc('thread/items/read', { threadId: state.thread.id, turnId: pin.turnId, itemIds: [pin.itemId] });
@@ -1452,6 +1669,244 @@ async function jumpToMessagePin(pin, context = false) {
   } catch (error) { if (current()) throw error; }
   finally { if (pinnedMessages.jumping === operation) { pinnedMessages.jumping = null; if (pinnedMessages.context) pinnedMessages.context.querySelector('.load-pin-context').disabled = !state.turnCursor; renderMessagePins(); } }
 }
+let conversationFind;
+function closeFind() {
+  clearTimeout(conversationFind?.timer);
+  conversationFind = null;
+  $('find-bar').hidden = true;
+  CSS.highlights.delete('conversation-match');
+  CSS.highlights.delete('conversation-current');
+}
+function openFind() {
+  if (!state.thread || document.querySelector('dialog[open]')) return;
+  if (!conversationFind) {
+    conversationFind = { selection: state.selection, older: new Map(), results: [], index: 0, count: 0 };
+    $('find-bar').hidden = false;
+    $('find-text').value = '';
+    updateFindCount(conversationFind);
+  }
+  $('find-text').focus(); $('find-text').select();
+}
+function updateFindCount(search) {
+  const count = search.count;
+  $('find-prev').disabled = $('find-next').disabled = !count;
+  const status = search.error || (search.loading ? 'Searching…' : state.offlineHistory ? 'Loaded only' : '');
+  $('find-count').textContent = [count ? (search.index + 1) + ' of ' + count : search.term && !status ? 'No matches' : '', status].filter(Boolean).join(' · ');
+}
+function findBody(body) {
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let text = '';
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!node.length || node.parentElement.closest('button, form')) continue;
+    nodes.push({ node, start: text.length });
+    text += node.data;
+  }
+  return { text, nodes };
+}
+function matchRange(nodes, start, end) {
+  const first = nodes.findLast(part => part.start <= start);
+  const last = nodes.findLast(part => part.start < end);
+  const range = new Range();
+  range.setStart(first.node, start - first.start);
+  range.setEnd(last.node, end - last.start);
+  return range;
+}
+function addFindMatches(search, entry, { text, nodes }) {
+  const start = search.count;
+  while (search.pattern.test(text)) {
+    search.count++;
+    const end = search.pattern.lastIndex;
+    if (nodes && search.highlights.size < 2000) {
+      const range = matchRange(nodes, end - search.term.length, end);
+      search.highlights.add(range);
+      entry.ranges.push(range);
+    }
+  }
+  // Keep one result per message. Resolve the selected occurrence on demand.
+  if (search.count === start) return;
+  const group = { entry, text, start, count: search.count - start };
+  search.results.push(group);
+  return group;
+}
+function findGroup(search) {
+  return search.results.findLast(group => group.start <= search.index);
+}
+async function findPage(search, cursor) {
+  const page = await readTimelinePage({ threadId: state.thread.id, cursor, limit: olderTurnLimit, sortDirection: 'desc', itemsView: 'full' }, { messagesOnly: true });
+  if (conversationFind !== search || state.selection !== search.selection) return;
+  if (historyReset(state.historyView, pageHistoryEpoch(page))) throw new Error('History changed. Reopen search.');
+  return page;
+}
+async function selectMatch(search, delta = 0, loadedPage, scroll = true) {
+  if (!search?.count || search.term !== $('find-text').value) return;
+  search.index = (search.index + delta + search.count) % search.count;
+  const match = findGroup(search), { itemId, turnId, cursor } = match.entry;
+  const occurrence = search.index - match.start;
+  const current = () => {
+    const selected = findGroup(search);
+    return conversationFind === search && state.selection === search.selection && search.term === $('find-text').value &&
+      selected?.entry.itemId === itemId && search.index - selected.start === occurrence;
+  };
+  updateFindCount(search);
+  try {
+    let record = state.items.get(itemId);
+    if (!scroll && !record?.element.isConnected) return;
+    if (!record && cursor) {
+      const page = loadedPage || await findPage(search, cursor);
+      if (!current()) return;
+      const turn = page.data.find(turn => turn.id === turnId);
+      const item = turn?.items.find(item => item.id === itemId);
+      if (item) record = state.items.get(itemId) || renderPinnedItem({ item, turnId, startedAtMs: turn.startedAtMs, completedAtMs: turn.completedAtMs }, match.entry, 'Search result');
+    }
+    if (!record || record.turnId !== turnId) throw new Error('Message changed. Reopen search.');
+    if (scroll) {
+      if (record.pinContext) showPinContext(record); else hidePinContext();
+    }
+    const { text, nodes } = findBody(record.body);
+    const pattern = new RegExp(search.pattern);
+    for (let i = 0; i <= occurrence; i++) pattern.test(match.text);
+    const end = pattern.lastIndex, start = end - search.term.length;
+    if (text.slice(start, end).search(search.pattern) !== 0) throw new Error('Message changed. Reopen search.');
+    const range = matchRange(nodes, start, end);
+    const active = new Highlight(range);
+    active.priority = 1;
+    CSS.highlights.set('conversation-current', active);
+    if (!scroll) return;
+    setTimelineFollowing(false, record.element);
+    const timeline = $('timeline');
+    timeline.scrollTop += range.getBoundingClientRect().top - timeline.getBoundingClientRect().top - timeline.clientHeight / 3;
+  } catch (error) { if (current()) $('find-count').textContent = error.message; }
+}
+async function scanOlderMessages(search) {
+  const seen = new Set();
+  try {
+    let batchStart = performance.now();
+    for (const { entry, text } of search.older.values()) {
+      if (!search.loaded.has(entry.itemId)) {
+        const before = search.count;
+        addFindMatches(search, entry, { text });
+        if (!before && search.count) void selectMatch(search);
+      }
+      if (performance.now() - batchStart >= 8) {
+        updateFindCount(search);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (conversationFind !== search) return;
+        batchStart = performance.now();
+      }
+    }
+    while (search.cursor && conversationFind === search && state.connected) {
+      const cursor = search.cursor;
+      if (seen.has(cursor)) throw new Error('History changed. Reopen search.');
+      seen.add(cursor);
+      const page = await findPage(search, cursor);
+      if (!page) return;
+      const before = search.count;
+      for (const turn of page.data) for (const item of [...turn.items].reverse()) {
+        if (!['agentMessage', 'userMessage', 'plan', 'exitedReviewMode'].includes(item.type) || search.older.has(item.id) || search.loaded.has(item.id)) continue;
+        const text = item.type === 'userMessage' ? userPromptText(item, '') : renderMarkdown(marked.lexer(item.review || item.text || '', { ...markdownOptions }), false, true);
+        const entry = { turnId: turn.id, itemId: item.id, cursor };
+        search.older.set(item.id, { entry, text });
+        addFindMatches(search, entry, { text });
+      }
+      search.cursor = page.nextCursor ?? null;
+      if (!before && search.count) void selectMatch(search, 0, page);
+      updateFindCount(search);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  } catch (error) { search.error = error.message; }
+  finally {
+    search.loading = false;
+    if (conversationFind === search) updateFindCount(search);
+  }
+}
+function indexLoadedMessages(search) {
+  const cached = search.loaded;
+  search.loaded = new Map();
+  for (const [id, entry] of cached || []) {
+    const record = state.items.get(id);
+    if (entry.item === record?.item && !record.element.hidden && record.element.isConnected) continue;
+    for (const range of entry.ranges) search.highlights.delete(range);
+    cached.delete(id);
+  }
+  for (const element of [...$('messages').querySelectorAll('.message[data-item-id]')].reverse()) {
+    const id = element.dataset.itemId, record = state.items.get(id);
+    if (!record || record.element.hidden) continue;
+    let entry = cached?.get(id);
+    if (!entry) {
+      entry = { item: record.item, ranges: [] };
+      entry.group = addFindMatches(search, { itemId: id, turnId: record.turnId, ranges: entry.ranges }, findBody(record.body));
+    } else if (entry.group) {
+      entry.group.start = search.count;
+      search.count += entry.group.count;
+      search.results.push(entry.group);
+    }
+    search.loaded.set(id, entry);
+  }
+}
+function refreshFind() {
+  const search = conversationFind;
+  if (!search?.pattern || state.loading || search.term !== $('find-text').value) return;
+  const selected = findGroup(search), previous = search.results;
+  const occurrence = selected && search.index - selected.start;
+  search.results = []; search.count = 0;
+  indexLoadedMessages(search);
+  for (const group of previous) {
+    if (!group.entry.cursor || search.loaded.has(group.entry.itemId)) continue;
+    group.start = search.count;
+    search.results.push(group);
+    search.count += group.count;
+  }
+  const kept = selected && search.results.find(group => group.entry.itemId === selected.entry.itemId);
+  search.index = kept ? kept.start + Math.min(occurrence, kept.count - 1) : 0;
+  updateFindCount(search);
+  if (selected && selected === kept) return;
+  CSS.highlights.delete('conversation-current');
+  void selectMatch(search, 0, undefined, false);
+}
+function runFind() {
+  if (!conversationFind) return;
+  clearTimeout(conversationFind.timer);
+  const { selection, older, cursor } = conversationFind;
+  const search = conversationFind = { selection, older, cursor, term: $('find-text').value, results: [], index: 0, count: 0 };
+  CSS.highlights.delete('conversation-current');
+  CSS.highlights.delete('conversation-match');
+  if (!search.term) return updateFindCount(search);
+  if (state.loading) { $('find-count').textContent = 'Loading…'; return; }
+  if (cursor === undefined) search.cursor = state.turnCursor;
+  search.pattern = new RegExp(RegExp.escape(search.term), 'giu');
+  search.highlights = new Highlight();
+  CSS.highlights.set('conversation-match', search.highlights);
+  indexLoadedMessages(search);
+  updateFindCount(search);
+  void selectMatch(search);
+  if (search.older.size || search.cursor && state.connected) {
+    search.loading = true;
+    updateFindCount(search);
+    void scanOlderMessages(search);
+  }
+}
+$('open-find').onclick = openFind;
+$('close-find').onclick = closeFind;
+$('find-text').oninput = () => {
+  clearTimeout(conversationFind.timer);
+  conversationFind.timer = setTimeout(runFind, 150);
+};
+$('find-next').onclick = () => selectMatch(conversationFind, 1);
+$('find-prev').onclick = () => selectMatch(conversationFind, -1);
+document.addEventListener('keydown', event => {
+  if (event.isComposing || !conversationFind && !event.metaKey && !event.ctrlKey || document.querySelector('dialog[open]')) return;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && state.thread) {
+    event.preventDefault(); openFind();
+  } else if (conversationFind && event.key === 'Escape' && event.target.closest('#find-bar, #timeline')) {
+    event.preventDefault(); closeFind();
+  } else if (event.target === $('find-text') && event.key === 'Enter') {
+    event.preventDefault();
+    if (conversationFind.term !== $('find-text').value) runFind();
+    else void selectMatch(conversationFind, event.shiftKey ? -1 : 1);
+  }
+});
 function matchesThreadTitle(thread, search) { return matchesTitleText(titleOf(thread), search); }
 function sidebarThreads(search, includeHidden = false) {
   const threads = new Map(state.pinnedThreads);
@@ -1588,10 +2043,18 @@ function nextThreadNavigation() {
   threadNavigation++;
   if (threadLookup) {
     trace('thread.lookup.canceled', { threadId: threadLookup.threadId });
-    threadLookup = null;
-    updateBusy();
+    finishThreadLookup();
   }
   return threadNavigation;
+}
+function finishThreadLookup() {
+  const { options, selection, refresh } = threadLookup;
+  threadLookup = null;
+  updateBusy();
+  // Give successful navigation a chance to select its destination first.
+  if (refresh) setTimeout(() => {
+    if (options === state.options && selection === state.selection) refreshReopenedDrafts(refresh.threadId, refresh.completedTurn);
+  }, 0);
 }
 function openingConversation() {
   return Boolean(threadLookup && threadLookup.options === state.options && threadLookup.selection === state.selection && state.connected);
@@ -1622,7 +2085,7 @@ async function readThreadForNavigation(threadId, navigation) {
   try { return await readThreadMetadata(threadId); }
   finally {
     while (navigation === threadNavigation && disclosurePress?.navigation === navigation) await disclosurePress.finished;
-    if (threadLookup === lookup) { threadLookup = null; updateBusy(); }
+    if (threadLookup === lookup) finishThreadLookup();
   }
 }
 function matchesThreadRead(result, id) {
@@ -1746,16 +2209,27 @@ function renderThreads() {
   const initialPreview = preview && !preview.partial;
   const liveProjects = new Set(projects.data.map(project => project.id));
   const visibleProjects = initialPreview ? preview.projects : preview ? [...projects.data, ...preview.projects.filter(project => !liveProjects.has(project.id))] : projects.data;
-  const pinnedIds = initialPreview ? new Set(preview.pinned.map(thread => thread.id)) : state.pinnedIds;
+  let pinnedIds = initialPreview ? new Set(preview.pinned.map(thread => thread.id)) : state.pinnedIds;
   const projectIds = new Set(visibleProjects.map(project => project.id));
   const listed = initialPreview ? new Map() : sidebarThreads(search);
   const cachedRows = preview ? new Set() : null;
   if (preview) for (const thread of [...preview.threads, ...preview.pinned]) if (!listed.has(thread.id)) {
     listed.set(thread.id, thread); cachedRows.add(thread.id);
   }
+  const links = sessionLinks().index;
+  if (links.size) {
+    pinnedIds = new Set(pinnedIds);
+    for (const [id, group] of links) {
+      const current = group.parts.at(-1).id;
+      if (id === current || handoffBusy(id)) continue;
+      if (!listed.has(current) && !group.archived) continue;
+      listed.delete(id);
+      if (pinnedIds.delete(id) && !group.archived) pinnedIds.add(current);
+    }
+  }
   const available = [...listed.values()];
   const pinned = [...pinnedIds].map(id => listed.get(id) || { id, preview: state.failedPins.has(id) ? 'Could not load conversation' : 'Loading conversation…' }).filter(thread => !projectIds.has(thread.projectId) && matchesSearch(thread));
-  const recent = (search || preview ? available : state.threads).filter(thread => !pinnedIds.has(thread.id) && !projectIds.has(thread.projectId) && matchesSearch(thread));
+  const recent = (search || preview ? available : state.threads).filter(thread => listed.has(thread.id) && !pinnedIds.has(thread.id) && !projectIds.has(thread.projectId) && matchesSearch(thread));
   if (search) { pinned.sort(byMatch); recent.sort(byMatch); }
   const row = thread => {
     const projectId = thread.projectId || null;
@@ -1923,7 +2397,8 @@ function renderThreads() {
   renderThreadIndicators();
   if (!initialPreview) {
     refreshDraftIndicators();
-    for (const thread of available) requestTitle(thread);
+    // ZCode's catalog has no original prompt. Wait for the conversation to open.
+    for (const thread of available) if (threadProvider(thread) !== 'zcode') requestTitle(thread);
   }
 }
 
@@ -2015,6 +2490,39 @@ function refreshDraftIndicators(refresh = false) {
     if (request.again && machine === accessKey()) refreshDraftIndicators(request.refresh);
   });
 }
+const recentCompletions = new Map();
+function forgetCompletionPulse(key) {
+  const pending = recentCompletions.get(key);
+  if (!pending) return;
+  if (pending.dot) completionObserver.unobserve(pending.dot);
+  clearTimeout(pending.timer);
+  recentCompletions.delete(key);
+}
+function rememberCompletionPulse(key, completedAtMs) {
+  const now = Date.now();
+  const expires = (Number.isFinite(completedAtMs) ? Math.min(now, completedAtMs) : now) + 5 * 60 * 1000;
+  if (expires <= now) return;
+  recentCompletions.set(key, { expires, timer: setTimeout(() => forgetCompletionPulse(key), expires - now) });
+}
+const completionObserver = new IntersectionObserver(entries => {
+  for (const { target, intersectionRatio } of entries) {
+    if (document.hidden || intersectionRatio < 0.5 || !target.isConnected || !target.classList.contains('completed')) continue;
+    const key = queueKey(target.parentElement.dataset.threadId);
+    const pending = recentCompletions.get(key);
+    if (pending?.dot !== target) continue;
+    forgetCompletionPulse(key);
+    if (pending.expires <= Date.now() || matchMedia('(prefers-reduced-motion: reduce)').matches) continue;
+    target.animate([{ boxShadow: '0 0 0 0 #55a97700' }, { boxShadow: '0 0 0 4px #55a97755' }],
+      { duration: 1250, iterations: 4, direction: 'alternate', easing: 'steps(12, end)' });
+  }
+}, { threshold: 0.5 });
+document.addEventListener('visibilitychange', () => {
+  completionObserver.disconnect();
+  if (document.hidden) return;
+  for (const { dot } of recentCompletions.values()) {
+    if (dot?.isConnected && dot.classList.contains('completed')) completionObserver.observe(dot);
+  }
+});
 function renderThreadIndicators(threadId = null) {
   renderFinishedButton();
   if (threadId === null) {
@@ -2066,7 +2574,19 @@ function renderThreadIndicators(threadId = null) {
       button.prepend(indicator);
     }
     const indicatorClass = 'thread-state ' + (waiting ? 'waiting' : working ? 'working' : interrupted ? 'failed' : pending ? 'draft' : unread ? 'unread' : completion);
-    if (indicator.className !== indicatorClass) indicator.className = indicatorClass;
+    if (indicator.className !== indicatorClass) {
+      if (indicator.classList.contains('completed')) {
+        completionObserver.unobserve(indicator);
+        for (const animation of indicator.getAnimations()) animation.cancel();
+      }
+      indicator.className = indicatorClass;
+    }
+    const pulse = completion === 'completed' && recentCompletions.get(key);
+    if (pulse && indicator.classList.contains('completed')) {
+      if (pulse.dot && pulse.dot !== indicator) completionObserver.unobserve(pulse.dot);
+      pulse.dot = indicator;
+      if (!document.hidden) completionObserver.observe(indicator);
+    }
     if (indicator.title !== label) { indicator.title = label; indicator.setAttribute('aria-label', label); }
   }
 }
@@ -2122,8 +2642,10 @@ function setUnread(threadId, unread) {
     state.unread = next; renderThreadIndicators(threadId); return true;
   } catch (error) { showError(`Could not save unread markers: ${error.message}`); return false; }
 }
-function setCompletion(threadId, status = null) {
+function setCompletion(threadId, status = null, completedAtMs) {
   const key = queueKey(threadId);
+  forgetCompletionPulse(key);
+  if (status === 'completed') rememberCompletionPulse(key, completedAtMs);
   if ((state.completions.get(key) || null) === status) return true;
   const next = new Map(state.completions);
   if (status) next.set(key, status); else next.delete(key);
@@ -2241,7 +2763,7 @@ async function reconcileActiveTurn(threadId, retry) {
       if (!terminal || !stopping && state.queues.get(key)?.steering?.turnId !== turnId && workflows.get(threadId)?.turnId !== turnId) return;
     }
     if (terminal) handleNotification({ method: 'turn/completed', params: { threadId, turn: latest } }, check.retry);
-    else if (latest?.status === 'inProgress') { state.active.set(threadId, latest.id); setThreadRuntimeStatus(threadId, { type: 'active' }); updateBusy(); renderQueue(); }
+    else if (latest?.status === 'inProgress') { setActiveTurn(threadId, latest); setThreadRuntimeStatus(threadId, { type: 'active' }); updateBusy(); renderQueue(); }
   })();
   check.promise = Promise.race([historyCheck, completed]).finally(() => { if (activeChecks.get(threadId) === check) activeChecks.delete(threadId); });
   return check.promise;
@@ -2256,11 +2778,12 @@ async function togglePin(thread) {
   state.pinning.add(thread.id);
   renderThreads();
   try {
-    const ids = await api.setPin(thread.id, !state.pinnedIds.has(thread.id));
+    const pinned = activeHandoff(thread.id)?.parts.find(part => state.pinnedIds.has(part.id))?.id || thread.id;
+    const ids = await api.setPin(pinned, !state.pinnedIds.has(pinned));
     if (state.options !== options) return;
     state.pinnedIds = new Set(ids);
     if (state.pinnedIds.has(thread.id)) state.pinnedThreads.set(thread.id, thread);
-    else state.pinnedThreads.delete(thread.id);
+    else state.pinnedThreads.delete(pinned);
     updateSidebarSnapshot(snapshot => {
       const pinned = new Map(snapshot.pinned.filter(row => state.pinnedIds.has(row.id)).map(row => [row.id, row]));
       if (state.pinnedIds.has(thread.id)) pinned.set(thread.id, sidebarThread(thread));
@@ -2606,7 +3129,7 @@ function refreshAutomaticNewChatModel() {
     projects.selected = projectId;
     drafts.target = null;
     activateComposerDraft();
-    if (automaticNewChatModel?.sendTime !== undefined) $('send-time').value = automaticNewChatModel.sendTime;
+    if (automaticNewChatModel?.sendTime !== undefined) setSendTime(automaticNewChatModel.sendTime, automaticNewChatModel.repeatHours);
   }
   syncComposerAgent(); updateBusy();
 }
@@ -2632,9 +3155,10 @@ function resetThread(folder, projectProvider) {
   state.historyEvents = null;
   state.loading = false;
   state.historyLoadFailed = false;
+  agents.handoff = null;
   state.thread = null;
   $('speed').value = 'default';
-  $('send-time').value = '0';
+  setSendTime();
   state.items = new Map();
   state.turnCursor = null;
   $('messages').replaceChildren();
@@ -2685,7 +3209,8 @@ function updateThreadSelection(previous, thread) {
 function setThread(thread, reuseSidebar = false) {
   const previous = state.thread;
   if (previous?.id !== thread.id) $('speed').value = 'default';
-  if (previous?.id !== thread.id) { saveComposerDraft(); drafts.target = null; modes.plan = modes.threads.get(thread.id) || false; $('send-time').value = '0'; }
+  if (previous?.id !== thread.id) { saveComposerDraft(); drafts.target = null; modes.plan = modes.threads.get(thread.id) || false; setSendTime(); }
+  if (previous?.id !== thread.id) agents.handoff = null;
   state.thread = thread;
   projects.selected = thread.projectId || null;
   if (state.pinnedIds.has(thread.id)) state.pinnedThreads.set(thread.id, thread);
@@ -2709,13 +3234,13 @@ const noteEditor = { target: null, saving: false };
 function renderConversationNote() {
   const button = $('conversation-note');
   button.hidden = !state.thread;
-  const text = preferences.conversationNotes?.[accessKey()]?.[state.thread?.id] || '';
+  const text = preferences.conversationNotes?.[accessKey()]?.[conversationRoot(state.thread?.id)] || '';
   button.textContent = text || 'Add note'; button.dataset.empty = String(!text);
   button.title = text ? 'Edit note: ' + text : 'Add a conversation note';
 }
 $('conversation-note').onclick = () => {
   if (!state.thread || noteEditor.saving) return;
-  const machine = accessKey(), threadId = state.thread.id;
+  const machine = accessKey(), threadId = conversationRoot(state.thread.id);
   const expected = preferences.conversationNotes?.[machine]?.[threadId] || '';
   noteEditor.target = { machine, threadId, expected };
   $('note-text').value = expected; $('delete-note').hidden = !expected; $('note-error').hidden = true;
@@ -2786,7 +3311,7 @@ function historyReset(view, epoch, previousEpoch) {
 }
 async function readInitialTurns(threadId, view, current) {
   const params = { threadId, sortDirection: 'desc', itemsView: 'full' };
-  const readLatest = () => rpc('thread/turns/list', { ...params, limit: initialTurnLimit });
+  const readLatest = () => readTimelinePage({ ...params, limit: initialTurnLimit });
   const latest = await readLatest();
   if (!view || !current()) return latest;
   let epoch = pageHistoryEpoch(latest);
@@ -2813,7 +3338,7 @@ async function readInitialTurns(threadId, view, current) {
   };
   while (history.nextCursor && !seen.has(history.nextCursor) && seen.size < historyRefreshPageLimit && !history.data.some(overlaps)) {
     seen.add(history.nextCursor);
-    const page = await rpc('thread/turns/list', { ...params, cursor: history.nextCursor, limit: olderTurnLimit });
+    const page = await readTimelinePage({ ...params, cursor: history.nextCursor, limit: olderTurnLimit });
     if (!current()) return latest;
     const pageEpoch = pageHistoryEpoch(page);
     if (historyReset(view, pageEpoch, epoch)) {
@@ -2957,7 +3482,7 @@ function adoptPendingPrompt(record, item) {
   if (state.messageEdit?.record === record) state.messageEdit.itemId = item.id;
   state.items.set(item.id, record);
 }
-const userPromptText = item => (item.content || []).filter(part => part.type === 'text').map(part => part.text).join('\n');
+const userPromptText = (item, separator = '\n') => (item.content || []).filter(part => part.type === 'text').map(part => part.text).join(separator);
 const isHistoryPrompt = item => item.type === 'userMessage' && item.id && !item.id.startsWith('pending-');
 function historyPrompt(turn) {
   if (turn && turn.historyStartRowId == null) return turn.items?.find(isHistoryPrompt);
@@ -3248,7 +3773,7 @@ function applyInitialTurns(history, thread, view, completions = [], previous) {
   observeHistoryImages();
 }
 
-async function openThread(thread, allowBusy = false, refreshHistory = false, { prefetched, recoverDrafts, completedTurn } = {}) {
+async function openThread(thread, allowBusy = false, refreshHistory = false, { prefetched, recoverDrafts, completedTurn, handoffTurn } = {}) {
   const offline = !state.connected;
   if (offline && !canUseOffline() || state.commandBusy && !allowBusy) return;
   if (!offline && thread.needsFolder) {
@@ -3324,10 +3849,15 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
     }
     if (selection !== state.selection) return;
     setThread(result.thread, true);
+    if (threadProvider(result.thread) === 'zcode') requestTitle({ ...result.thread, preview: result.titlePrompt });
     const existing = recoverDrafts ? state.historyView : cached?.view;
     const view = existing && (existing.path == null || existing.path === result.thread.path) && existing.cwd === result.thread.cwd ? existing : null;
     const history = await readInitialTurns(thread.id, view, () => selection === state.selection);
     if (selection !== state.selection) return;
+    if (handoffTurn?.id && handoffTurn.status === 'inProgress' && state.active.get(thread.id) === handoffTurn.id &&
+        !state.finished.has(handoffTurn.id) && !history.data.some(turn => turn.id === handoffTurn.id)) {
+      history.data.unshift(handoffTurn);
+    }
     const latest = history.data[0], send = composerSends.get(queueKey(thread.id));
     if (latest?.id) observedTurns.set(queueKey(thread.id), latest.id);
     const activeDuringRead = state.active.get(thread.id);
@@ -3335,11 +3865,12 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
     if (awaitingTurn && latest?.id === awaitingTurn && latest.id === activeDuringRead && isTerminalTurn(latest)) {
       handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: latest } });
     }
-    state.active.delete(thread.id);
+    clearActiveForHistory(thread.id);
     compacting.delete(thread.id);
     for (const turn of [...history.data].reverse()) {
+      if (turn.historic) continue;
       const running = turn.status === 'inProgress' && !state.finished.has(turn.id);
-      if (running) state.active.set(thread.id, turn.id);
+      if (running) setActiveTurn(thread.id, turn);
       const last = turn.items?.at(-1);
       if (last?.type !== 'contextCompaction') continue;
       if (last.status ? last.status === 'inProgress' && (running || last.origin === 'manual' && result.thread.compacting) : running && Number.isFinite(last.startedAtMs) && last.completedAtMs == null) {
@@ -3412,6 +3943,7 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
   } finally {
     if (selection === state.selection) {
       state.loading = false; state.historyEvents = null;
+      if (conversationFind?.selection === selection) runFind();
       updateBusy(thread.id);
       previousTimelineTop = $('timeline').scrollTop; previousTimelineSelection = selection;
       if (draftRefreshAfterLoad?.selection === selection) {
@@ -3486,7 +4018,7 @@ function messageImage(source, alt = 'Image', defer = false) {
 $('close-image-preview').onclick = () => $('image-preview-dialog').close();
 $('image-preview-dialog').onclose = () => $('image-preview').removeAttribute('src');
 const markdownOptions = { ...marked.defaults, breaks: true };
-function renderMarkdown(tokens, deferImages = false) {
+function renderMarkdown(tokens, deferImages = false, textOnly = false) {
   const images = [];
   const renderer = new marked.Renderer();
   renderer.link = function(token) {
@@ -3502,6 +4034,7 @@ function renderMarkdown(tokens, deferImages = false) {
     ALLOW_ARIA_ATTR: false,
     ALLOWED_URI_REGEXP: safeMessageLink
   });
+  if (textOnly) return fragment.textContent;
   document.adoptNode(fragment);
   for (const pre of fragment.querySelectorAll('pre')) {
     const block = document.createElement('div'); block.className = 'code-block';
@@ -4059,6 +4592,7 @@ function renderToolBody(record, deferImages) {
   }
 }
 function renderItem(item, prepend = false, turnId = null, container = $('messages'), fromHistory = false, streaming = false, historyBatch = false) {
+  if (item?.type === 'userMessage' && !item.historic) item = cleanHandoffItem(item, activeHandoff(state.thread?.id));
   if (!item?.id) return;
   const anchor = historyBatch ? null : timelineView.reading;
   const anchorTop = anchor?.isConnected && anchor.checkVisibility() ? anchor.getBoundingClientRect().top : null;
@@ -4123,7 +4657,7 @@ function renderItem(item, prepend = false, turnId = null, container = $('message
   item = record.item;
   if (item.type === 'userMessage') {
     if (record.label.dataset.type !== item.type) { record.label.textContent = 'You'; record.label.dataset.type = item.type; }
-    if (record.turnId && !record.label.querySelector('.edit-message')) {
+    if (record.turnId && !item.historic && !record.label.querySelector('.edit-message')) {
       const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'edit-message'; edit.textContent = 'Edit & resend';
       edit.dataset.turnId = record.turnId;
       edit.title = 'Edit and resend in this conversation';
@@ -4142,7 +4676,7 @@ function renderItem(item, prepend = false, turnId = null, container = $('message
       record.label.replaceChildren(); record.label.dataset.type = item.type;
       const mark = document.createElement('span');
       mark.className = 'mini-mark'; mark.textContent = '›_';
-      record.label.append(mark, document.createTextNode(item.type === 'plan' ? 'Plan' : agentName()));
+      record.label.append(mark, document.createTextNode(item.type === 'plan' ? 'Plan' : agentName(item.provider || threadProvider(state.thread))));
     }
     if (item.type === 'imageView' || item.type === 'imageGeneration') {
       record.body.replaceChildren();
@@ -4247,9 +4781,9 @@ function hideSlash() {
   $('slash-menu').hidden = true; $('prompt').setAttribute('aria-expanded', 'false'); $('prompt').removeAttribute('aria-activedescendant');
   slash.dismissed = $('prompt').value; slash.skillOnly = false;
 }
-function skillQuery() {
-  const cwd = state.thread?.cwd || $('workspace').value.trim();
-  return { cwds: [cwd], ...(selectedProvider() === 'zcode' && state.thread ? { threadId: state.thread.id } : {}) };
+function skillQuery(thread = state.thread) {
+  const cwd = thread?.cwd || $('workspace').value.trim();
+  return { cwds: [cwd], ...(thread && threadProvider(thread) === 'zcode' ? { threadId: thread.id } : {}) };
 }
 async function loadSkills(force = false) {
   if (!state.connected || !supports('skills/list')) return;
@@ -4670,7 +5204,8 @@ async function refreshConversationSync() {
         const reasoningChanged = !target.threadId && (
           (value?.model ?? null) !== expected?.model || savedDraftEffort(value) !== savedDraftEffort(expected)
         );
-        if (reasoningChanged || (value?.text || '') !== $('prompt').value || JSON.stringify(value?.images || []) !== JSON.stringify(state.images)) {
+        const scheduleChanged = (value?.hours ?? 0) !== (expected?.hours ?? 0) || (value?.repeatHours ?? 0) !== (expected?.repeatHours ?? 0);
+        if (scheduleChanged || reasoningChanged || (value?.text || '') !== $('prompt').value || JSON.stringify(value?.images || []) !== JSON.stringify(state.images)) {
           drafts.target = null; activateComposerDraft(); updateBusy();
         }
       }
@@ -4706,7 +5241,8 @@ async function openScheduledEdit(task) {
     target.time = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
     $('scheduled-text').value = editorText(target.draftTarget, saved.message?.text ?? saved.prompt);
     $('scheduled-time').value = draft?.runAt ?? target.time;
-    for (const id of ['scheduled-text', 'scheduled-time', 'save-schedule-edit', 'cancel-schedule-edit']) $(id).disabled = false;
+    $('scheduled-repeat').value = String(draft?.repeatHours ?? saved.repeatHours ?? 0);
+    for (const id of ['scheduled-text', 'scheduled-time', 'scheduled-repeat', 'save-schedule-edit', 'cancel-schedule-edit']) $(id).disabled = false;
     const images = saved.message?.images || [];
     $('scheduled-attachments').textContent = images.length ? `${images.map(image => image.name).join(', ')} will be kept.` : '';
     $('edit-schedule-error').hidden = true;
@@ -4724,17 +5260,18 @@ async function openScheduledEdit(task) {
 function saveScheduledDraft() {
   const target = schedules.editing;
   if (!target?.draftTarget || !api.saveDraft) return;
-  saveEditorDraft(target.draftTarget, $('scheduled-text').value, { runAt: $('scheduled-time').value });
+  saveEditorDraft(target.draftTarget, $('scheduled-text').value, { runAt: $('scheduled-time').value, repeatHours: Number($('scheduled-repeat').value) });
 }
 $('scheduled-text').oninput = saveScheduledDraft;
 $('scheduled-time').oninput = saveScheduledDraft;
+$('scheduled-repeat').onchange = saveScheduledDraft;
 $('edit-schedule-form').onsubmit = async event => {
   event.preventDefault();
   const target = schedules.editing;
   if (!target || target.saving || state.options !== target.options || state.selection !== target.selection) return;
   const expected = editorDrafts.get(editorDraftKey(target.draftTarget))?.expected;
   target.saving = true;
-  for (const id of ['scheduled-text', 'scheduled-time', 'save-schedule-edit', 'cancel-schedule-edit']) $(id).disabled = true;
+  for (const id of ['scheduled-text', 'scheduled-time', 'scheduled-repeat', 'save-schedule-edit', 'cancel-schedule-edit']) $(id).disabled = true;
   try {
     const value = $('scheduled-time').value;
     if (!value || !Number.isFinite(new Date(value).getTime())) throw new Error('Choose a send date and time.');
@@ -4742,14 +5279,16 @@ $('edit-schedule-form').onsubmit = async event => {
     const available = promptSkillNames(text).length ? await resolvePromptSkills(text) : [];
     if (schedules.editing !== target || state.options !== target.options || state.selection !== target.selection || !state.connected) return;
     const skills = skillInputs(text, available, target.task.cwd, target.task.message?.input.filter(part => part.type === 'skill'));
-    await api.editScheduledTask(target.task.id, { text, runAt: value === target.time ? target.task.runAt : new Date(value).toISOString(), skills }, target.lock);
+    const patch = { text, runAt: value === target.time ? target.task.runAt : new Date(value).toISOString(), skills };
+    if (!api.mobile) patch.repeatHours = Number($('scheduled-repeat').value);
+    await api.editScheduledTask(target.task.id, patch, target.lock);
     clearDraft(target.draftTarget, expected);
     if (schedules.editing !== target || state.options !== target.options) return;
     closeScheduledEditor(); await refreshSchedules();
   } catch (error) { if (schedules.editing === target) { $('edit-schedule-error').textContent = error.message; $('edit-schedule-error').hidden = false; } }
   finally {
     target.saving = false;
-    if (!schedules.editing || schedules.editing === target) for (const id of ['scheduled-text', 'scheduled-time', 'save-schedule-edit', 'cancel-schedule-edit']) $(id).disabled = false;
+    if (!schedules.editing || schedules.editing === target) for (const id of ['scheduled-text', 'scheduled-time', 'scheduled-repeat', 'save-schedule-edit', 'cancel-schedule-edit']) $(id).disabled = false;
   }
 };
 function closeScheduledEditor() {
@@ -4788,17 +5327,20 @@ function renderSchedules() {
     const { row, label, time, edit, sendNow, cancel, dismiss } = entry;
     const pending = task.status === 'pending';
     if (entry.task !== task) {
+      const cadence = repeatLabels.get(task.repeatHours);
+      sendNow.title = cadence ? 'Send once now and keep the regular schedule' : '';
+      cancel.title = cadence ? 'Cancel all future sends' : 'Cancel scheduled message';
       if (pending && !task.needsReview) {
         time.dateTime = task.runAt;
         time.textContent = scheduledTimeLabel(task.runAt);
         const waiting = task.sharedConflict ? ' · Schedule conflict' : task.sharedTo && !task.sharedImported && !task.shared ? ' · Waiting to sync' : '';
-        label.replaceChildren('Scheduled · ', time, `${waiting} · ${task.prompt}`);
+        label.replaceChildren((cadence || 'Scheduled') + ' · ', time, `${waiting} · ${task.prompt}`);
       } else {
         const status = task.status === 'duplicate' ? 'Duplicate schedule held for review' : task.needsReview ? 'Run status unknown; check sending computer' : task.status === 'claimed' ? 'Preparing scheduled message' : task.status === 'sending' ? 'Sending scheduled message' : 'Unconfirmed; check history';
         label.textContent = `${status} · ${task.prompt}`;
       }
       const error = task.sharedConflict || task.error;
-      label.title = `${new Date(task.runAt).toLocaleString()}\n${task.prompt}${error ? '\n' + error : ''}`;
+      label.title = `${cadence ? cadence + ' · ' : ''}${new Date(task.runAt).toLocaleString()}\n${task.prompt}${error ? '\n' + error : ''}`;
       entry.task = task;
     }
     const controls = [label];
@@ -4862,28 +5404,55 @@ function buildScheduleRow(id) {
 function queueKey(threadId) { return accessKey() + ':' + threadId; }
 const queueRowRevealDelay = 150;
 const deferredQueueRows = new WeakMap();
+const queuedWorkflowReplies = new WeakMap();
 const mobileTurnsAwaitingId = new Map();
 function turnBlocksSend(threadId) { return state.active.has(threadId) || mobileTurnsAwaitingId.has(threadId); }
-function markQueuePaused(queue, reason) {
-  queue.interruptionPause = reason === 'turn-interrupted' && !queue.paused ? Symbol() : null;
+function markQueuePaused(queue, reason, turnId) {
+  const failed = reason === 'turn-failed' || reason === 'native-error';
+  queue.interruptionPause = (failed || reason === 'turn-interrupted') && (!queue.paused || queue.interruptionPause)
+    ? { turnId, failed } : null;
   delete queue.interruptionResume;
   queue.paused = true; queue.retry = null; queue.steering = null; queue.pendingSend?.abort();
 }
-async function resumeInterruptedQueue(queue, resume) {
+function beginQueueResume(queue, options) {
+  const pause = queue?.interruptionPause;
+  if (!pause) return;
+  const existing = queue.interruptionResume;
+  const resume = existing?.options === options && existing.pause === pause
+    ? existing : { options, pause, awaitedTurn: queue.awaitedTurn, commands: new Set() };
+  queue.interruptionResume = resume;
+  resume.observed = new Set();
+  return resume;
+}
+function confirmQueueResume(queue, resume, turn) {
+  if (!resume || queue.interruptionResume !== resume) return;
+  const observed = resume.observed;
+  resume.observed = null;
+  if (turn?.status === 'queued') {
+    resume.commands.add(turn.id);
+    if (!observed.has(turn.id)) return;
+  } else if (!['inProgress', 'completed'].includes(turn?.status)) {
+    if (!resume.commands.size) delete queue.interruptionResume;
+    return;
+  }
+  return resumeInterruptedQueue(queue, resume);
+}
+function resumeInterruptedQueue(queue, resume) {
   if (resume.options !== state.options || !state.connected || state.queues.get(queue.key) !== queue ||
       queue.interruptionResume !== resume || queue.interruptionPause !== resume.pause) return;
   queue.paused = false;
   queue.interruptionPause = null;
   delete queue.interruptionResume;
-  if (queue.mobileAwaitedTurn === resume.awaitedTurn) delete queue.mobileAwaitedTurn;
-  await persistQueue(queue);
+  if (queue.awaitedTurn === resume.awaitedTurn) delete queue.awaitedTurn;
+  return true;
 }
 function observeInterruptionReplacement(threadId, turn) {
   const queue = state.queues.get(queueKey(threadId)), resume = queue?.interruptionResume;
   if (!resume || resume.options !== state.options) return;
   const id = turn.sourceCommandId || turn.id;
   if (resume.commands.has(id)) {
-    resumeInterruptedQueue(queue, resume).then(() => {
+    if (!resumeInterruptedQueue(queue, resume)) return;
+    persistQueue(queue).then(() => {
       if (resume.options === state.options && state.queues.get(queue.key) === queue) return flushQueue(threadId);
     }).catch(threadErrorHandler(threadId));
   } else resume.observed?.add(id);
@@ -4905,7 +5474,12 @@ async function restoreQueues() {
   }
 }
 const stopsQueue = status => status === 'failed' || status === 'interrupted';
-function pauseQueue(queue, reason = 'requested') { trace('queue.paused', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length, reason }); markQueuePaused(queue, reason); return persistQueue(queue); }
+async function pauseQueue(queue, reason = 'requested', turnId) {
+  if (queue.paused && turnId && queue.interruptionPause?.turnId === turnId && ['turn-interrupted', 'turn-failed', 'native-error'].includes(reason)) return;
+  trace('queue.paused', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length, reason });
+  markQueuePaused(queue, reason, turnId);
+  return persistQueue(queue);
+}
 function pauseQueues(reason = 'reconnect') {
   for (const queue of state.queues.values()) if (queue.machine === accessKey() && queue.messages.length) pauseQueue(queue, reason).catch(threadErrorHandler(queue.thread.id));
 }
@@ -4914,7 +5488,9 @@ function pendingQueueRetry(queue) {
   return retry && retry.options === state.options && queue.messages.includes(retry.message) ? retry : null;
 }
 async function retryQueue(queue, message = queue.messages[0]) {
-  if (!message || message.pendingTurnId || !queue.messages.includes(message) || !queue.paused || pendingQueueRetry(queue) || queue.saving || queue.editing || queue.steering || queueLocked(queue) || state.dispatching.has(queue.key)) return;
+  if (workflows.get(queue.thread.id)?.queued || !message || message.pendingTurnId || !queue.messages.includes(message) || !queue.paused || pendingQueueRetry(queue) || queue.saving || queue.editing || queue.steering || queueLocked(queue) || state.dispatching.has(queue.key)) return;
+  if (queue.machine !== accessKey() || queue.thread.id !== state.thread?.id) return;
+  message.access = policy();
   trace('queue.retry', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length });
   const retry = { message, options: state.options, ready: false };
   delete queue.interruptionResume;
@@ -4935,10 +5511,14 @@ async function retryQueue(queue, message = queue.messages[0]) {
     if (!retry.ready && queue.retry === retry) { queue.retry = null; renderQueue(); }
   }
 }
+function canSteerTurn(thread) {
+  return supports('turn/steer', threadProvider(thread)) && state.owned.has(thread.id) && state.active.has(thread.id) && !isPeerTurn(thread.id);
+}
 async function steerQueuedMessage(queue, message) {
+  if (message.workflowShortcut) return;
   const threadId = queue.thread.id, options = state.options;
   const turnId = state.active.get(threadId), provider = threadProvider(queue.thread);
-  if (message.review || message.scheduleHours || !supports('turn/steer', provider) || !turnId || !state.connected || !state.owned.has(threadId) || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
+  if (message.review || message.scheduleHours || !canSteerTurn(queue.thread) || !state.connected || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
   const followsCurrentTurn = provider === 'zcode';
   const steering = { message, options, turnId, followsCurrentTurn, ready: followsCurrentTurn, completed: false, delivery: null, flushPending: false };
   queue.steering = steering;
@@ -4970,7 +5550,8 @@ function renderQueue() {
     if (queueDrag.source.queue === queue && queueDrag.source.options === state.options && queueDrag.source.selection === state.selection) return;
     clearQueueDrag(); return;
   }
-  const messages = queue?.messages.filter(message => !message.pendingTurnId && message !== composerSend()?.message && (queue.paused || !deferredQueueRows.has(message))) || [];
+  const runningWorkflow = workflows.get(state.thread?.id)?.queued;
+  const messages = queue?.messages.filter(message => message !== runningWorkflow && !message.pendingTurnId && message !== composerSend()?.message && (queue.paused || !deferredQueueRows.has(message))) || [];
   const container = $('queued-messages');
   const hidden = !messages.length && !native?.items.length;
   if (container.hidden !== hidden) container.hidden = hidden;
@@ -4978,25 +5559,27 @@ function renderQueue() {
   const rows = new Map();
   const children = [];
   const locked = Boolean(queue && (state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)));
-  const canSteer = queue && supports('turn/steer', threadProvider(queue.thread)) && state.owned.has(queue.thread.id) && state.active.has(queue.thread.id);
+  const canSteer = queue && canSteerTurn(queue.thread);
   for (const message of messages) {
     const previous = queueRows.get(message);
     const entry = previous?.queue === queue ? previous : buildQueueRow(queue, message);
     const { row, handle, label, edit, retry: retryButton, steer, remove } = entry;
     const retrying = retry?.message === message;
-    const text = (queue.paused && !retrying ? 'Waiting · ' : 'Queued · ') + (message.text || `${message.images.length} image(s)`);
+    const cadence = repeatLabels.get(message.repeatHours);
+    const text = (queue.paused && !retrying ? 'Waiting · ' : 'Queued · ') + (cadence ? cadence + ' · ' : '') + (message.workflowShortcut ? '↻ ' + message.workflowShortcut.label : message.text || `${message.images.length} image(s)`);
     if (label.textContent !== text) label.textContent = text;
     const handleDisabled = Boolean(messages.length < 2 || state.loading || locked);
     if (handle.disabled !== handleDisabled) handle.disabled = handleDisabled;
     if (handle.draggable === handleDisabled) handle.draggable = !handleDisabled;
-    if (label.disabled !== locked) label.disabled = locked;
+    if (!message.workflowShortcut && label.disabled !== locked) label.disabled = locked;
     const disabled = Boolean(locked || !state.connected);
     for (const button of [edit, steer, remove]) if (button.disabled !== disabled) button.disabled = disabled;
-    const retryDisabled = disabled || Boolean(retry);
+    const retryDisabled = disabled || Boolean(retry || runningWorkflow);
     if (retryButton.disabled !== retryDisabled) retryButton.disabled = retryDisabled;
-    const controls = [handle, label, edit];
+    const controls = [handle, label];
+    if (!message.workflowShortcut) controls.push(edit);
     if (queue.paused && !retrying) controls.push(retryButton);
-    if (!message.review && !message.scheduleHours && canSteer) controls.push(steer);
+    if (!message.workflowShortcut && !message.review && !message.scheduleHours && canSteer) controls.push(steer);
     controls.push(remove);
     reconcileChildren(row, controls);
     children.push(row); rows.set(message, entry);
@@ -5011,7 +5594,8 @@ function renderQueue() {
     if (previous?.native !== native || previous.options !== options || previous.signature !== signature) {
       nativeQueueView = { native, options, signature, rows: buildNativeQueueRows(native, threadId, options, name, canResume, canDelete, canSendNow) };
     }
-    children.push(...nativeQueueView.rows);
+    if (messages[0]?.workflowShortcut) children.unshift(...nativeQueueView.rows);
+    else children.push(...nativeQueueView.rows);
   } else nativeQueueView = null;
   if (reconcileChildren(container, children) && state.thread && !state.loading) scrollToBottom();
 }
@@ -5031,9 +5615,13 @@ function buildQueueRow(queue, message) {
   };
   handle.ondragend = () => clearQueueDrag();
   bindQueueDrop(row, queue, message); row.append(handle);
-  const label = document.createElement('button'); label.type = 'button'; label.className = 'queued-copy';
-  label.title = 'Edit queued message';
-  label.onclick = () => editQueuedMessage(queue, message);
+  const label = document.createElement(message.workflowShortcut ? 'span' : 'button');
+  label.className = 'queued-copy';
+  if (message.workflowShortcut) label.title = message.workflowShortcut.prompt;
+  else {
+    label.type = 'button'; label.title = 'Edit queued message';
+    label.onclick = () => editQueuedMessage(queue, message);
+  }
   const action = (text, run) => {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'subtle'; button.textContent = text;
     button.onclick = () => { if (!button.disabled && !queue.steering && !queueLocked(queue)) return run().catch(showError); };
@@ -5046,6 +5634,7 @@ function buildQueueRow(queue, message) {
     const previous = queue.messages;
     queue.messages = queue.messages.filter(entry => entry !== message);
     try { await persistQueue(queue); } catch (error) { queue.messages = previous; throw error; } finally { renderQueue(); }
+    if (queue.machine === accessKey()) await flushQueue(queue.thread.id);
   });
   remove.setAttribute('aria-label', 'Remove queued message');
   return { queue, row, handle, label, edit, retry, steer, remove };
@@ -5143,12 +5732,12 @@ async function ensureWritable(threadId) {
       const result = await rpc('thread/resume', { threadId, excludeTurns: true });
       if (state.options !== options || !state.connected) throw new Error('Connection changed before the conversation was ready.');
       state.owned.add(threadId); state.writerConflicts.delete(key);
-      if (result.thread.status?.type !== 'active') state.active.delete(threadId);
+      if (result.thread.status?.type !== 'active') clearActiveForHistory(threadId);
       else if (!state.active.has(threadId)) {
         const history = await rpc('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' });
         if (state.options === options) {
           const turn = history.data.find(turn => turn.status === 'inProgress');
-          if (turn && !state.finished.has(turn.id)) state.active.set(threadId, turn.id);
+          if (turn && !state.finished.has(turn.id)) setActiveTurn(threadId, turn);
         }
       }
     } catch (error) {
@@ -5183,7 +5772,7 @@ async function continueInterruptedRun(run, options) {
     (!observedTurns.has(key) || observedTurns.get(key) === turnId) &&
     !workflows.has(threadId) && !interactionStatus(threadId) && state.archiving?.threadId !== threadId &&
     state.messageEdit?.thread?.id !== threadId && !state.nativeQueues.get(threadId)?.items.length &&
-    $('permissions').value === continuation.sandbox;
+    savedAccess() === continuation.sandbox;
   let thread;
   try {
     if (!current() || identityProvider(threadId) !== provider || agentMetadata(provider)?.connected === false) return;
@@ -5211,7 +5800,8 @@ async function continueInterruptedRun(run, options) {
   state.owned.add(threadId);
   const text = 'Continue the task interrupted when the app closed. Check what already finished before repeating any actions.';
   const { model, effort, speed, legacySpeed, mode } = continuation;
-  await submitMessage({ thread, machine, model, effort, speed, legacySpeed, mode, access: policy(), resuming: true,
+  await submitMessage({ thread, machine, model, effort, speed, legacySpeed, mode, access: policy(continuation.sandbox), resuming: true,
+    ...(provider === 'claude' && { expectedTurnId: turnId }),
     text, input: [{ type: 'text', text, text_elements: [] }] });
 }
 async function submitMessage(message, steer = false, repairReasoning = false, signal) {
@@ -5250,6 +5840,8 @@ async function submitMessage(message, steer = false, repairReasoning = false, si
         }, false, signal);
       } else result = await rpc('turn/start', {
         ...settings, input: message.input,
+        ...(message.expectedTurnId && { expectedTurnId: message.expectedTurnId }),
+        ...(message.expectedCompletedTurnId && { expectedCompletedTurnId: message.expectedCompletedTurnId }),
         ...((message.workflowStep || message.resuming) && threadProvider(message.thread) === 'zcode' && { workflowStep: true })
       }, repairReasoning, signal, restartContext(message));
       startedTurn = result.turn;
@@ -5263,8 +5855,11 @@ async function submitMessage(message, steer = false, repairReasoning = false, si
         renderItem(prompt ?? pending.item, false, startedTurn.id);
       }
     }
-    if (accessKey() === message.machine && startedTurn?.status === 'inProgress' && !state.finished.has(startedTurn.id)) state.active.set(message.thread.id, startedTurn.id);
-    if (accessKey() === message.machine) { state.newThreads.delete(message.thread.id); if (!message.resuming) requestTitle({ ...message.thread, preview: message.text }); }
+    if (accessKey() === message.machine && startedTurn?.status === 'inProgress' && !state.finished.has(startedTurn.id)) setActiveTurn(message.thread.id, startedTurn);
+    if (accessKey() === message.machine) {
+      state.newThreads.delete(message.thread.id);
+      if (!message.handoff && !message.resuming && threadProvider(message.thread) !== 'zcode') requestTitle({ ...message.thread, preview: message.text });
+    }
     trace('message.accepted', { machine: message.machine, threadId: message.thread.id, steer });
     return startedTurn;
   } catch (error) {
@@ -5280,11 +5875,12 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
   const reportError = threadErrorHandler(threadId);
   const selected = () => {
     if (steering) return queue.steering === steering && queue.messages.includes(message);
+    if (workflows.get(threadId)?.queued || message.workflowShortcut && state.nativeQueues.get(threadId)?.items.length) return false;
     if (queue.steering) return false;
     if (retry) return queue.retry === retry && queue.messages.includes(message);
     return !queue.paused && queue.messages[0] === message;
   };
-  const canSteer = () => steering && (steering.followsCurrentTurn || state.active.get(threadId) === steering.turnId);
+  const canSteer = () => steering && !isPeerTurn(threadId) && (steering.followsCurrentTurn || state.active.get(threadId) === steering.turnId);
   const ready = () => state.options === options && state.connected && accessKey() === queue.machine && state.queues.get(queue.key) === queue && selected() && !composerSends.has(queue.key) && !state.dispatching.has(queue.key) && !queue.saving && !queueLocked(queue) && !queue.editing && (scheduling || canSteer() || !turnBlocksSend(threadId) && (!steering || steering.completed));
   const deferred = phase => trace('queue.deferred', { machine: queue.machine, threadId: queue.thread.id, phase, connected: state.connected, working: state.active.has(queue.thread.id), paused: queue.paused, queueLength: queue.messages.length });
   if (!ready()) return;
@@ -5294,8 +5890,9 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     if (!ready()) { deferred('after-save'); return; }
     if (!scheduling && !state.owned.has(threadId)) await ensureWritable(threadId);
     if (!ready()) { deferred('after-resume'); return; }
-    const awaited = !steering && !retry && queue.mobileAwaitedTurn;
-    if (awaited) {
+    const awaited = !canSteer() && !retry && queue.awaitedTurn;
+    let expectedCompletedTurnId = awaited?.completed;
+    if (awaited && !expectedCompletedTurnId) {
       // A known turn is included. An early active notification gives only the preceding history boundary.
       const after = typeof awaited === 'object';
       const boundary = after ? awaited.after : awaited;
@@ -5303,13 +5900,14 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
       let cursor, found = false, sawNewer = false;
       while (boundary && !found && !cursors.has(cursor)) {
         const page = await rpc('thread/turns/list', { threadId: queue.thread.id, limit: 50, sortDirection: 'desc', itemsView: 'notLoaded', ...(cursor ? { cursor } : {}) });
-        if (!ready() || queue.mobileAwaitedTurn !== awaited) return;
+        if (!ready() || queue.awaitedTurn !== awaited) return;
+        if (!cursor && threadProvider(queue.thread) === 'claude') expectedCompletedTurnId = page.data[0]?.id;
         if (!cursor && page.data[0]?.status === 'inProgress' && !state.finished.has(page.data[0].id)) {
-          state.active.set(queue.thread.id, page.data[0].id); updateBusy(); return;
+          setActiveTurn(queue.thread.id, page.data[0]); updateBusy(); return;
         }
         for (const turn of page.data) {
           if (after && turn.id === boundary) { found = true; break; }
-          if (stopsQueue(turn.status)) { await pauseQueue(queue, 'turn-' + turn.status); return; }
+          if (stopsQueue(turn.status)) { await pauseQueue(queue, 'turn-' + turn.status, turn.id); return; }
           if (turn.statusKnown === false || turn.status !== 'completed' && !(turn.status === 'inProgress' && state.finished.has(turn.id))) {
             await pauseQueue(queue, 'turn-unconfirmed'); return;
           }
@@ -5324,6 +5922,11 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     }
     attempted = true;
     clearTimeout(deferredQueueRows.get(message));
+    if (message.workflowShortcut) {
+      if (queue.retry === retry) queue.retry = null;
+      if (awaited && queue.awaitedTurn === awaited) delete queue.awaitedTurn;
+      return await runWorkflow(message.workflowShortcut, message, expectedCompletedTurnId);
+    }
     if (scheduling) {
       state.dispatching.add(queue.key);
       updateBusy();
@@ -5337,7 +5940,8 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
       const steer = Boolean(canSteer());
       if (steering && !steer) endWorkflow(threadId);
       const previousTurnId = observedTurns.get(queue.key);
-      const turn = await submitMessage(message, steer, repairReasoning, pendingSend?.signal);
+      const resume = retry && queue.interruptionPause?.failed && !message.review && !message.recoveredTurnId && beginQueueResume(queue, options);
+      const turn = await submitMessage(expectedCompletedTurnId ? { ...message, expectedCompletedTurnId } : message, steer, repairReasoning, pendingSend?.signal);
       const pending = retry && message.recoveredTurnId && unrecordedTurn(turn, retry);
       if (pending) {
         queue.retry = null;
@@ -5352,9 +5956,10 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
         await persistQueue(queue);
         return false;
       }
+      confirmQueueResume(queue, resume, turn);
       if (retry?.completedTurns.has(turn?.id) && state.connected && state.options === options) playCompletionSound();
     }
-    if (awaited && queue.mobileAwaitedTurn === awaited) delete queue.mobileAwaitedTurn;
+    if (awaited && queue.awaitedTurn === awaited) delete queue.awaitedTurn;
     if (queue.retry?.message === message) queue.retry = null;
     queue.messages = queue.messages.filter(entry => entry !== message);
     await persistQueue(queue);
@@ -5408,12 +6013,14 @@ async function flushQueue(threadId, repairReasoning = false) {
     if (resume && state.options === steering.options && state.queues.get(queue.key) === queue) await flushQueue(threadId);
     return;
   }
+  if (workflows.get(threadId)?.queued) return;
   const pendingRetry = queue.paused ? pendingQueueRetry(queue) : null;
   const retry = pendingRetry?.ready ? pendingRetry : null;
   const message = queue.paused ? retry?.message : queue.messages[0];
   if (!message || !message.scheduleHours && turnBlocksSend(threadId)) return;
+  if (message.workflowShortcut && state.nativeQueues.get(threadId)?.items.length) return;
   await sendQueued(queue, message, null, repairReasoning || Boolean(retry), retry);
-  if (!queue.paused && queue.messages.length && !turnBlocksSend(threadId)) await flushQueue(threadId);
+  if (!queue.paused && queue.messages.length && state.queues.get(queueKey(threadId)) === queue && !turnBlocksSend(threadId)) await flushQueue(threadId);
 }
 function resumeQueueAfterNavigation(threadId) {
   if (threadId) flushQueue(threadId).catch(threadErrorHandler(threadId));
@@ -5434,6 +6041,8 @@ function endWorkflow(id, result, verdict) {
     return;
   }
   workflows.delete(id);
+  const queue = run.queued && state.queues.get(run.queued.machine + ':' + id);
+  if (!verdict && queue?.messages.length && !queue.paused) pauseQueue(queue, 'workflow-stopped').catch(threadErrorHandler(id));
   if (run.checkId) api.cancelWorkflowCheck?.(run.checkId);
   run.resolve?.(null);
   if (result) {
@@ -5447,15 +6056,27 @@ function endWorkflow(id, result, verdict) {
   }
   updateBusy(id);
 }
+async function interruptWorkflow(id, turnId, turn) {
+  if (!turnId || state.active.get(id) !== turnId) return;
+  const params = { threadId: id, turnId };
+  const report = threadErrorHandler(id);
+  if (identityProvider(id) === 'zcode') {
+    const warn = () => report(new Error('Workflow stopped, but ZCode may still be running. Check the current task.'));
+    if (!turn.sourceCommandId || !turn.historyEpoch) return warn();
+    params.expectedRun = { commandId: turn.sourceCommandId, historyEpoch: turn.historyEpoch };
+    const result = await rpc('turn/interrupt', params).catch(report);
+    if (result?.skipped && state.active.get(id) === turnId) warn();
+    return;
+  }
+  await rpc('turn/interrupt', params).catch(report);
+}
 $('stop-workflow').onclick = async () => {
   const id = state.thread?.id, run = workflows.get(id);
   workflowResults.delete(id);
   if (!run) { renderWorkflow(); return; }
   run.stopRequested = true;
   endWorkflow(id, 'Stopped');
-  if (run.turnId && !run.waiting && state.active.get(id) === run.turnId) {
-    await rpc('turn/interrupt', { threadId: id, turnId: run.turnId }).catch(threadErrorHandler(id));
-  }
+  if (!run.waiting) await interruptWorkflow(id, run.turnId, run);
 };
 function workflowReply(turn) {
   return turn.items?.findLast(item => item.type === 'agentMessage' && item.phase !== 'commentary')?.text?.trim();
@@ -5478,6 +6099,10 @@ async function readWorkflowTurn(id, turnId, current, expected) {
 async function completedWorkflowReply(id, turnId, current, expected) {
   const { latest, reply } = await readWorkflowTurn(id, turnId, current, expected);
   if (current() && latest?.id === turnId && latest.statusKnown !== false && latest.status === 'completed') return reply;
+}
+function workflowOwnerChanged(run, turn) {
+  return run.sourceCommandId && turn.sourceCommandId && (!matchesTurnCommand(run, turn) ||
+    run.historyEpoch && turn.historyEpoch && run.historyEpoch !== turn.historyEpoch);
 }
 async function workflowCompletion(id, turn, verify = false) {
   const run = workflows.get(id);
@@ -5505,21 +6130,21 @@ async function workflowCompletion(id, turn, verify = false) {
     }
     const queue = state.queues.get(queueKey(id));
     const steering = queue?.steering;
-    if (queue?.messages.some(message => !steering?.delivery || message !== steering.message)) return endWorkflow(id);
+    if (!run.queued && queue?.messages.some(message => !steering?.delivery || message !== steering.message)) return endWorkflow(id);
     run.reply = reply;
     run.resolve(steering?.delivery ? steering.delivery.then(sent => sent ? turn : null) : turn);
     run.resolve = null;
   }
 }
-async function runWorkflow(shortcut) {
-  const thread = state.thread, id = thread.id, key = queueKey(id), options = state.options;
+async function runWorkflow(shortcut, queued, expectedCompletedTurnId) {
+  const thread = queued?.thread || state.thread, id = thread.id, key = queueKey(id), options = state.options;
   const { steps, condition, maxIterations, usePreviousReply, previousReplyPrompt, evaluationPrompt = $('workflow-evaluation-prompt').defaultValue } = shortcut.workflow;
-  const message = { thread, machine: accessKey(), access: policy(), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings() };
-  const run = { label: shortcut.label, early: new Map() };
+  const message = queued || workflowMessage(thread);
+  const run = { label: shortcut.label, early: new Map(), queued };
   const current = () => workflows.get(id) === run && options === state.options && state.connected;
   const progress = text => { run.status = run.label + ' · ' + text; if (state.thread?.id === id) renderWorkflow(); };
   const available = () => current() && !state.connecting && !turnBlocksSend(id) && !interactionStatus(id) &&
-    !state.queues.get(key)?.messages.length && !state.nativeQueues.get(id)?.items.length && (!composerSends.has(key) || composerSends.get(key).scheduling) &&
+    (queued || !state.queues.get(key)?.messages.length && (!composerSends.has(key) || composerSends.get(key).scheduling)) && !state.nativeQueues.get(id)?.items.length &&
     !state.dispatching.has(key) && !conversationReadOnly(thread) && state.archiving?.threadId !== id;
   const wait = turn => new Promise(resolve => {
     run.turnId = turn.id;
@@ -5542,15 +6167,17 @@ async function runWorkflow(shortcut) {
     const active = state.active.get(id);
     const pending = active && wait({ id: active });
     run.waiting = Boolean(active);
-    const skills = await resolvePromptSkills([shortcut.prompt, ...steps].join(' '), true);
+    if (queued && !api.workflowVerdict) throw new Error('Workflows are unavailable on this device.');
+    const skills = await resolvePromptSkills([shortcut.prompt, ...steps].join(' '), true, thread);
     if (!current()) return;
-    let previous;
+    let previous = queuedWorkflowReplies.get(queued);
     if (active) {
       progress('Waiting for the current reply…');
-      previous = await pending;
+      const completed = await pending;
       run.waiting = false;
       run.turnId = null;
-      if (previous?.status !== 'completed') return;
+      if (completed?.status !== 'completed') return;
+      if (completed.statusKnown !== false) previous = { id: completed.id, reply: workflowReply(completed) };
     }
     async function step(prompt, status, needsReply = false) {
       if (!available()) throw new Error('Conversation busy or unavailable.');
@@ -5560,13 +6187,19 @@ async function runWorkflow(shortcut) {
       const text = prompt.trim();
       const input = [{ type: 'text', text, text_elements: [] }, ...matchingSkillInputs(text, skills)];
       run.needsReply = needsReply;
+      run.owner = null;
       run.sending = true;
-      const started = await submitMessage({ ...message, text, input, workflowStep: true });
+      const started = await submitMessage({ ...message, text, input, workflowStep: true, expectedCompletedTurnId });
       if (!started?.id || started.status === 'queued') throw new Error('The agent did not start the step immediately. Check its queue.');
-      run.sending = false;
-      if (run.stopRequested && options === state.options && started?.id && state.active.get(id) === started.id) {
-        await rpc('turn/interrupt', { threadId: id, turnId: started.id }).catch(threadErrorHandler(id));
+      expectedCompletedTurnId = undefined;
+      const queue = queued && state.queues.get(key);
+      if (queue?.messages.includes(queued)) {
+        queue.messages = queue.messages.filter(entry => entry !== queued);
+        await persistQueue(queue);
       }
+      run.sending = false;
+      if (run.stopRequested && options === state.options) await interruptWorkflow(id, started.id, started);
+      if (run.owner?.id === started.id && workflowOwnerChanged(started, run.owner) && current()) return endWorkflow(id, 'Stopped · another task took over');
       if (options !== state.options || !state.connected) return;
       let early = run.early.get(started.sourceCommandId) || run.early.get(started.id);
       if ((!early || early.verify) && isTerminalTurn(started)) early = { turn: started };
@@ -5591,7 +6224,7 @@ async function runWorkflow(shortcut) {
     let startWithSteps = false;
     if (usePreviousReply && previousId && available()) {
       progress('OpenRouter checking the previous reply…');
-      const received = previous?.id === previousId && previous.statusKnown !== false && workflowReply(previous);
+      const received = previous?.id === previousId && previous.reply;
       const reply = received || await completedWorkflowReply(id, previousId, current).catch(error => {
         trace('workflow.previous-reply.unavailable', { threadId: id, error: error.message });
       });
@@ -5635,26 +6268,27 @@ async function runWorkflow(shortcut) {
 function shortcutUnavailable(shortcut) {
   if (shortcutBehavior(shortcut) === 'workflow') {
     const id = state.thread?.id;
-    if (!api.workflowVerdict || !id || workflows.has(id) || composerSending() || state.dispatching.has(queueKey(id)) ||
-        state.queues.get(queueKey(id))?.messages.length || state.nativeQueues.get(id)?.items.length) return true;
+    if (switchingAgent() || !api.workflowVerdict || !id || workflows.has(id)) return true;
   }
   if (openingConversation() || resending()) return true;
   if (shortcutBehavior(shortcut) === 'fill') return state.connecting && (state.connected || !canUseOffline()) || composerSending() || state.loading || state.commandBusy || drafts.suspended;
   return Boolean(state.messageEdit) || conversationReadOnly() || modelUnavailable() || !state.connected || state.connecting || state.loading || state.commandBusy || queueLocked(state.queues.get(queueKey(state.thread?.id)));
 }
 function promptSkillNames(text) { return [...new Set(text.split(/\s+/).filter(token => /^\$[a-zA-Z_][\w:.-]*$/.test(token)).map(token => token.slice(1)))]; }
-async function resolvePromptSkills(text, required = false) {
+async function resolvePromptSkills(text, required = false, thread = state.thread) {
   const names = promptSkillNames(text);
   if (!names.length) return [];
-  const result = await rpc('skills/list', { ...skillQuery(), forceReload: false });
+  const result = await rpc('skills/list', { ...skillQuery(thread), ...(thread && thread !== state.thread && { provider: threadProvider(thread) }), forceReload: false });
   const skills = (result.data || []).flatMap(entry => entry.skills || []).filter(skill => skill.enabled !== false && typeof skill.path === 'string');
   if (required) for (const name of names) if (!skills.some(skill => skill.name === name)) throw new Error(`Skill $${name} is unavailable in this conversation.`);
   return skills;
 }
+function workflowMessage(thread) {
+  return { thread, machine: accessKey(), access: policy(), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings() };
+}
 async function runShortcut(shortcut) {
   if (shortcutUnavailable(shortcut)) return;
-  if (shortcut.workflow) return runWorkflow(shortcut).catch(threadErrorHandler(state.thread.id));
-  if (shortcut.mode === 'fill') {
+  if (!shortcut.workflow && shortcut.mode === 'fill') {
     const prompt = $('prompt');
     prompt.value += (prompt.value && !prompt.value.endsWith('\n') ? '\n' : '') + shortcut.prompt;
     prompt.dispatchEvent(new Event('input', { bubbles: true }));
@@ -5662,34 +6296,140 @@ async function runShortcut(shortcut) {
     return;
   }
   const options = state.options, selection = state.selection, failure = state.lastSendFailure;
+  const accessRevision = workflowAccessRevision;
   let pendingSend = composerSend();
   const last = state.shortcutTask;
   const previous = last?.options === options && last?.selection === selection ? last : null;
   const waiting = previous && !previous.finished;
-  const current = () => options === state.options && selection === state.selection && state.connected;
+  let workflow;
+  if (shortcut.workflow) {
+    const id = state.thread.id, key = queueKey(id);
+    if (!waiting && !pendingSend && !state.dispatching.has(key) && !state.queues.get(key)?.messages.length && !state.nativeQueues.get(id)?.items.length) {
+      return runWorkflow(shortcut).catch(threadErrorHandler(id));
+    }
+    workflow = { ...workflowMessage(state.thread), draftId: crypto.randomUUID(), workflowShortcut: shortcut, text: shortcut.label, images: [], input: [] };
+  }
+  const current = () => options === state.options && state.connected && (workflow ? workflow.machine === accessKey() : selection === state.selection);
   const job = { finished: false, options, selection };
   job.promise = (previous?.promise || Promise.resolve()).then(async result => {
     if (!current()) return;
-    if (pendingSend) { await pendingSend.ready; if (!current() || !state.thread) return; }
-    const skills = await resolvePromptSkills(shortcut.prompt, true);
-    const currentSend = composerSend();
+    if (pendingSend) { await pendingSend.ready; if (!current() || !(workflow || state.thread)) return; }
+    const skills = workflow ? [] : await resolvePromptSkills(shortcut.prompt, true);
+    const currentSend = workflow ? composerSends.get(queueKey(workflow.thread.id)) : composerSend();
     if (currentSend && currentSend !== pendingSend) {
       pendingSend = currentSend;
       await pendingSend.ready;
-      if (!current() || !state.thread) return;
+      if (!current() || !(workflow || state.thread)) return;
     }
     const failed = state.lastSendFailure;
     const sendFailed = failed !== failure && failed?.options === options && failed?.selection === selection;
-    if (current() && !shortcutUnavailable(shortcut)) return send(null, false, { shortcut: shortcut.prompt, skills, paused: pendingSend?.failed || sendFailed || waiting && result?.failed && result.options === options && result.selection === selection });
-  }).catch(error => { if (current()) showError(error); }).finally(() => { job.finished = true; });
+    if (!current() || (!workflow && shortcutUnavailable(shortcut))) return;
+    const paused = pendingSend?.failed || sendFailed || waiting && (!result || result.failed);
+    if (!workflow) return send(null, false, { shortcut: shortcut.prompt, skills, paused });
+    const editing = state.messageEdit?.thread.id === workflow.thread.id;
+    const queue = await enqueueMessage(workflow, paused || editing || accessRevision !== workflowAccessRevision);
+    flushQueue(workflow.thread.id).catch(threadErrorHandler(workflow.thread.id));
+    return { failed: queue.paused && !queue.interruptionPause, options, selection };
+  }).catch(error => { if (current()) showError(error, workflow && { threadId: workflow.thread.id }); }).finally(() => { job.finished = true; });
   state.shortcutTask = job;
   return job.promise;
 }
-const defaultShortcuts = [{ id: 'review', label: 'Review', prompt: '$cr ur changes' }];
 const shortcutDragType = 'application/x-remote-codex-shortcut';
 const shortcutMode = $('shortcut-form').elements.namedItem('shortcut-mode');
 let draggedShortcut = null;
+function showShortcutProposal({ id, source, before, after }) {
+  const dialog = $('shortcut-approval');
+  if (!after) {
+    if (dialog.dataset.request === id) dialog.close();
+    return;
+  }
+  dialog.dataset.request = id;
+  $('shortcut-approval-title').textContent = before ? 'Update shortcut?' : 'Create shortcut?';
+  $('shortcut-source').textContent = source + ' requested this change. Saving won’t run the shortcut.';
+  const preview = $('shortcut-preview');
+  preview.replaceChildren();
+  for (const item of [before, after]) {
+    if (!item) continue;
+    const heading = document.createElement('strong'), body = document.createElement('pre');
+    heading.textContent = (item === before ? 'Current' : 'Proposed') + ' · ' + item.label + ' · ' +
+      (item.workflow ? 'Workflow' : item.mode === 'fill' ? 'Fill prompt only' : 'Send immediately');
+    body.textContent = item.prompt + (item.workflow ? '\n\n' + JSON.stringify(item.workflow, null, 2) : '');
+    preview.append(heading, body);
+  }
+  const answer = approved => { dialog.close(); api.answerShortcut(id, approved); };
+  $('reject-shortcut').onclick = () => answer(false);
+  $('approve-shortcut').onclick = () => answer(true);
+  dialog.oncancel = () => answer(false);
+  dialog.showModal();
+  preview.scrollTop = 0;
+}
+api.onShortcutProposal?.(showShortcutProposal);
 function promptShortcuts() { return preferences.shortcuts ?? defaultShortcuts; }
+function shareShortcuts() {
+  if (state.savingShortcut) return;
+  const dialog = $('share-dialog'), list = $('share-list'), all = $('share-all');
+  const load = $('import-shortcuts'), confirm = $('share-confirm'), cancel = $('share-cancel'), error = $('share-error');
+  const revision = preferences.shortcuts ?? null, existing = revision ?? defaultShortcuts;
+  let items = existing, busy = false;
+  const selected = () => items.filter((_, index) => list.children[index].querySelector('input').checked);
+  function update() {
+    const count = selected().length;
+    all.checked = count > 0 && count === items.length;
+    all.indeterminate = count > 0 && count < items.length;
+    all.disabled = busy || !items.length;
+    list.inert = busy;
+    load.disabled = cancel.disabled = busy;
+    confirm.disabled = busy || !count;
+    confirm.textContent = (items === existing ? 'Export' : 'Import') + ' selected (' + count + ')';
+  }
+  function render() {
+    const importing = items !== existing;
+    $('share-title').textContent = importing ? 'Import shortcuts' : 'Export shortcuts';
+    $('share-hint').textContent = importing
+      ? 'Review prompts before importing. Selected shortcuts are added without running them. Exact duplicates are skipped.'
+      : 'Select shortcuts to save as JSON. Check prompts and workflow steps for private information before sharing.';
+    list.replaceChildren();
+    for (const shortcut of items) {
+      const row = document.createElement('div'), label = document.createElement('label'), box = document.createElement('input');
+      box.type = 'checkbox'; box.checked = importing;
+      label.className = 'checkbox-label'; label.append(box, shortcut.label);
+      const preview = document.createElement('details'), summary = document.createElement('summary'), text = document.createElement('pre');
+      summary.textContent = shortcut.workflow ? 'Workflow' : shortcut.mode === 'fill' ? 'Fill prompt' : 'Send';
+      text.textContent = shortcut.prompt + (shortcut.workflow ? '\n\n' + JSON.stringify(shortcut.workflow, null, 2) : '');
+      preview.append(summary, text); row.append(label, preview); list.append(row);
+    }
+    update();
+  }
+  async function perform(action) {
+    if (busy) return;
+    busy = true; error.hidden = true; update();
+    try { await action(); }
+    catch (reason) { error.textContent = errorMessage(reason.message); error.hidden = false; }
+    finally { busy = false; update(); }
+  }
+  list.onchange = update;
+  all.onchange = () => { for (const box of list.querySelectorAll('input')) box.checked = all.checked; update(); };
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (busy) event.preventDefault(); };
+  load.onclick = () => perform(async () => {
+    const incoming = await api.importShortcuts(existing);
+    if (!incoming) return;
+    if (!incoming.length) throw new Error('All shortcuts in this file are already saved.');
+    items = incoming; render();
+  });
+  confirm.onclick = () => perform(async () => {
+    const chosen = selected();
+    if (items === existing) {
+      if (!await api.exportShortcuts(chosen)) return;
+    } else {
+      if (existing.length + chosen.length > 50) throw new Error('Select fewer shortcuts. You can save up to 50 in total.');
+      await savePreferences({ shortcuts: [...existing, ...chosen] }, revision);
+    }
+    dialog.close();
+  });
+  error.hidden = true; render(); dialog.showModal();
+}
+$('share-shortcuts').onclick = shareShortcuts;
 function selectShortcutTab(selected) {
   for (const tab of $('shortcut-tabs').children) {
     const panel = $(tab.getAttribute('aria-controls'));
@@ -5922,6 +6662,7 @@ async function enqueueMessage(message, paused = false, first = false) {
     queue.paused = false;
     queue.interruptionPause = null;
     delete queue.interruptionResume;
+    delete queue.awaitedTurn;
     const checkingIdle = message.thread.status?.type === 'idle' && activeChecks.has(threadId);
     if (!turnBlocksSend(threadId) || checkingIdle) {
       deferredQueueRows.set(message, setTimeout(() => {
@@ -5952,7 +6693,15 @@ async function send(event, steer = false, action = null) {
   if (modelUnavailable()) { showError(`${agentName()} model is unavailable. Reconnect or select another model.`); return; }
   if (conversationReadOnly()) { showError('Use this conversation on this computer before sending messages.'); return; }
   const delayHours = !steer && !action ? Number($('send-time').value) : 0;
-  if (state.thread && !delayHours && !steer && !state.active.has(state.thread.id) && !workflows.get(state.thread.id)?.sending) endWorkflow(state.thread.id);
+  const switching = switchingAgent();
+  if (switching && shortcut && ($('prompt').value || state.images.length)) {
+    showError('Send or clear the current draft before switching agents with a shortcut.'); return;
+  }
+  if (switching && (delayHours || steer || action?.review || composerSending() || $('permissions').selectedOptions[0]?.disabled)) {
+    showError('Select supported access and send a regular message to switch agents first.'); return;
+  }
+  const queuedWorkflow = workflows.get(state.thread?.id)?.queued;
+  if (!switching && state.thread && !delayHours && !steer && !queuedWorkflow && !state.active.has(state.thread.id) && !workflows.get(state.thread.id)?.sending) endWorkflow(state.thread.id);
   dismissError();
   saveComposerDraft(); const originalDraft = drafts.target;
   const firstDraft = !state.thread && !shortcut && api.saveDraftIfEmpty ? { ...composerSnapshot(), images } : null;
@@ -5962,6 +6711,7 @@ async function send(event, steer = false, action = null) {
   const access = policy();
   const message = { draftId: crypto.randomUUID(), text, images, input: [...input, ...cachedSkills], access, review: Boolean(action?.review), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings(), machine: accessKey(), thread: state.thread };
   const provider = selectedProvider();
+  if (delayHours && !api.mobile) message.repeatHours = Number($('send-repeat').value);
   const expectedModel = !message.thread ? composerReasoningModel(provider, message.model)?.model ?? message.model : null;
   const draftEffort = shortcut ? null : reasoning.draftEffort;
   let explicitDefault = !message.thread && message.effort === ''
@@ -5970,14 +6720,14 @@ async function send(event, steer = false, action = null) {
   const projectId = projects.selected && identityProvider(projects.selected) === provider ? projects.selected : null;
   const options = state.options; const selection = state.selection;
   trace('send.requested', { machine: message.machine, threadId: state.thread?.id, delayHours, working: state.active.has(state.thread?.id), status: state.thread?.status?.type, queueLength: state.queues.get(queueKey(state.thread?.id))?.messages.length || 0, paused: Boolean(state.queues.get(queueKey(state.thread?.id))?.paused) });
-  if (shortcut && message.thread) {
+  if (shortcut && message.thread && !switching) {
     try {
       const queue = await enqueueMessage(message, action.paused);
       flushQueue(message.thread.id, true).catch(threadErrorHandler(message.thread.id));
       return { failed: queue.paused && !queue.interruptionPause, options, selection };
     } catch (error) { showError(error); return { failed: true, options, selection }; }
   }
-  let readyThread;
+  let readyThread, handedOff;
   const operation = { failed: false, scheduling: Boolean(delayHours), options, selection, ready: new Promise(resolve => { readyThread = resolve; }) };
   const sameConnection = () => options === state.options && state.connected;
   const sourceVisible = () => options === state.options && (message.thread ? state.thread?.id === message.thread.id : selection === state.selection);
@@ -5999,6 +6749,11 @@ async function send(event, steer = false, action = null) {
       if (!sameConnection()) return;
       const fallback = cachedSkills.filter(cached => !skills.some(skill => skill.name === cached.name));
       message.input = [...input, ...matchingSkillInputs(text, [...skills, ...fallback])];
+    }
+    if (switching) {
+      handedOff = await sendHandoff(message, provider, sameConnection);
+      consumed = true;
+      return operation;
     }
     if (!message.thread) {
       const result = await rpc('thread/start', { provider, cwd, historyMode: 'paginated', ...access, ...(provider === 'codex' && { serviceTier: null }), ...(projectId ? { projectId } : {}), ...(message.model ? { model: message.model } : {}) });
@@ -6058,7 +6813,7 @@ async function send(event, steer = false, action = null) {
       }
       state.threads = [result.thread, ...state.threads.filter(row => row.id !== result.thread.id)];
       renderThreads(); updateBusy();
-      if (delayHours) {
+      if (delayHours && provider !== 'zcode') {
         const name = (text || 'Scheduled image').replace(/\s+/g, ' ').slice(0, 80);
         await rpc('thread/name/set', { threadId: result.thread.id, name });
         if (sameConnection()) applyName(result.thread.id, name);
@@ -6091,7 +6846,7 @@ async function send(event, steer = false, action = null) {
     const key = queueKey(threadId);
     const queue = state.queues.get(key);
     const pendingEarlier = queue?.messages.length && (!queue.paused || queue.steering || pendingQueueRetry(queue));
-    if (!steer && (turnBlocksSend(threadId) || state.dispatching.has(key) || pendingEarlier)) {
+    if (!steer && (turnBlocksSend(threadId) || state.dispatching.has(key) || pendingEarlier || workflows.get(threadId)?.queued)) {
       await enqueueMessage(message);
       consumed = true;
       return;
@@ -6109,11 +6864,7 @@ async function send(event, steer = false, action = null) {
     };
     markMobileSend(true);
     operation.previousTurnId = observedTurns.get(key);
-    const interruptionPause = !steer && !message.review && queue?.interruptionPause;
-    const existingResume = queue?.interruptionResume;
-    const resume = interruptionPause && (existingResume && existingResume.options === options && existingResume.pause === interruptionPause
-      ? existingResume : { options, pause: interruptionPause, awaitedTurn: queue.mobileAwaitedTurn, commands: new Set() });
-    if (resume) { queue.interruptionResume = resume; resume.observed = new Set(); }
+    const resume = !steer && !message.review && beginQueueResume(queue, options);
     let turn;
     try { turn = await submitMessage(message, steer, true); }
     catch (error) {
@@ -6124,22 +6875,13 @@ async function send(event, steer = false, action = null) {
     if (mobileDraft && !api.consumeDraft) api.saveDraft(mobileDraft, { text: '', images: [], sendUnconfirmed: false });
     consumed = true;
     if (!steer && !message.review && ['codex', 'zcode'].includes(threadProvider(message.thread)) && turn?.id && turn.status !== 'queued') operation.startedTurn = turn;
-    if (resume && queue.interruptionResume === resume) {
-      const observed = resume.observed;
-      resume.observed = null;
-      if (turn?.status === 'queued') {
-        resume.commands.add(turn.id);
-        if (observed.has(turn.id)) await resumeInterruptedQueue(queue, resume).catch(threadErrorHandler(threadId));
-      } else if (['inProgress', 'completed'].includes(turn?.status)) {
-        await resumeInterruptedQueue(queue, resume).catch(threadErrorHandler(threadId));
-      } else if (!resume.commands.size) delete queue.interruptionResume;
-    }
+    if (confirmQueueResume(queue, resume, turn)) await persistQueue(queue).catch(threadErrorHandler(threadId));
   } catch (error) {
     operation.failed = true; state.lastSendFailure = operation;
     trace('send.failed', { machine: message.machine, threadId: message.thread?.id, error: error.message });
     let failure = error;
     const queue = message.thread && state.queues.get(message.machine + ':' + message.thread.id);
-    if (queue?.messages.length && options === state.options) await pauseQueue(queue, 'send-failed').catch(threadErrorHandler(queue.thread.id));
+    if (!switching && queue?.messages.length && options === state.options) await pauseQueue(queue, 'send-failed').catch(threadErrorHandler(queue.thread.id));
     let recoverToQueue = false;
     if (firstDraft && message.thread) {
       try { recoverToQueue = !sendTarget || sendRevision === null || api.draftRevision(sendTarget) !== sendRevision; }
@@ -6163,7 +6905,7 @@ async function send(event, steer = false, action = null) {
         drafts.target = null;
         activateComposerDraft();
       } else if (!api.consumeDraft || drafts.revision === sendRevision) {
-        if (delayHours) $('send-time').value = String(delayHours);
+        if (delayHours) setSendTime(delayHours, message.repeatHours);
         if (!$('prompt').value) $('prompt').value = rawText;
         state.images = images; renderImages();
       }
@@ -6198,11 +6940,11 @@ async function send(event, steer = false, action = null) {
       } else {
         if (clearedSelection !== state.selection) {
           $('prompt').value = ''; hideSlash(); state.images = [];
-          if (delayHours) $('send-time').value = '0';
+          if (delayHours) setSendTime();
         }
         restoreComposerReasoning();
         if (api.consumeDraft) {
-          drafts.revision = null; drafts.recovery = null;
+          drafts.revision = null; drafts.recovery = null; drafts.recoveredTurnId = null;
           drafts.expected = composerExpected(null);
           drafts.snapshot = $('prompt').value || state.images.length ? null : composerSnapshot();
           drafts.images = []; drafts.dirty = false;
@@ -6214,6 +6956,10 @@ async function send(event, steer = false, action = null) {
     updateBusy();
     if (!api.moveDraft && options === state.options && selection === state.selection && originalDraft && drafts.target && JSON.stringify(originalDraft) !== JSON.stringify(drafts.target) && saveComposerDraft()) clearDraft(originalDraft);
     for (const queue of state.queues.values()) if (queue.machine === accessKey()) flushQueue(queue.thread.id).catch(threadErrorHandler(queue.thread.id));
+    if (handedOff && sourceVisible() && sameConnection()) {
+      const { target, turn } = handedOff;
+      await openThread(target, true, true, { handoffTurn: turn }).catch(threadErrorHandler(target.id));
+    }
   }
   return operation;
 }
@@ -6242,7 +6988,7 @@ function clearTitleRetry(threadId) {
   if (threadErrors.get(threadId)?.kind === 'title') clearScopedError(threadErrors, threadId);
 }
 function requestTitle(thread) {
-  if (!api.title || !state.connected || !thread.preview?.trim() || thread.name || state.names.has(thread.id) || state.titling.has(thread.id) || state.newThreads.has(thread.id) || state.archiving?.threadId === thread.id || Date.now() < (state.titleRetries.get(thread.id)?.after || 0)) return;
+  if (sessionLinks().index.has(thread.id) || !api.title || !state.connected || (!thread.needsTitlePrompt && !thread.preview?.trim()) || thread.name || state.names.has(thread.id) || state.titling.has(thread.id) || state.newThreads.has(thread.id) || state.archiving?.threadId === thread.id || Date.now() < (state.titleRetries.get(thread.id)?.after || 0)) return;
   const options = state.options;
   const operation = {};
   state.titling.set(thread.id, operation);
@@ -6250,8 +6996,19 @@ function requestTitle(thread) {
   state.titleTask = state.titleTask.catch(() => {}).then(async () => {
     if (!current() || !state.connected || state.names.has(thread.id)) return;
     const previous = state.titleRetries.get(thread.id);
-    let name, error;
-    try { name = await api.title(thread.id, thread.preview.slice(0, 4000), previous?.alternate); }
+    let name, error, lookupPending = thread.needsTitlePrompt;
+    try {
+      let prompt = thread.preview;
+      if (lookupPending) {
+        const result = await rpc('thread/read', { threadId: thread.id, includeTurns: false, loadTitlePrompt: true });
+        if (!current() || !state.connected || state.names.has(thread.id) || result.thread.name) return;
+        if (result.thread.needsTitlePrompt) throw new Error('ZCode could not load the first message for the title.');
+        prompt = result.titlePrompt;
+        if (!prompt?.trim()) return clearTitleRetry(thread.id);
+        lookupPending = false;
+      }
+      name = await api.title(thread.id, prompt.slice(0, 4000), previous?.alternate);
+    }
     catch (failure) { error = failure; }
     if (!current() || !state.connected || state.names.has(thread.id)) return;
     if (!error && !name?.rejected) {
@@ -6268,7 +7025,7 @@ function requestTitle(thread) {
       if (state.options === options && state.titleRetries.get(thread.id) === retry) requestTitle(thread);
     }, 60000);
     trace('title.failed', { threadId: thread.id, error: error?.message || 'Title language check failed.', count });
-    if (error && !threadErrors.has(thread.id)) showError(error, { threadId: thread.id, kind: 'title' });
+    if (error && (!lookupPending || !retry.timer) && !threadErrors.has(thread.id)) showError(error, { threadId: thread.id, kind: 'title' });
   }).finally(() => { if (current()) state.titling.delete(thread.id); });
 }
 function showThreadMenu(thread, x, y) {
@@ -6289,6 +7046,98 @@ function canArchiveConversation(thread) {
   const queue = state.queues.get(key);
   return Boolean(thread?.id && state.connected && !state.connecting && !state.sending && !state.commandBusy && !state.loading && !state.pinning.has(thread.id) && !composerSends.has(key) && !state.active.has(thread.id) && thread.status?.type !== 'active' && !state.dispatching.has(key) && !queue?.messages.length && !queue?.saving && !state.nativeQueues.get(thread.id)?.items.length && !scheduledFor(thread?.id).some(task => task.status === 'pending'));
 }
+let archiveView, archiveUndo;
+const restoringThreads = new Set();
+function hideArchiveUndo() {
+  clearTimeout(archiveUndo?.timer);
+  archiveUndo = null;
+  $('archive-toast').hidden = true;
+}
+function showArchiveUndo(thread) {
+  hideArchiveUndo();
+  archiveUndo = { thread, options: state.options, timer: setTimeout(hideArchiveUndo, 10000) };
+  $('archive-toast').hidden = false;
+}
+async function restoreConversation(thread, options, button) {
+  if (!state.connected || options !== state.options) throw new Error('Reconnect to the original machine to restore this conversation.');
+  if (restoringThreads.has(thread.id)) return;
+  restoringThreads.add(thread.id); button.disabled = true;
+  try {
+    await rpc('thread/unarchive', { threadId: thread.id, ...(thread.appOnly && { appOnly: true }) });
+    if (options !== state.options) return;
+    const group = activeHandoff(thread.id);
+    if (group?.archived) saveHandoff(sessionLinks(), { ...group, archived: false });
+    if (archiveUndo?.thread.id === thread.id) hideArchiveUndo();
+    if (preferences.archivedThreads?.[accessKey()]) preferences.archivedThreads[accessKey()] = preferences.archivedThreads[accessKey()].filter(id => id !== thread.id);
+    if (archiveView?.options === options) {
+      archiveView.restored.add(thread.id);
+      archiveView.rows.delete(thread.id);
+      renderArchive();
+    }
+    await loadThreads();
+  } finally { restoringThreads.delete(thread.id); button.disabled = false; }
+}
+function renderArchive() {
+  const view = archiveView, term = $('archive-search').value.trim();
+  const rows = [...view.rows.values()].filter(thread => !term || matchesTitleText([titleOf(thread), thread.cwd, thread.id].join(' '), term))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const list = $('archive-list');
+  list.replaceChildren();
+  for (const thread of rows.slice(0, view.limit)) {
+    const row = document.createElement('div'), label = document.createElement('div');
+    const title = document.createElement('strong'), detail = document.createElement('small');
+    title.textContent = displayedTitle(thread);
+    detail.textContent = [agentName(threadProvider(thread)), thread.cwd, thread.updatedAt && new Date(thread.updatedAt * 1000).toLocaleDateString()].filter(Boolean).join(' · ');
+    label.append(title, detail);
+    const restore = document.createElement('button');
+    restore.className = 'subtle'; restore.textContent = 'Restore';
+    restore.disabled = restoringThreads.has(thread.id);
+    restore.onclick = () => restoreConversation(thread, view.options, restore).catch(error => {
+      if (view === archiveView) $('archive-status').textContent = error.message;
+    });
+    row.append(label, restore); list.append(row);
+  }
+  $('archive-status').textContent = [view.loading ? 'Loading archive…' : !rows.length && !view.errors.length ? (term ? 'No matches' : 'No archived conversations') : '', ...view.errors].filter(Boolean).join(' · ');
+  $('archive-more').hidden = rows.length <= view.limit;
+}
+async function openArchive() {
+  const view = archiveView = { options: state.options, rows: new Map(), restored: new Set(), errors: [], loading: true, limit: 50 };
+  $('archive-search').value = '';
+  $('archive-dialog').showModal();
+  renderArchive();
+  const providers = (state.options?.agents || agents.available).filter(agent => agent.enabled !== false && agent.connected !== false);
+  if (!state.connected) view.errors.push('Connect to a coding agent to view its archive.');
+  else await Promise.all((providers.length ? providers : [{ id: selectedProvider() }]).map(async ({ id }) => {
+    try {
+      let cursor = null;
+      const seen = new Set(), hidden = new Map();
+      do {
+        if (seen.has(cursor)) throw new Error('Archive pagination stalled. Reopen the archive.');
+        seen.add(cursor);
+        const page = await rpc('thread/list', { provider: id, archived: true, cursor });
+        if (view !== archiveView || view.options !== state.options) return;
+        for (const thread of page.hidden || []) hidden.set(thread.id, thread);
+        for (const thread of page.data) {
+          hidden.delete(thread.id);
+          if (!view.restored.has(thread.id)) view.rows.set(thread.id, thread);
+        }
+        cursor = page.nextCursor;
+        if (cursor && view.rows.size <= view.limit + page.data.length) renderArchive();
+      } while (cursor);
+      for (const [threadId, thread] of hidden) if (!view.restored.has(threadId)) view.rows.set(threadId, { ...thread, name: thread.name || thread.preview || threadId, appOnly: true });
+    } catch (error) { view.errors.push(agentName(id) + ' · ' + error.message); }
+  }));
+  if (view !== archiveView) return;
+  if (view.options !== state.options) return $('archive-dialog').close();
+  view.loading = false; renderArchive();
+}
+$('open-archive').onclick = openArchive;
+$('close-archive').onclick = () => $('archive-dialog').close();
+$('archive-dialog').onclose = () => { archiveView = null; $('archive-list').replaceChildren(); };
+$('archive-search').oninput = () => { archiveView.limit = 50; renderArchive(); };
+$('archive-more').onclick = () => { archiveView.limit += 50; renderArchive(); };
+$('undo-archive').onclick = () => restoreConversation(archiveUndo.thread, archiveUndo.options, $('undo-archive')).catch(showError);
+
 async function archiveConversation(thread) {
   if (!canArchiveConversation(thread)) return;
   endWorkflow(thread.id);
@@ -6296,8 +7145,10 @@ async function archiveConversation(thread) {
   state.archiving = operation; state.commandBusy = true;
   $('thread-menu').hidden = true; updateBusy(); renderThreads();
   try {
-    await rpc('thread/archive', { threadId: thread.id });
+    const result = await rpc('thread/archive', { threadId: thread.id });
     if (state.archiving !== operation || state.options !== operation.options) return;
+    const group = activeHandoff(thread.id);
+    if (group) saveHandoff(sessionLinks(), { ...group, archived: true });
     recentTimelines.delete(thread.id);
     if (state.historyView?.threadId === thread.id) state.historyView = null;
     state.titling.delete(thread.id); clearTitleRetry(thread.id);
@@ -6308,9 +7159,25 @@ async function archiveConversation(thread) {
     setCompletion(thread.id); state.writerConflicts.delete(queueKey(thread.id));
     setUnread(thread.id, false);
     if (state.thread?.id === thread.id) resetThread(); else renderThreads();
+    showArchiveUndo(result?.appOnly ? { ...thread, appOnly: true } : thread);
     await loadThreads();
   } catch (error) { if (state.archiving === operation && state.options === operation.options) showError(error); }
   finally { if (state.archiving === operation) { state.archiving = null; state.commandBusy = false; updateBusy(); renderThreads(); } }
+}
+function holdRecoveredPrompt(editor) {
+  const { target, recoveredTurnId: turnId } = drafts;
+  if (!target || turnId !== editor.turnId || editorForTurn(target, turnId) !== editor || identityProvider(target.threadId) !== 'codex') return;
+  if (drafts.dirty || drafts.autosave || drafts.snapshot?.text !== $('prompt').value || state.images.length !== drafts.images.length
+    || state.images.some((image, index) => image !== drafts.images[index].image || image.url !== drafts.images[index].url)) return;
+  // Keep the original recoverable on Cancel without displaying it in both editors.
+  try {
+    if (!api.consumeDraft(target, drafts.revision, turnId, drafts.recovery)) return;
+    unconfirmedDrafts.set(pendingDraftKey(target.threadId, turnId), { target, turnId });
+    editor.interruptedTurn = { id: turnId, status: 'interrupted' };
+    cacheDraftIndicator(target, false);
+    drafts.target = null;
+    activateComposerDraft();
+  } catch (error) { showError(error); }
 }
 function openMessageEdit(record) {
   const nativeEdit = supportsNativeEdit(state.thread);
@@ -6327,6 +7194,7 @@ function openMessageEdit(record) {
   const attachmentCount = nativeEdit ? record.item.attachmentCount || 0 : content.filter(part => part.type !== 'text' && part.type !== 'skill').length;
   const latestTurnId = state.active.get(state.thread.id) || observedTurns.get(queueKey(state.thread.id));
   state.messageEdit = { record, thread: state.thread, latestTurnId, turnId: record.turnId, itemId: record.item.id, content, attachmentCount, options: state.options, queue, draftTarget };
+  if (!nativeEdit) holdRecoveredPrompt(state.messageEdit);
   if (queue) queue.editing = true;
   $('edit-message-error').textContent = ''; $('edit-message-error').hidden = true;
   const displayedText = userPromptText(record.item);
@@ -6402,6 +7270,9 @@ function closeMessageEdit({ save = false, focus = false, resumeQueue = true } = 
   if (save) saveMessageEdit();
   clearTimeout(target.draftTimer); target.autosave = null;
   state.messageEdit = null;
+  if (target.interruptedTurn && composerSends.get(queueKey(target.thread.id))?.edit !== target) {
+    settleSentDraft(target.thread.id, target.interruptedTurn);
+  }
   $('edit-message-form').hidden = true;
   $('edit-message-form').remove();
   target.record.body.hidden = false;
@@ -6444,6 +7315,13 @@ async function resendMessage(target, text) {
   composerSends.set(key, operation); updateBusy();
   const current = () => composerSends.get(key) === operation && state.options === target.options && state.connected;
   const refreshEditedThread = async updated => {
+    const pendingKey = pendingDraftKey(thread.id, target.turnId, machine);
+    const pending = target.interruptedTurn && unconfirmedDrafts.get(pendingKey);
+    if (pending) {
+      api.settleDraft(pending.target, target.turnId, 'confirm');
+      unconfirmedDrafts.delete(pendingKey);
+      delete target.interruptedTurn;
+    }
     clearDraft(target.draftTarget, expected);
     recentTimelines.delete(thread.id);
     if (state.thread?.id !== thread.id) return;
@@ -6455,6 +7333,7 @@ async function resendMessage(target, text) {
   try {
     if (!state.connected) throw new Error('Connect to a coding agent before resending.');
     const message = { draftId: crypto.randomUUID(), text, images: [], input: [...(text ? [{ type: 'text', text, text_elements: [] }] : []), ...target.content.filter(part => !['text', 'skill'].includes(part.type)), ...skillInputs(text, [], thread.cwd, target.content.filter(part => part.type === 'skill'))], access: policy(), mode: modes.plan ? 'plan' : 'default', ...composerModelSettings(), machine, thread };
+    if (target.record.item.handoffSuffix) message.input = appendHandoff(message.input, target.record.item.handoffSuffix);
     if (thread.historyMode === 'legacy' || thread.ephemeral) throw new Error(`This conversation uses a history format that ${agentName()} cannot edit in place.`);
     const validateEdit = () => {
       checkLatest();
@@ -6520,6 +7399,7 @@ async function resendMessage(target, text) {
     if (lock) await api.editLock(thread.id, lock).catch(error => trace('edit.unlock.failed', { threadId: thread.id, error: error.message }));
     if (composerSends.get(key) === operation) {
       composerSends.delete(key); updateBusy();
+      if (target.interruptedTurn && state.messageEdit !== target && target.options === state.options) settleSentDraft(thread.id, target.interruptedTurn);
       if (target.options === state.options && target.queue && !target.queue.paused) flushQueue(thread.id).catch(threadErrorHandler(thread.id));
     }
   }
@@ -6738,7 +7618,7 @@ async function connect(options) {
   resetThreadListRequests();
   state.folderGeneration++;
   $('folder-dialog').close();
-  state.active.clear(); mobileTurnsAwaitingId.clear(); compacting.clear(); interruptions.clear();
+  state.active.clear(); peerTurns.clear(); mobileTurnsAwaitingId.clear(); compacting.clear(); interruptions.clear();
   state.finished.clear();
   state.requests.clear();
   connectionLabels();
@@ -6878,7 +7758,10 @@ function handleNotification(message, reconciledRetry) {
   }
   if (method === 'provider/queue/updated') {
     if (params.queue?.items?.length) state.nativeQueues.set(params.threadId, params.queue);
-    else state.nativeQueues.delete(params.threadId);
+    else if (state.nativeQueues.delete(params.threadId)) {
+      const queue = state.queues.get(queueKey(params.threadId));
+      if ((pendingQueueRetry(queue)?.message || queue?.messages[0])?.workflowShortcut) flushQueue(params.threadId).catch(threadErrorHandler(params.threadId));
+    }
     if (state.thread?.id === params.threadId) { renderQueue(); updateMessageEdits(); }
     return;
   }
@@ -6963,7 +7846,7 @@ function handleNotification(message, reconciledRetry) {
     for (const threadId of activeChecks.keys()) if (identityProvider(threadId) === provider) activeChecks.delete(threadId);
     for (const threadId of state.nativeQueues.keys()) if (identityProvider(threadId) === provider) state.nativeQueues.delete(threadId);
     const agent = agentMetadata(provider); if (agent) agent.connected = false;
-    for (const map of [state.active, state.resuming, mobileTurnsAwaitingId, interruptions]) for (const threadId of map.keys()) if (identityProvider(threadId) === provider) map.delete(threadId);
+    for (const map of [state.active, peerTurns, state.resuming, mobileTurnsAwaitingId, interruptions]) for (const threadId of map.keys()) if (identityProvider(threadId) === provider) map.delete(threadId);
     for (const threadId of state.owned) if (identityProvider(threadId) === provider) state.owned.delete(threadId);
     for (const threadId of compacting.keys()) if (identityProvider(threadId) === provider) compacting.delete(threadId);
     for (const thread of [...state.threads, ...state.pinnedThreads.values(), ...(state.thread ? [state.thread] : [])]) if (threadProvider(thread) === provider) thread.status = { type: 'notLoaded' };
@@ -6997,12 +7880,12 @@ function handleNotification(message, reconciledRetry) {
         if (queue.steering) { pauseQueue(queue, 'connection-closed').catch(threadErrorHandler(queue.thread.id)); continue; }
         queue.retry = null;
         const turn = mobileTurnsAwaitingId.get(queue.thread.id) || state.active.get(queue.thread.id);
-        if (turn && !queue.paused && queue.messages.length) queue.mobileAwaitedTurn ||= turn;
+        if (turn && !queue.paused && queue.messages.length) queue.awaitedTurn ||= turn;
       }
       mobileTurnsAwaitingId.clear();
     } else pauseQueues('connection-closed');
     state.nativeQueues.clear();
-    state.connected = false; state.owned.clear(); state.resuming.clear(); state.active.clear(); state.requests.clear(); compacting.clear(); interruptions.clear();
+    state.connected = false; state.owned.clear(); state.resuming.clear(); state.active.clear(); peerTurns.clear(); state.requests.clear(); compacting.clear(); interruptions.clear();
     resetThreadListRequests(true);
     if (state.loading) state.historyLoadFailed = true;
     state.selection++; state.loading = false; state.historyEvents = null;
@@ -7053,7 +7936,7 @@ function handleNotification(message, reconciledRetry) {
       mobileTurnsAwaitingId.delete(params.threadId);
       const queue = state.queues.get(queueKey(params.threadId));
       if (queue?.messages.length) {
-        queue.mobileAwaitedTurn ||= boundary;
+        queue.awaitedTurn ||= boundary;
         flushQueue(params.threadId).catch(threadErrorHandler(params.threadId));
       }
     }
@@ -7069,6 +7952,12 @@ function handleNotification(message, reconciledRetry) {
     }
     return;
   }
+  if ((method === 'turn/commandUpdated' || method === 'turn/started') && params.turn.sourceCommandId) {
+    const run = workflows.get(params.threadId);
+    if (run?.sending) run.owner = params.turn;
+    else if (run?.turnId === params.turn.id && workflowOwnerChanged(run, params.turn)) endWorkflow(params.threadId, 'Stopped · another task took over');
+  }
+  if (method === 'turn/commandUpdated') return;
   if (method === 'turn/started' && !state.finished.has(params.turn.id)) {
     const run = workflows.get(params.threadId);
     if (run && !run.sending && run.turnId !== params.turn.id) endWorkflow(params.threadId, 'Stopped · another turn started');
@@ -7085,10 +7974,14 @@ function handleNotification(message, reconciledRetry) {
     const stop = interruptions.get(params.threadId);
     if (stop && !stop.turnId && stop.pending) stop.turnId = params.turn.id;
     else if (stop && stop.turnId !== params.turn.id) interruptions.delete(params.threadId);
-    state.active.set(params.threadId, params.turn.id); updateBusy(params.threadId);
+    setActiveTurn(params.threadId, params.turn); updateBusy(params.threadId);
     observeInterruptionReplacement(params.threadId, params.turn);
   }
   if ((method === 'item/completed' || method === 'item/started' && message.provider === 'zcode') && params.item.type === 'userMessage' && params.turnId) {
+    if (message.provider === 'zcode' && params.firstPrompt) {
+      state.newThreads.delete(params.threadId);
+      requestTitle({ id: params.threadId, preview: params.item.content[0]?.text });
+    }
     const promptTurn = { id: params.turnId, sourceCommandId: params.sourceCommandId };
     const send = composerSends.get(queueKey(params.threadId));
     if (send) send.promptTurn = promptTurn;
@@ -7100,7 +7993,9 @@ function handleNotification(message, reconciledRetry) {
   const firstCompletion = method === 'turn/completed' && !state.finished.has(params.turn.id);
   if (method === 'turn/completed') {
     // A ZCode history reset can reuse a completed turn ID for a new draft.
-    let completedDraftTurn;
+    const fromPeer = params.fromPeer || params.turn.fromPeer || peerTurns.get(params.threadId) === params.turn.id;
+    if (fromPeer && peerTurns.get(params.threadId) === params.turn.id) peerTurns.delete(params.threadId);
+    let completedDraftTurn = fromPeer ? params.turn : undefined;
     const send = composerSends.get(queueKey(params.threadId));
     if (send) send.finishedTurn = params.turn;
     const retry = pendingQueueRetry(state.queues.get(queueKey(params.threadId)));
@@ -7136,15 +8031,25 @@ function handleNotification(message, reconciledRetry) {
       if (['completed', 'failed', 'interrupted'].includes(params.turn.status)) {
         if (send?.stop && send.edit.latestTurnId === params.turn.id) send.stop.resolve();
         if (isViewingLatest(params.threadId)) { setCompletion(params.threadId); setUnread(params.threadId, false); }
-        else setCompletion(params.threadId, params.turn.status);
+        else setCompletion(params.threadId, params.turn.status, params.turn.completedAtMs);
       }
       const queue = state.queues.get(queueKey(params.threadId));
       if (queue?.steering?.turnId === params.turn.id && params.turn.status === 'completed') {
         queue.steering.completed = true;
         queue.steering.ready = true;
       }
-      if (queue?.mobileAwaitedTurn === params.turn.id && params.turn.status === 'completed') delete queue.mobileAwaitedTurn;
       if (state.connected && params.turn.status === 'completed') {
+        const next = queue?.messages[0];
+        if (next?.workflowShortcut?.workflow.usePreviousReply && params.turn.statusKnown !== false) {
+          const reply = workflowReply(params.turn);
+          if (reply && reply.length <= 32000) queuedWorkflowReplies.set(next, { id: params.turn.id, reply });
+        }
+        if (identityProvider(params.threadId) === 'claude' && queue?.messages.length && (!queue.paused || queue.interruptionResume)) {
+          // Another task may have stopped on the peer since this completion was observed.
+          if (fromPeer) requireQueueHistory(queue, params.turn.id);
+          // A local completion can precede its start acknowledgement. The writer verifies this ID under lock.
+          else queue.awaitedTurn = { completed: params.turn.id };
+        } else if (queue?.awaitedTurn === params.turn.id) delete queue.awaitedTurn;
         observeInterruptionReplacement(params.threadId, params.turn);
         const retry = pendingQueueRetry(queue);
         if (retry) retry.completedTurns?.add(params.turn.id);
@@ -7152,7 +8057,7 @@ function handleNotification(message, reconciledRetry) {
       }
       if (queue && stopsQueue(params.turn.status)) {
         queue.steering = null;
-        if (!reconciledRetry || queue.retry !== reconciledRetry) pauseQueue(queue, 'turn-' + params.turn.status).catch(threadErrorHandler(params.threadId));
+        if (!reconciledRetry || queue.retry !== reconciledRetry) pauseQueue(queue, 'turn-' + params.turn.status, params.turn.id).catch(threadErrorHandler(params.threadId));
       }
     }
     state.finished.add(params.turn.id);
@@ -7180,7 +8085,7 @@ function handleNotification(message, reconciledRetry) {
     const provider = message.provider || (params.threadId ? identityProvider(params.threadId) : undefined);
     const context = { threadId: params.threadId, provider, retryTurnId: params.willRetry ? params.turnId : undefined };
     if (queue && !params.willRetry && currentTurn) {
-      pauseQueue(queue, 'native-error').catch(threadErrorHandler(params.threadId, provider));
+      pauseQueue(queue, 'native-error', params.turnId || state.active.get(params.threadId)).catch(threadErrorHandler(params.threadId, provider));
       renderQueue();
     }
     showError(params.error?.message || params.message || `${agentName(provider)} reported an error.`, context);
@@ -7207,9 +8112,13 @@ function handleNotification(message, reconciledRetry) {
     }
     const confirmed = renderItem({ ...params.item, startedAtMs: params.item.startedAtMs ?? params.startedAtMs, completedAtMs: params.item.completedAtMs ?? params.completedAtMs }, false, params.turnId);
     if (pendingPrompt) void reconcilePendingPrompt(pendingPrompt, params.threadId, confirmed);
+    if (conversationFind && (params.item.type === 'userMessage' || method === 'item/completed' && confirmed?.element.classList.contains('message'))) refreshFind();
     updateBusy(params.threadId);
   }
-  if (firstCompletion) retryPendingPrompts(params.turn.id);
+  if (firstCompletion) {
+    retryPendingPrompts(params.turn.id);
+    refreshFind();
+  }
   if (streaming) {
     if (!params.itemId) return;
     const pending = streamedItems.get(params.itemId);
@@ -7916,7 +8825,11 @@ $('rename-form').onsubmit = async event => {
   $('save-rename').disabled = true;
   try {
     await rpc('thread/name/set', { threadId: target.thread.id, name });
-    if (target.machine === accessKey()) { applyName(target.thread.id, name); $('rename-dialog').close(); }
+    if (target.machine === accessKey()) {
+      const group = activeHandoff(target.thread.id);
+      if (group) saveHandoff(sessionLinks(), { ...group, name });
+      applyName(target.thread.id, name); $('rename-dialog').close();
+    }
   } catch (error) { showError(error); } finally { $('save-rename').disabled = false; }
 };
 
@@ -7933,16 +8846,26 @@ for (const type of ['dragover', 'drop']) document.addEventListener(type, event =
 });
 $('permissions').onchange = () => {
   localStorage.setItem(accessKey(), $('permissions').value);
+  workflowAccessRevision++;
   for (const id of workflows.keys()) endWorkflow(id, 'Stopped · permissions changed');
+  for (const queue of state.queues.values()) {
+    if (queue.machine !== accessKey() || queue.paused && !queue.retry && !queue.interruptionPause) continue;
+    if (queue.retry || queue.messages.some(message => message.workflowShortcut)) {
+      pauseQueue(queue, 'permissions-changed').catch(threadErrorHandler(queue.thread.id));
+    }
+  }
 };
 function accessKey() {
   if (state.options?.machine) return state.options.machine;
   if (state.options?.provider && state.options.provider !== 'codex') throw new Error('Missing agent connection identity.');
   return 'access:' + (isLocal() ? 'local' : `${state.options?.host || ''}:${state.options?.port || 22}`);
 }
-function restoreAccess() {
+function savedAccess() {
   const saved = localStorage.getItem(accessKey());
-  $('permissions').value = ['read-only', 'workspace-write', 'danger-full-access'].includes(saved) ? saved : 'workspace-write';
+  return ['read-only', 'workspace-write', 'danger-full-access'].includes(saved) ? saved : 'workspace-write';
+}
+function restoreAccess() {
+  $('permissions').value = savedAccess();
 }
 $('prompt').oninput = () => {
   automaticNewChatModel = null;
@@ -7961,6 +8884,9 @@ $('prompt').addEventListener('blur', cancelPromptUnreadHold);
 $('plan-mode').onclick = () => { modes.plan = false; if (state.thread) modes.threads.set(state.thread.id, false); updateBusy(); };
 $('model').onchange = () => {
   automaticNewChatModel = null;
+  const next = identityProvider($('model').value);
+  agents.handoff = state.thread && !api.mobile && next !== threadProvider(state.thread) && handoffAgents.has(next) && handoffAgents.has(threadProvider(state.thread))
+    ? { id: state.thread.id, provider: next } : null;
   const provider = selectedProvider();
   if (!state.thread && (provider !== agents.current || projects.selected && identityProvider(projects.selected) !== provider)) {
     changeDraftProvider(projectAtPath($('workspace').value.trim(), provider)?.id ?? null);
@@ -7971,8 +8897,12 @@ $('model').onchange = () => {
 $('workspace').oninput = () => { automaticNewChatModel = null; $('thread-path').textContent = $('workspace').value; projects.selected = projectAtPath($('workspace').value.trim())?.id || null; changeDraftWorkspace(); };
 $('composer').addEventListener('change', event => {
   if (event.target === $('speed')) { automaticNewChatModel = null; return; }
-  if (event.target === $('send-time')) {
-    if (automaticNewChatModel && !state.thread) automaticNewChatModel.sendTime = event.target.value;
+  if (event.target === $('send-time') || event.target === $('send-repeat')) {
+    setSendTime($('send-time').value, $('send-repeat').value);
+    if (automaticNewChatModel && !state.thread) {
+      automaticNewChatModel.sendTime = $('send-time').value;
+      automaticNewChatModel.repeatHours = $('send-repeat').value;
+    }
   } else automaticNewChatModel = null;
   if (event.target === $('effort')) {
     reasoning.draftBase = null;
@@ -8018,7 +8948,7 @@ function loadOlderTurns() {
   const current = () => state.olderHistory === operation && state.selection === selection && state.connected && state.turnCursor === turnCursor;
   $('older-turns').disabled = true;
   operation.promise = (async () => { try {
-    const result = await rpc('thread/turns/list', { threadId: thread.id, cursor: turnCursor, limit: olderTurnLimit, sortDirection: 'desc', itemsView: 'full' });
+    const result = await readTimelinePage({ threadId: thread.id, cursor: turnCursor, limit: olderTurnLimit, sortDirection: 'desc', itemsView: 'full' });
     if (!current()) return;
     if (historyReset(state.historyView, pageHistoryEpoch(result))) return openThread(thread, true);
     const height = $('timeline').scrollHeight, top = $('timeline').scrollTop;
@@ -8051,6 +8981,7 @@ function loadOlderTurns() {
       state.historyView.turns = turns;
     }
     state.turnCursor = result.nextCursor;
+    refreshFind();
     cacheOfflineHistory(state.thread);
     $('older-turns').hidden = !result.nextCursor;
     if (anchorTop !== null && anchor.isConnected && anchor.checkVisibility()) $('timeline').scrollTop += anchor.getBoundingClientRect().top - anchorTop;
@@ -8148,7 +9079,7 @@ $('timeline').addEventListener('scroll', () => {
   const scrollingUp = selection !== null && selection === previousTimelineSelection && top < previousTimelineTop;
   previousTimelineTop = top; previousTimelineSelection = selection;
   if (!timelineView.reading && (!state.loading || state.historyView)) setTimelineFollowing(timelineAtBottom());
-  if (scrollingUp) preloadOlderTurns();
+  if (scrollingUp && !(conversationFind && timelineView.reading)) preloadOlderTurns();
 });
 document.addEventListener('click', event => { if (!event.target.closest('#composer')) hideSlash(); $('thread-menu').hidden = true; $('project-menu').hidden = true; });
 async function openConversationLink(threadId, context) {
@@ -8191,7 +9122,7 @@ document.addEventListener('drop', event => { if (queueDrag.source && event.dataT
 document.addEventListener('drop', event => { if (projectDrag.source && event.dataTransfer?.types.includes(projectDrag.type)) { event.preventDefault(); clearProjectDrag(); } });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') { hideSyncTooltip(); filePathMenu.hidePopover(); $('thread-menu').hidden = true; $('project-menu').hidden = true; clearProjectDrag(); } });
 async function init() {
-  if (!api) { showError('Open Remote Codex as a desktop app to connect to Codex.'); return; }
+  if (!api) { showError('Open Remote as a desktop app to connect to Codex.'); return; }
   api.onNotification(handleNotification);
   const [saved, options] = await Promise.all([api.preferences(), api.settings()]);
   Object.assign(preferences, saved); applyTheme(preferences.theme);

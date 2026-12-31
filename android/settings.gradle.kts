@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Remote Codex Android"
+rootProject.name = "Remote Android"
 include(":app")

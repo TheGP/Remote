@@ -4,6 +4,11 @@ const { createHash } = require('node:crypto');
 
 function validate(queue) {
   if (!queue || typeof queue.machine !== 'string' || !queue.machine.startsWith('access:') || queue.machine.length > 500 || typeof queue.thread?.id !== 'string' || !queue.thread.id || queue.thread.id.length > 200 || typeof queue.thread.cwd !== 'string' || queue.key !== queue.machine + ':' + queue.thread.id || !Array.isArray(queue.messages) || queue.messages.some(message => !message || message.machine !== queue.machine || message.thread?.id !== queue.thread.id || typeof message.text !== 'string' || !Array.isArray(message.images) || !Array.isArray(message.input) || !['read-only', 'workspace-write', 'danger-full-access'].includes(message.access?.sandbox) || !['never', 'on-request'].includes(message.access?.approvalPolicy))) throw new Error('Invalid saved message queue.');
+  for (const message of queue.messages) {
+    if (message.workflowShortcut === undefined) continue;
+    if (!message.workflowShortcut?.workflow || message.scheduleHours || message.review || message.input.length || message.images.length) throw new Error('Invalid queued workflow.');
+    require('./preferences.cjs').normalizeShortcuts([message.workflowShortcut]);
+  }
 }
 
 class QueueStore {

@@ -23,7 +23,7 @@ body[data-mobile] #send-time { min-height:36px; }
 body[data-mobile] #send { width:40px; height:40px; }
 body[data-mobile] #prompt, body[data-mobile] input, body[data-mobile] textarea { font-size:16px; }
 body[data-mobile] #attach-images, body[data-mobile] .composer-caption,
-body[data-mobile] #clone-conversation, body[data-mobile] #archive-conversation,
+body[data-mobile] #open-archive, body[data-mobile] #clone-conversation, body[data-mobile] #archive-conversation,
 body[data-mobile] #recover-edit-drafts, body[data-mobile] .edit-message,
 body[data-mobile] .open-changed-file,
 body[data-mobile]:not(.server-scheduling) #send-time { display:none; }

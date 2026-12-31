@@ -1,4 +1,4 @@
-# Remote Codex for Android
+# Remote for Android
 
 The Android app reuses the desktop chat renderer and connects to a shared Codex server over SSH. It targets Android 10 and newer with an updated System WebView. It includes shared conversation pins, pinned messages, shortcuts, and schedules. Drafts and ordinary follow-ups are kept on the phone. File editing, image attachments, local Codex, and ZCode are outside this build.
 
@@ -15,7 +15,7 @@ The debug APK is under `android/app/build/outputs/apk/debug/`. The **Android APK
 
 ## Companion on the shared server
 
-Connect the desktop app to the SSH account with **Shared Codex server** enabled. On Linux with systemd, Node.js 24, and a signed-in Codex CLI, Remote Codex installs and starts the Android companion automatically. It uses the desktop's sync database when it is on the same SSH profile. If the sync folder changes or setup fails, check the Android companion message in desktop Settings. The Android app can then connect to the same account.
+Connect the desktop app to the SSH account with **Shared Codex server** enabled. On Linux with systemd, Node.js 24, and a signed-in Codex CLI, Remote installs and starts the Android companion automatically. It uses the desktop's sync database when it is on the same SSH profile. If the sync folder changes or setup fails, check the Android companion message in desktop Settings. The Android app can then connect to the same account.
 
 ### Manual setup
 

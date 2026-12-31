@@ -8,7 +8,7 @@ function appArchive(app) {
   if (!fs.lstatSync(app).isDirectory()) throw new Error('Expected an application directory.');
   const archive = path.join(app, 'Contents/Resources/app.asar');
   fs.accessSync(archive);
-  fs.accessSync(path.join(app, 'Contents/MacOS/Remote Codex'));
+  if (!fs.existsSync(path.join(app, 'Contents/MacOS/Remote'))) fs.accessSync(path.join(app, 'Contents/MacOS/Remote Codex'));
   return archive;
 }
 
@@ -26,7 +26,7 @@ function archiveApp(app, destination, run = execFileSync) {
 
 function openAppFiles(run = execFileSync) {
   try {
-    return run('/usr/sbin/lsof', ['-nP', '-c', 'Remote Codex', '-Fn'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+    return run('/usr/sbin/lsof', ['-nP', '-c', 'Remote', '-Fn'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
       .split('\n').filter(line => line.startsWith('n/')).map(line => line.slice(1));
   } catch (error) {
     if (error.status === 1 && !String(error.stderr || '').trim()) return [];
@@ -49,9 +49,11 @@ function pruneBackups(directory, openFiles) {
 
 function updateMac(source, installed, run) {
   const directory = path.dirname(installed);
+  const legacy = path.join(directory, 'Remote Codex.app');
+  const current = fs.existsSync(installed) ? installed : legacy;
   const rollback = path.join(directory, '.Remote-Codex-rollback.zip');
   if (!source) {
-    if (!fs.existsSync(rollback)) archiveApp(installed, rollback, run);
+    if (!fs.existsSync(rollback)) archiveApp(current, rollback, run);
     else run('/usr/bin/unzip', ['-tqq', rollback]);
     return pruneBackups(directory, openAppFiles(run));
   }
@@ -62,14 +64,18 @@ function updateMac(source, installed, run) {
   try {
     run('/usr/bin/ditto', [source, staged]);
     if (hash(appArchive(staged)) !== expected) throw new Error('Staged application verification failed.');
-    const exists = fs.existsSync(installed);
-    if (exists) { archiveApp(installed, rollback, run); fs.renameSync(installed, previous); }
+    const exists = fs.existsSync(current);
+    if (exists) {
+      const id = run('/usr/bin/plutil', ['-extract', 'CFBundleIdentifier', 'raw', path.join(current, 'Contents/Info.plist')], { encoding: 'utf8' }).trim();
+      if (id !== 'com.electron.remote-codex') throw new Error('Another app already uses ' + current);
+    }
+    if (exists) { archiveApp(current, rollback, run); fs.renameSync(current, previous); }
     try {
       fs.renameSync(staged, installed);
       if (hash(appArchive(installed)) !== expected) throw new Error('Installed application verification failed.');
     } catch (error) {
       if (fs.existsSync(installed)) fs.renameSync(installed, staged);
-      if (exists) fs.renameSync(previous, installed);
+      if (exists) fs.renameSync(previous, current);
       throw error;
     }
     return pruneBackups(directory, openAppFiles(run));
@@ -90,8 +96,8 @@ module.exports = { archiveApp, openAppFiles, pruneBackups, installMac };
 if (require.main === module) {
   try {
     if (process.platform !== 'darwin') throw new Error('This installer requires macOS.');
-    const source = process.argv[2] === '--cleanup' ? null : path.resolve(process.argv[2] || path.join(__dirname, '../dist/Remote Codex-darwin-x64/Remote Codex.app'));
-    const result = installMac(source, path.join(os.homedir(), 'Applications/Remote Codex.app'));
+    const source = process.argv[2] === '--cleanup' ? null : path.resolve(process.argv[2] || path.join(__dirname, '../dist/Remote Codex-darwin-x64/Remote.app'));
+    const result = installMac(source, path.join(os.homedir(), 'Applications/Remote.app'));
     console.log(`${source ? 'Installed app; ' : ''}removed ${result.removed.length} old backups. One compressed rollback retained.`);
     if (result.retained.length) console.log(`Kept ${result.retained.length} backup(s) used by a running app; rerun npm run cleanup:mac after restarting.`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }

@@ -8,7 +8,7 @@ const { connectionKey, rendererMethods } = require('./providers.cjs');
 const { AgentPool, agentId, agentTarget, poolOptions: connectionOptions } = require('./agent-pool.cjs');
 const { PinStore } = require('./pins.cjs');
 const { QueueStore } = require('./queues.cjs');
-const { PreferencesStore } = require('./preferences.cjs');
+const { PreferencesStore, shortcutFile, parseShortcutFile } = require('./preferences.cjs');
 const { readImage } = require('./images.cjs');
 const { openWebLink, openFileLink, parseFileLink } = require('./links.cjs');
 const { mapProjectPath } = require('./path-mapping.js');
@@ -20,6 +20,9 @@ const { ConversationState, completionValue } = require('./conversation-state.cjs
 const { DiagnosticLog, TurnDiagnostics } = require('./diagnostics.cjs');
 const { DraftStore, registerDraftIpc } = require('./drafts.cjs');
 const { AgentWakeLock } = require('./wake-lock.cjs');
+const { createUsageResets } = require('./usage-resets.cjs');
+const { saveShortcuts } = require('./shortcut-mcp.cjs');
+const { createConversationMcp } = require('./conversation-mcp.cjs');
 const { ensureAndroidCompanion } = require('./android-companion.cjs');
 
 const connection = new AgentPool();
@@ -32,7 +35,13 @@ const manualNames = new Set();
 let titleQueue = Promise.resolve();
 const smoke = process.argv.includes('--smoke-test');
 const localSmoke = smoke && process.argv.includes('--local');
-if (smoke) app.setPath('userData', path.join(app.getPath('temp'), localSmoke ? 'remote-codex-local-smoke' : 'remote-codex-smoke'));
+// Keep the existing profile, single-instance lock and OS credential store across the rename.
+const profile = smoke ? path.join(app.getPath('temp'), localSmoke ? 'remote-codex-local-smoke' : 'remote-codex-smoke')
+  : path.join(app.getPath('appData'), 'Remote Codex');
+fs.mkdirSync(profile, { recursive: true });
+app.setPath('userData', profile);
+app.setPath('sessionData', profile);
+app.setName('Remote Codex');
 if (!app.requestSingleInstanceLock()) app.exit(0);
 app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.show(); window.focus(); } });
 
@@ -41,6 +50,7 @@ function checkSender(event) {
 }
 
 app.whenReady().then(async () => {
+  app.setName('Remote');
   const agents = new Map();
   connection.on('connection', ({ provider, connection: driver }) => {
     const wakeLock = new AgentWakeLock(powerSaveBlocker, driver, working => driver.emit('diagnostic', { event: 'power.keep-awake', details: { working } }));
@@ -74,7 +84,7 @@ app.whenReady().then(async () => {
     }
   }
   if (smoke) settings = connectionOptions({ mode: localSmoke ? 'local' : 'ssh' }, connection.registry);
-  const pins = new PinStore(path.join(app.getPath('userData'), 'pins.json'));
+  const pins = new PinStore(path.join(app.getPath('userData'), 'pins.json'), pinLog);
   const queues = new QueueStore(path.join(app.getPath('userData'), 'queues'));
   const drafts = new DraftStore(path.join(app.getPath('userData'), 'drafts'));
   const preferences = new PreferencesStore(path.join(app.getPath('userData'), 'preferences.json'));
@@ -232,7 +242,17 @@ app.whenReady().then(async () => {
       if (reconnected.includes('codex')) setupAndroidCompanion(settings);
     }).catch(error => diagnostic.write('provider.recovery.failed', { error: error.message }));
   };
-  const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); }, 15000); scheduleTimer.unref();
+  const resets = createUsageResets(connection, checkSender, options => dialog.showMessageBox(window, options), preferences);
+  const checkZCodeReset = (account, model) => {
+    if (pausing || quitting) return;
+    const session = connection.session;
+    resets.check(account, model).then(outcome => {
+      if (outcome !== 'reset' || connection.session !== session) return;
+      diagnostic.write('zcode.auto-reset', { window: '5h' });
+      if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'account/updated', provider: 'zcode', params: {} });
+    }).catch(error => diagnostic.write('zcode.auto-reset.failed', { error: error.message }));
+  };
+  const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); checkZCodeReset(); }, 15000); scheduleTimer.unref();
   powerMonitor.on('resume', () => { shared.receiptChecks.clear(); tickSchedules(); });
   // Only a deliberate exit can authorize a continuation. Crash recovery remains manual.
   function pauseForExit(event) {
@@ -295,7 +315,7 @@ app.whenReady().then(async () => {
       for (const [threadId, candidate] of stops) {
         const params = { threadId, turnId: candidate.turnId };
         if (candidate.provider === 'zcode') params.expectedRun = {
-          commandId: agentTarget(candidate.settings.sourceCommandId, 'turn').value,
+          commandId: candidate.settings.sourceCommandId,
           historyEpoch: candidate.settings.historyEpoch
         };
         connection.call('turn/interrupt', params).then(result => {
@@ -310,6 +330,9 @@ app.whenReady().then(async () => {
     pause(restartable);
     return true;
   }
+  powerMonitor.on('shutdown', event => {
+    if (pauseForExit(event)) quitting = true;
+  });
   app.on('before-quit', event => {
     quitting = true;
     if (pauseForExit(event)) return;
@@ -452,26 +475,58 @@ app.whenReady().then(async () => {
     schedulesChanged(); return task;
   });
   ipcMain.handle('preferences', event => { checkSender(event); return conversations.visiblePreferences(); });
+  let shortcutProposal;
+  ipcMain.on('answer-shortcut', (event, id, approved) => {
+    checkSender(event);
+    if (shortcutProposal && shortcutProposal.id === id) shortcutProposal.finish(approved === true);
+  });
+  function confirmShortcut(proposal, signal) {
+    if (shortcutProposal) throw new Error('Another shortcut change is awaiting approval.');
+    if (signal.aborted || !window || window.isDestroyed()) return false;
+    const id = randomUUID(), view = window.webContents;
+    return new Promise(resolve => {
+      const cancel = () => finish(false);
+      const timer = setTimeout(cancel, 50000);
+      function finish(approved) {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        view.removeListener('did-start-loading', cancel);
+        shortcutProposal = null;
+        resolve(approved);
+        if (!view.isDestroyed()) view.send('shortcut-proposal', { id });
+      }
+      shortcutProposal = { id, finish };
+      signal.addEventListener('abort', cancel, { once: true });
+      view.once('did-start-loading', cancel);
+      view.send('shortcut-proposal', { id, ...proposal });
+    });
+  }
+  const shortcutFilters = [{ name: 'Remote shortcuts', extensions: ['json'] }];
+  ipcMain.handle('export-shortcuts', async (event, shortcuts) => {
+    checkSender(event);
+    const data = shortcutFile(shortcuts);
+    const result = await dialog.showSaveDialog(window, { title: 'Export shortcuts', defaultPath: 'remote-codex-shortcuts.json', filters: shortcutFilters });
+    if (result.canceled) return false;
+    checkSender(event);
+    await fs.promises.writeFile(result.filePath, data, { mode: 0o600 });
+    return true;
+  });
+  ipcMain.handle('import-shortcuts', async (event, existing) => {
+    checkSender(event);
+    const result = await dialog.showOpenDialog(window, { title: 'Import shortcuts', properties: ['openFile'], filters: shortcutFilters });
+    if (result.canceled) return null;
+    checkSender(event);
+    const file = await fs.promises.open(result.filePaths[0], 'r');
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error('Choose a JSON file up to 2 MiB.');
+      return parseShortcutFile(await file.readFile('utf8'), existing);
+    } finally { await file.close(); }
+  });
   ipcMain.handle('save-preferences', (event, patch, expectedShortcuts) => {
     checkSender(event);
     if (patch && (Object.hasOwn(patch, 'shortcutMove') || Object.hasOwn(patch, 'shortcuts'))) {
-      const saved = preferences.read();
-      const { shortcuts } = conversations.visiblePreferences(saved);
-      const { removeWorkflowId } = patch;
-      const capture = next => conversations.sync.capture('shortcuts', 'access:local', 'shortcuts', next.shortcuts, false, undefined, false, {
-        localShortcutMove: true, removedWorkflowIds: removeWorkflowId ? [removeWorkflowId] : []
-      });
-      if (Object.hasOwn(patch, 'shortcutMove')) {
-        if (Object.keys(patch).length !== 1) throw new Error('A shortcut move must be saved on its own.');
-        preferences.moveShortcut(patch.shortcutMove, capture, { ...saved, shortcuts });
-      } else {
-        if (Object.keys(patch).some(key => !['shortcuts', 'removeWorkflowId'].includes(key))) throw new Error('Save shortcuts separately.');
-        if (!isDeepStrictEqual(expectedShortcuts, shortcuts ?? null)) throw new Error('Shortcuts changed. Reopen the editor before saving.');
-        if (removeWorkflowId !== undefined && !shortcuts?.some(item => item.id === removeWorkflowId && item.workflow)) throw new Error('This workflow changed. Reopen the shortcut editor.');
-        const next = preferences.applyPatch(saved, { shortcuts: patch.shortcuts });
-        preferences.writeShortcuts(next, capture);
-      }
-      return conversations.visiblePreferences();
+      return saveShortcuts(conversations, patch, expectedShortcuts);
     }
     const note = patch?.conversationNote, messagePin = patch?.messagePin;
     const previous = note || messagePin?.pinned === false ? preferences.read() : null;
@@ -583,10 +638,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('set-pin', (event, threadId, pinned) => {
     checkSender(event);
     if (!connection.ready) throw new Error('Connect to a coding agent first.');
-    const removed = pinned === false && pins.get(settings).includes(threadId);
     const result = pins.set(settings, threadId, pinned);
     const machine = scheduleMachine();
-    if (removed) pinLog.write('conversation.unpinned', { machine, threadId });
     conversations.sync.capture('pin', machine, threadId, pinned); return result;
   });
   ipcMain.handle('choose-key', async event => {
@@ -598,7 +651,8 @@ app.whenReady().then(async () => {
     checkSender(event);
     const next = connectionOptions(value, connection.registry);
     const changes = connection.changes(next);
-    if (connection.session && !changes.machineChanged) {
+    const running = [...agents.values()].some(agent => agent.wakeLock.id !== null);
+    if (connection.session && !changes.machineChanged && (running || !connection.conversationMcp?.remoteFailed)) {
       if (changes.providers.some(provider => agents.has(provider) && agents.get(provider).wakeLock.id !== null)) throw new Error('Finish or stop this agent’s running tasks before changing its settings.');
       if (JSON.stringify(next) !== JSON.stringify(settings)) saveSettings(next);
       const result = changes.providers.length ? await connection.reconfigure(next) : await connection.recover();
@@ -607,10 +661,14 @@ app.whenReady().then(async () => {
       setImmediate(tickSchedules);
       return { ...result, connected: connection.ready, options: publicSettings() };
     }
-    if ([...agents.values()].some(agent => agent.wakeLock.id !== null)) throw new Error('Finish or stop running tasks before changing the connection.');
+    if (running) throw new Error('Finish or stop running tasks before changing the connection.');
     releaseEditors();
     try {
-      const result = await connection.connect(next);
+      const result = await connection.connect(next, () => createConversationMcp(connection, conversations, app.getPath('userData'), {
+        confirmShortcut, options: next, onTunnelError: () => diagnostic.write('shortcut.tunnel.unavailable', {})
+      }).catch(error => {
+        diagnostic.write('conversation.mcp.failed', { error: error.message });
+      }));
       saveSettings(next);
       setupAndroidCompanion(next);
       conversations.history.restore();
@@ -622,6 +680,12 @@ app.whenReady().then(async () => {
       connection.emit('notification', { method: 'connection/closed', params: { message: error.message } });
       throw error;
     }
+  });
+  ipcMain.handle('use-usage-reset', resets.use);
+  ipcMain.handle('set-zcode-auto-reset', async (event, machine, enabled) => {
+    const saved = await resets.configure(event, machine, enabled);
+    if (saved) checkZCodeReset();
+    return saved;
   });
   ipcMain.handle('rpc', async (event, method, params, context) => {
     checkSender(event);
@@ -670,6 +734,33 @@ app.whenReady().then(async () => {
       diagnostic.write('rpc.scheduler.busy', { method, threadId: params.threadId });
       throw new Error('A scheduled message is being sent to this chat; try again shortly.');
     }
+    if (method === 'thread/list' && params?.archived === true) {
+      const provider = connection.providerFor(params, context);
+      const hidden = params.cursor ? [] : (preferences.readForList().archivedThreads?.[rpcMachine] || []).filter(id => agentTarget(id, 'thread').provider === provider);
+      const query = { provider, archived: true, cursor: params.cursor, limit: 100, modelProviders: [] };
+      if (!params.cursor && !connection.supports('thread/archive', provider)) {
+        if (!hidden.length) return { data: [], nextCursor: null };
+        query.archivedIds = hidden.map(id => agentTarget(id, 'thread').value);
+      }
+      const appOnly = !params.cursor && !query.archivedIds ? hidden.map(id => ({ ...conversations.archivedThread(id), id, provider })) : [];
+      const page = await connection.call(method, query);
+      return { ...page, hidden: appOnly };
+    }
+    if (method === 'thread/unarchive') {
+      const provider = connection.providerFor(params, context);
+      const { threadId } = params;
+      const native = connection.supports(method, provider) && !params.appOnly;
+      if (!native && !preferences.readForList().archivedThreads?.[rpcMachine]?.includes(threadId)) {
+        const pending = conversations.sync.state?.pending.findLast(op => op.kind === 'thread' && op.id === threadId && op.machine === rpcMachine);
+        if (pending?.value !== null) throw new Error('This conversation is no longer archived.');
+      }
+      const saved = !native && provider === 'codex' && conversations.history.enabled && conversations.history.manifest(threadId)?.id === threadId && (conversations.archivedThread(threadId) || { id: threadId, provider });
+      const thread = saved || (await connection.call(native ? method : 'thread/read', { threadId })).thread;
+      if (rpcSession !== connection.session || rpcMachine !== scheduleMachine() || rpcSyncKey !== shared.key) throw new Error('Conversation connection changed. Refresh the archive.');
+      if (thread?.id !== threadId) throw new Error('Could not verify the restored conversation.');
+      conversations.restore(thread);
+      return { thread };
+    }
     if (method === 'thread/archive') {
       const localArchive = !connection.supports(method, connection.providerFor(params, context));
       if (shared.enabled) await shared.refresh();
@@ -684,7 +775,7 @@ app.whenReady().then(async () => {
       if (queues.hasMessages(rpcMachine + ':' + params.threadId)) throw new Error('Send or remove queued messages before archiving.');
       const options = settings;
       const pinned = pins.get(options).includes(params.threadId);
-      if (pinned) pins.set(options, params.threadId, false);
+      if (pinned) pins.set(options, params.threadId, false, 'archive');
       let result, missingNative = false;
       try {
         if (localArchive) { conversations.archive(params.threadId); result = {}; }
@@ -693,7 +784,7 @@ app.whenReady().then(async () => {
       catch (error) {
         missingNative = conversations.history.enabled && rpcSession === connection.session && rpcMachine === scheduleMachine() && rpcSyncKey === shared.key && !params.threadId.startsWith('agent:') && /^(?:thread not loaded:|no rollout found for thread id )/i.test(error.message);
         if (!missingNative && pinned) {
-          try { pins.set(options, params.threadId, true); }
+          try { pins.set(options, params.threadId, true, 'archive-rollback'); }
           catch (pinError) { throw new Error(`Archive failed: ${error.message}. Could not restore its pin: ${pinError.message}`); }
         }
         if (!missingNative) throw error;
@@ -703,9 +794,9 @@ app.whenReady().then(async () => {
         try {
           if (pinned) conversations.sync.capture('pin', rpcMachine, params.threadId, false);
           if (!localArchive) conversations.sync.capture('thread', rpcMachine, params.threadId, null);
-        } catch (error) { conversations.sync.failed(error); if (missingNative) { if (pinned) pins.set(options, params.threadId, true); throw error; } }
+        } catch (error) { conversations.sync.failed(error); if (missingNative) { if (pinned) pins.set(options, params.threadId, true, 'archive-rollback'); throw error; } }
       }
-      return result;
+      return missingNative ? { appOnly: true } : result;
     }
     if (method === 'thread/edit' || method === 'thread/revert' && shared.enabled) {
       const token = editLocks.get(params.threadId);
@@ -753,6 +844,9 @@ app.whenReady().then(async () => {
       result = shared.enabled && method === 'thread/list'
         ? await conversations.threadPage(params, searchContext, () => shared.key === rpcSyncKey && scheduleMachine() === rpcMachine && connection.session === rpcSession)
         : await connection.call(method, params, undefined, searchContext);
+      if (method === 'account/rateLimits/read' && connection.session === rpcSession && connection.providerFor(params, context) === 'zcode') {
+        checkZCodeReset(result, params?.model);
+      }
     }
     catch (error) {
       const uncertain = error.uncertain || /timeout|timed out|did not publish its conversation state in time/i.test(error.message);
@@ -772,7 +866,10 @@ app.whenReady().then(async () => {
     if (reservation) await conversations.history.started(params.threadId, reservation, result).catch(error => conversations.sync.failed(error));
     if (shared.key !== rpcSyncKey || scheduleMachine() !== rpcMachine || connection.session !== rpcSession) return result;
     if (method === 'thread/turns/list') {
-      for (const turn of result.data || []) if (turn.status === 'failed') conversations.history.observeError(params.threadId, turn.error);
+      for (const turn of result.data || []) {
+        if (turn.status === 'failed') conversations.history.observeError(params.threadId, turn.error);
+        if (context?.messagesOnly) turn.items = (turn.items || []).filter(item => ['userMessage', 'agentMessage', 'plan', 'exitedReviewMode'].includes(item.type));
+      }
     }
     try {
       if (shared.enabled && method === 'project/list') result.data = result.nextCursor ? result.data.map(project => conversations.captureProject(project)) : conversations.projects(result.data);
@@ -867,7 +964,6 @@ app.whenReady().then(async () => {
         candidate.pendingHeader = turn;
         if (candidate.settings.sourceCommandId === turn.sourceCommandId) confirmRun(threadId, candidate, turn);
       }
-      return;
     }
     if ((message.method === 'item/started' || message.method === 'item/completed') && params.item?.type === 'userMessage' && params.sourceCommandId) {
       const candidate = startingRuns.get(params.threadId), header = candidate?.pendingHeader;
@@ -915,7 +1011,7 @@ app.whenReady().then(async () => {
   });
   if (process.platform === 'darwin') app.dock.setIcon(path.join(__dirname, 'assets/icon.png'));
   const createWindow = () => {
-    window = new BrowserWindow({ width: 1180, height: 800, minWidth: 800, minHeight: 580, show: !smoke, title: 'Remote Codex', icon: path.join(__dirname, 'assets/icon.png'), backgroundColor: '#f9f9f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    window = new BrowserWindow({ width: 1180, height: 800, minWidth: 800, minHeight: 580, show: !smoke, title: 'Remote', icon: path.join(__dirname, 'assets/icon.png'), backgroundColor: '#f9f9f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -928,7 +1024,7 @@ app.whenReady().then(async () => {
     window.on('closed', () => { startingRuns.clear(); restartable.clear(); releaseEditors(); connection.disconnect(); window = null; });
   };
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    ...(process.platform === 'darwin' ? [{ label: 'Remote Codex', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'quit' }] }] : []),
+    ...(process.platform === 'darwin' ? [{ label: 'Remote', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'quit' }] }] : []),
     { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
     { label: 'View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }] }
   ]));

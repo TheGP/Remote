@@ -11,11 +11,15 @@ function savedDraftRevision(result) {
 contextBridge.exposeInMainWorld('agent', {
   settings: () => ipcRenderer.invoke('settings'),
   providers: () => ipcRenderer.invoke('providers'),
+  useUsageReset: selection => ipcRenderer.invoke('use-usage-reset', selection),
+  setZCodeAutoReset: (machine, enabled) => ipcRenderer.invoke('set-zcode-auto-reset', machine, enabled),
   copyText: text => ipcRenderer.invoke('copy-text', text),
   readImage: (file, context) => ipcRenderer.invoke('read-image', file, context),
   openLink: (href, context) => ipcRenderer.invoke('open-link', href, context),
   linkMenu: (href, context) => ipcRenderer.invoke('link-menu', href, context),
   preferences: () => ipcRenderer.invoke('preferences'),
+  exportShortcuts: shortcuts => ipcRenderer.invoke('export-shortcuts', shortcuts),
+  importShortcuts: existing => ipcRenderer.invoke('import-shortcuts', existing),
   savePreferences: (patch, expectedShortcuts) => ipcRenderer.invoke('save-preferences', patch, expectedShortcuts),
   saveConversationState: (value, change) => {
     const result = ipcRenderer.sendSync('save-conversation-state', value, change);
@@ -65,6 +69,8 @@ contextBridge.exposeInMainWorld('agent', {
   rpc: (method, params, context) => ipcRenderer.invoke('rpc', method, params, context),
   log: (event, details) => ipcRenderer.send('diagnostic', event, details),
   respond: (id, result) => ipcRenderer.invoke('respond', id, result),
+  onShortcutProposal: callback => { ipcRenderer.on('shortcut-proposal', (_event, proposal) => callback(proposal)); },
+  answerShortcut: (id, approved) => ipcRenderer.send('answer-shortcut', id, approved),
   onNotification: callback => {
     const listener = (_event, message) => callback(message);
     ipcRenderer.on('notification', listener);

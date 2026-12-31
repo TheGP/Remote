@@ -9,13 +9,13 @@ function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-install-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, 'Applications'); fs.mkdirSync(directory);
-  const installed = path.join(directory, 'Remote Codex.app');
-  const source = path.join(root, 'build/Remote Codex.app');
+  const installed = path.join(directory, 'Remote.app');
+  const source = path.join(root, 'build/Remote.app');
   const archive = app => path.join(app, 'Contents/Resources/app.asar');
   const app = (folder, content) => {
     fs.mkdirSync(path.dirname(archive(folder)), { recursive: true });
     fs.mkdirSync(path.join(folder, 'Contents/MacOS'), { recursive: true });
-    fs.writeFileSync(archive(folder), content); fs.writeFileSync(path.join(folder, 'Contents/MacOS/Remote Codex'), 'executable');
+    fs.writeFileSync(archive(folder), content); fs.writeFileSync(path.join(folder, 'Contents/MacOS/Remote'), 'executable');
     return folder;
   };
   app(installed, 'old'); app(source, 'new');
@@ -23,6 +23,7 @@ function fixture(t) {
     if (command.endsWith('/ditto') && args[0] === '-c') fs.writeFileSync(args.at(-1), 'zip:' + fs.readFileSync(archive(args.at(-2)), 'utf8'));
     else if (command.endsWith('/ditto')) fs.cpSync(args[0], args[1], { recursive: true });
     else if (command.endsWith('/unzip')) { if (!fs.readFileSync(args[1], 'utf8').startsWith('zip:')) throw new Error('Invalid ZIP'); }
+    else if (command.endsWith('/plutil')) return 'com.electron.remote-codex';
     else if (command.endsWith('/lsof')) return '';
     else throw new Error('Unexpected command');
   };
@@ -79,4 +80,22 @@ test('cleanup validates the rollback before deleting and rejects concurrent inst
   assert.equal(fs.readFileSync(f.rollback, 'utf8'), 'zip:old'); assert.ok(!fs.existsSync(backup));
   const lock = path.join(f.directory, '.Remote-Codex-install.lock'); fs.mkdirSync(lock);
   assert.throws(() => installMac(f.source, f.installed, f.run), /Another install/); assert.ok(fs.existsSync(lock));
+});
+
+test('the renamed app replaces the previous bundle and retains its rollback', t => {
+  const f = fixture(t);
+  const legacy = path.join(f.directory, 'Remote Codex.app');
+  fs.renameSync(f.installed, legacy);
+  fs.renameSync(path.join(legacy, 'Contents/MacOS/Remote'), path.join(legacy, 'Contents/MacOS/Remote Codex'));
+  installMac(f.source, f.installed, f.run);
+  assert.equal(fs.existsSync(legacy), false);
+  assert.equal(fs.readFileSync(f.archive(f.installed), 'utf8'), 'new');
+  assert.equal(fs.readFileSync(f.rollback, 'utf8'), 'zip:old');
+});
+
+test('a different Remote.app is never overwritten', t => {
+  const f = fixture(t);
+  const run = (command, ...args) => command.endsWith('/plutil') ? 'unrelated.app' : f.run(command, ...args);
+  assert.throws(() => installMac(f.source, f.installed, run), /Another app/);
+  assert.equal(fs.readFileSync(f.archive(f.installed), 'utf8'), 'old');
 });

@@ -180,12 +180,14 @@ app.whenReady().then(async () => {
     console.log('PASS prompt typing defers asynchronous saves until idle and flushes its latest text on blur');
     await evaluate("document.getElementById('prompt').value = '  Unsent before restart\\n'; document.getElementById('prompt').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('send-time').value = '24'; document.getElementById('send-time').dispatchEvent(new Event('change', { bubbles: true }));");
     assert.equal(new DraftStore(store.directory).last('access:local').draft.text, '  Unsent before restart\n');
+    await evaluate("$('send-repeat').value = '6'; $('send-repeat').dispatchEvent(new Event('change', { bubbles: true }));");
     await evaluate("document.getElementById('prompt').value += 'last change before close';");
     await close();
     assert.equal(new DraftStore(store.directory).last('access:local').draft.text, '  Unsent before restart\nlast change before close');
     await open();
     assert.equal(await evaluate("document.getElementById('prompt').value"), '  Unsent before restart\nlast change before close');
     assert.equal(await evaluate("document.getElementById('send-time').value"), '24');
+    assert.equal(await evaluate("!$('send-repeat').hidden && $('send-repeat').value"), '6');
     console.log('PASS real Electron preload flushes settings and input before closing; reopening restores a new-chat draft and its send time');
     await evaluate(`openThread(${JSON.stringify(thread)})`);
     await evaluate("document.getElementById('prompt').value = 'Conversation draft'; document.getElementById('prompt').dispatchEvent(new Event('input', { bubbles: true }));");
@@ -194,6 +196,7 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate('state.thread.id'), thread.id);
     assert.equal(await evaluate("document.getElementById('prompt').value"), 'Conversation draft');
     assert.equal(await evaluate("Boolean(document.querySelector('.thread-state.draft'))"), true);
+    assert.equal(await evaluate('drafts.pending.get(queueKey(state.thread.id))'), true, 'Restoring a draft did not populate its sidebar indicator');
     await evaluate("resetThread(); renderThreadIndicators()");
     assert.equal(await evaluate("Boolean(document.querySelector('.thread-state.draft'))"), true);
     await evaluate(`openThread(${JSON.stringify(thread)})`);
@@ -225,13 +228,14 @@ app.whenReady().then(async () => {
     const task = scheduled.enqueue({ machine: 'access:local', thread, text: 'Original scheduled prompt', input: [{ type: 'text', text: 'Original scheduled prompt' }], images: [], access: { sandbox: 'read-only', approvalPolicy: 'never' }, mode: 'default', turnSettings: { threadId: thread.id } }, 1);
     await evaluate(`(async () => { await refreshSchedules(); await openScheduledEdit(schedules.tasks.find(task => task.id === ${JSON.stringify(task.id)})); })()`);
     const editedTime = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 16);
-    await evaluate(`document.getElementById('scheduled-text').value = 'Unfinished scheduled edit'; document.getElementById('scheduled-time').value = ${JSON.stringify(editedTime)}; document.getElementById('scheduled-text').dispatchEvent(new Event('input', { bubbles: true }));`);
+    await evaluate(`$('scheduled-repeat').value = '48'; document.getElementById('scheduled-text').value = 'Unfinished scheduled edit'; document.getElementById('scheduled-time').value = ${JSON.stringify(editedTime)}; document.getElementById('scheduled-text').dispatchEvent(new Event('input', { bubbles: true }));`);
     await close();
     assert.equal(new DraftStore(store.directory).last('access:local').target.kind, 'edit-schedule');
     await open();
     assert.equal(await evaluate("document.getElementById('edit-schedule-dialog').open"), true);
     assert.equal(await evaluate("document.getElementById('scheduled-text').value"), 'Unfinished scheduled edit');
     assert.equal(await evaluate("document.getElementById('scheduled-time').value"), editedTime);
+    assert.equal(await evaluate("$('scheduled-repeat').value"), '48');
     assert.equal(scheduled.get(task.id).prompt, 'Original scheduled prompt');
     await evaluate("document.getElementById('cancel-schedule-edit').click();");
     console.log('PASS scheduled editor text and local send-time drafts reopen after a real restart without changing the original scheduled task');

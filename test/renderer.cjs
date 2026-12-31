@@ -9,6 +9,22 @@ async function checks(makeAndroidBridge) {
   api.editLock = async (_threadId, token) => token ? undefined : 'test-edit-lock';
   const diagnostics = [];
   api.log = (event, details) => diagnostics.push({ event, details: structuredClone(details) });
+  {
+    const answers = [];
+    api.answerShortcut = (id, approved) => answers.push([id, approved]);
+    const proposal = { id: 'request', source: 'host', after: { label: 'Verify', prompt: '<img src=x>', workflow: { steps: ['Fix'] } } };
+    showShortcutProposal(proposal);
+    check($('shortcut-approval').open && document.activeElement === $('reject-shortcut') && !$('shortcut-preview').querySelector('img') && $('shortcut-preview').textContent.includes('Fix'), 'Shortcut approval omitted workflow details, rendered HTML, or defaulted to approval');
+    $('reject-shortcut').click();
+    showShortcutProposal({ ...proposal, before: { label: 'Original', prompt: 'Old' } });
+    showShortcutProposal({ id: 'stale' });
+    check($('shortcut-approval').open && $('shortcut-preview').textContent.includes('Original'), 'Stale cancellation hid the current approval or the previous shortcut was missing');
+    $('approve-shortcut').click();
+    showShortcutProposal(proposal);
+    showShortcutProposal({ id: proposal.id });
+    check(!$('shortcut-approval').open && JSON.stringify(answers) === JSON.stringify([['request', false], ['request', true]]), 'Shortcut approval answered the wrong request');
+    results.push('agent shortcut changes need explicit approval and display untrusted text safely');
+  }
   const connectedBeforeNetwork = state.connected;
   globalThis.dispatchEvent(new Event('offline')); globalThis.dispatchEvent(new Event('online'));
   check(diagnostics.some(entry => entry.event === 'network.offline') && diagnostics.some(entry => entry.event === 'network.online') && state.connected === connectedBeforeNetwork, 'Network diagnostics are missing or changed the connection');
@@ -857,6 +873,27 @@ async function checks(makeAndroidBridge) {
   results.push('local and SSH labels and form validation stay separate');
 
   {
+    const control = $('zcode-auto-reset'), previousOptions = state.options;
+    const saved = preferences.zcodeAutoReset, configure = api.setZCodeAutoReset;
+    let accepted = false;
+    api.setZCodeAutoReset = async (machine, enabled) => {
+      check(machine === 'access:local' && enabled, 'Wrong automatic reset target');
+      return accepted;
+    };
+    state.options = { ...previousOptions, mode: 'local', machine: 'access:local' };
+    fillSettings(state.options);
+    check(!$('zcode-auto-reset-setting').hidden && !control.checked, 'Automatic resets should default off');
+    control.checked = true; await control.onchange();
+    check(!control.checked && !control.disabled, 'Cancelled automatic resets stayed checked');
+    accepted = true; control.checked = true; await control.onchange(); fillSettings(state.options);
+    check(control.checked, 'Confirmed automatic resets were lost');
+    state.options = previousOptions; fillSettings(state.options);
+    check(!control.checked, 'Local automatic reset consent leaked to SSH');
+    preferences.zcodeAutoReset = saved; api.setZCodeAutoReset = configure; fillSettings(state.options);
+    results.push('ZCode automatic resets require confirmation and stay scoped to the current connection');
+  }
+
+  {
     const previousOptions = state.options, previousThread = state.thread, modelOptions = $('model').innerHTML, model = $('model').value;
     const permission = $('permissions').value, permissionProvider = $('permissions').dataset.provider, restoring = drafts.restoring;
     const permissionOptions = [{ value: 'workspace-write', label: 'Ask before changes' }, { value: 'danger-full-access', label: 'Full access' }];
@@ -943,6 +980,14 @@ async function checks(makeAndroidBridge) {
   const initialPins = $('threads').querySelectorAll('.pin-thread');
   check(getComputedStyle(initialPins[0]).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(initialPins[0].querySelector('svg')).fill === getComputedStyle(initialPins[0]).color, 'Pinned icon should be filled without a button background');
   check(getComputedStyle(initialPins[1]).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(initialPins[1].querySelector('svg')).fill === 'none', 'Unpinned icon should be an outline without a button background');
+  const pinBounds = initialPins[1].getBoundingClientRect();
+  const pinStyle = getComputedStyle(initialPins[1]);
+  check(pinStyle.opacity !== '0' || pinStyle.pointerEvents === 'none', 'An invisible pin still intercepts sidebar clicks');
+  if (matchMedia('(hover:hover)').matches) {
+    const row = initialPins[1].parentElement.getBoundingClientRect();
+    const edge = document.elementFromPoint(row.right - 28, row.top + 14);
+    check(pinBounds.left > row.right - 28 && edge?.closest('.thread')?.dataset.threadId === recent.id, 'The margin around the pin stole a conversation click');
+  }
   const pinTheme = document.documentElement.dataset.theme || 'system';
   for (const [theme, expected] of [['light', 'rgb(138, 107, 19)'], ['dark', 'rgb(216, 195, 127)'], ['purple', 'rgb(216, 195, 127)']]) {
     applyTheme(theme);
@@ -2089,6 +2134,37 @@ async function checks(makeAndroidBridge) {
     check(!indicator(statusA.id) && !state.unread.has(queueKey(statusA.id)) && !state.completions.has(queueKey(statusA.id)), 'Visible reply was marked unread or finished while being read');
     completeReadingTurn(statusB.id, 'reading-background'); await settle();
     check(indicator(statusB.id)?.classList.contains('completed'), 'Reading the open conversation cleared another conversation’s completion');
+    {
+      const list = $('conversation-list'), row = indicator(statusB.id).parentElement;
+      const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const pulse = () => indicator(statusB.id).getAnimations()[0];
+      row.style.marginTop = '2000px'; list.scrollTop = 0;
+      await paint();
+      check(!pulse() && recentCompletions.has(queueKey(statusB.id)), 'Offscreen completion already pulsed');
+      list.scrollTop = list.scrollHeight; await paint();
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        check(pulse()?.effect.getComputedTiming().endTime === 5000, 'Recent completion did not pulse for five seconds on first view');
+        pulse().finish();
+      }
+      check(!recentCompletions.has(queueKey(statusB.id)), 'Visible completion stayed queued for animation');
+      list.scrollTop = 0; await paint();
+      renderThreadIndicators(); list.scrollTop = list.scrollHeight; await paint();
+      check(!pulse(), 'Scrolling back replayed the completion animation');
+      list.scrollTop = 0;
+      completeReadingTurn(statusB.id, 'offscreen-finish'); await paint();
+      const now = Date.now;
+      try {
+        const later = now() + 301000;
+        Date.now = () => later;
+        list.scrollTop = list.scrollHeight; await paint();
+        check(!pulse() && !recentCompletions.has(queueKey(statusB.id)), 'A completion that expired offscreen still pulsed');
+      } finally { Date.now = now; }
+      row.style.marginTop = ''; list.scrollTop = 0;
+      handleNotification({ method: 'turn/completed', params: { threadId: statusB.id, turn: { id: 'old-finish', status: 'completed', completedAtMs: Date.now() - 301000 } } });
+      await paint();
+      check(!pulse() && !recentCompletions.has(queueKey(statusB.id)), 'A completion older than five minutes pulsed');
+      results.push('recent green completion dots pulse once on first view for five seconds and older dots stay still');
+    }
     readingFocused = false;
     completeReadingTurn(statusA.id, 'reading-unfocused'); await settle();
     check(indicator(statusA.id)?.classList.contains('completed'), 'Reply received while the app was unfocused lost its marker');
@@ -2825,6 +2901,32 @@ async function checks(makeAndroidBridge) {
   results.push('ZCode recovers removed edit drafts alongside composer drafts, leaves partial legacy turns unbound, restores exact edits, and resends attachment-only edits once');
 
   resetThread(); state.active.clear(); state.queues.clear(); state.names.clear(); state.titling.clear(); state.titleRetries.clear();
+  {
+    const thread = { id: 'agent:zcode:thread:auto-title', provider: 'zcode', cwd: '/tmp', preview: 'Native title' };
+    const prompts = [];
+    api.title = async (_id, prompt) => { prompts.push(prompt); return 'OpenRouter title'; };
+    api.rpc = async method => method === 'thread/read' ? { thread: { ...thread, preview: 'Newer synced preview' }, titlePrompt: 'Original question' } : { data: [], nextCursor: null };
+    state.threads = [thread];
+    renderThreads(); await state.titleTask;
+    check(!prompts.length, 'ZCode sent a catalog preview to OpenRouter');
+    await openThread(thread); await state.titleTask;
+    check(prompts.length === 1 && prompts[0] === 'Original question' && $('thread-title').textContent === 'OpenRouter title',
+      'Opening a ZCode chat did not replace the native title from its first prompt');
+    const queued = { ...thread, id: 'agent:zcode:thread:queued-title', name: '' };
+    state.newThreads.add(queued.id); state.owned.add(queued.id);
+    api.rpc = async () => ({ turn: { id: 'queued-input', status: 'queued' } });
+    await submitMessage({ thread: queued, machine: accessKey(), text: 'Queued draft', input: [], access: policy() });
+    await state.titleTask;
+    check(prompts.length === 1, 'ZCode sent an undelivered queued draft to OpenRouter');
+    handleNotification({ method: 'item/started', provider: 'zcode', params: { threadId: queued.id, turnId: 'queued-turn', firstPrompt: true,
+      item: { id: 'queued-message', type: 'userMessage', content: [{ type: 'text', text: 'Delivered prompt' }] } } });
+    await state.titleTask;
+    check(prompts.length === 2 && prompts[1] === 'Delivered prompt', 'ZCode did not title the delivered queued input exactly once');
+    state.owned.delete(queued.id);
+    delete api.title;
+    resetThread(); state.threads = []; state.names.clear();
+  }
+  results.push('ZCode generates a title from the opened conversation’s first prompt and skips catalog previews');
   const initialPromptText = ':red_circle: ' + 'Fix the project setup\nThen check the build and explain the changes. '.repeat(3).trim();
   const previewTitle = initialPromptText.replace(/\s+/g, ' ').slice(0, 80).replace(':red_circle:', '🔴');
   let finishTitle; let finishFirstTurn;
@@ -2893,6 +2995,33 @@ async function checks(makeAndroidBridge) {
       await state.titleTask; await settle();
     };
     try {
+      const long = { id: 'agent:zcode:thread:long', provider: 'zcode', cwd: '/tmp', preview: 'Native title', needsTitlePrompt: true };
+      const prompts = [];
+      let finishLookup;
+      api.title = async (_id, prompt) => { prompts.push(prompt); return 'Recovered ZCode title'; };
+      api.rpc = async (method, params) => method !== 'thread/read' ? { data: [], nextCursor: null }
+        : params.loadTitlePrompt ? new Promise(resolve => { finishLookup = resolve; }) : { thread: long };
+      await openThread(long);
+      check(!state.loading && finishLookup && $('thread-title').textContent === long.preview, 'A slow title lookup blocked opening or dropped the preview');
+      finishLookup({ thread: long }); await state.titleTask;
+      check(!prompts.length && retryTimers.size === 1 && !state.titling.has(long.id), 'A failed lookup sent the fallback title or skipped retry');
+      api.rpc = async () => ({ thread: { ...long, needsTitlePrompt: false, preview: 'Newer synced preview' }, titlePrompt: 'First long prompt' });
+      await advanceRetry();
+      check(prompts.length === 1 && prompts[0] === 'First long prompt' && !state.titleRetries.has(long.id), 'Automatic retry did not recover the original prompt');
+      const imageOnly = { id: 'agent:zcode:thread:image-only', needsTitlePrompt: true };
+      const syncedImage = { thread: { id: imageOnly.id, cwd: '/tmp', preview: 'Newer synced preview', updatedAt: 101 }, titlePrompt: '' };
+      api.rpc = async method => method === 'thread/read' ? syncedImage : { data: [], nextCursor: null };
+      await openThread({ ...imageOnly, cwd: '/tmp', updatedAt: 100 }); await state.titleTask;
+      check(prompts.length === 1 && $('thread-title').textContent === syncedImage.thread.preview, 'A synced preview replaced the empty title prompt or disappeared from the header');
+      requestTitle(imageOnly); await state.titleTask;
+      check(prompts.length === 1 && !retryTimers.size && !threadErrors.has(imageOnly.id), 'An image-only opening triggered a title request, retry or error');
+      api.rpc = async () => ({ thread: imageOnly });
+      requestTitle(imageOnly); await state.titleTask;
+      api.rpc = async () => syncedImage;
+      await advanceRetry();
+      check(prompts.length === 1 && !state.titleRetries.has(imageOnly.id) && !retryTimers.size, 'Image-only recovery kept a failed title lookup pending');
+      resetThread();
+
       const titleCalls = []; const diagnosticStart = diagnostics.length;
       const broken = { id: 'title-network-failure', preview: 'PRIVATE_TITLE_PROMPT' };
       api.title = async id => {
@@ -3179,6 +3308,24 @@ async function checks(makeAndroidBridge) {
       failBeforeResponse = true;
       $('prompt').value = 'Replacement that fails early'; await send();
       check(interrupts === 2 && sends.length === expected.length + 2 && savedQueues.get(key)?.paused && savedQueues.get(key).messages.length === 1, 'A failed replacement turn re-enabled the queue after its late acknowledgment');
+
+      failBeforeResponse = false;
+      $('prompt').value = 'Continue after failure'; await send(); await settle();
+      check(sends.at(-1) === 'Continue after failure' && savedQueues.get(key)?.paused === false, 'A manual recovery did not resume the failed queue');
+      complete('resumed-turn-' + sends.length, 'completed'); await settle();
+      check(sends.at(-1) === 'Wait if the replacement fails' && !savedQueues.has(key), 'The recovered queue did not send its waiting draft');
+
+      $('prompt').value = 'After shortcut recovery'; await send();
+      const failedTurn = 'resumed-turn-' + sends.length;
+      handleNotification({ method: 'error', params: { threadId: thread.id, turnId: failedTurn, message: 'Temporary failure', willRetry: false } });
+      complete(failedTurn, 'failed'); await settle();
+      await runShortcut({ prompt: 'Continue', mode: 'send' }); await settle();
+      const paused = state.queues.get(key);
+      check(paused.paused && paused.messages.length === 2, 'Agent error prematurely released a waiting draft');
+      await retryQueue(paused, paused.messages[1]); await settle();
+      check(sends.at(-1) === 'Continue' && paused.messages.length === 1, 'Retry did not send the selected recovery shortcut first');
+      complete('resumed-turn-' + sends.length, 'completed'); await settle();
+      check(sends.at(-1) === 'After shortcut recovery' && !savedQueues.has(key), 'Successful shortcut recovery left the previous message paused');
     } finally {
       api.rpc = previousRpc; state.queues.delete(key); savedQueues.delete(key); state.active.delete(thread.id); $('error').hidden = true;
     }
@@ -3276,7 +3423,7 @@ async function checks(makeAndroidBridge) {
       disconnect(); pendingSend(Object.assign(new Error('Disconnected before dispatch'), { requestNotSent: true }));
       await settle();
       check(!queue.paused && queue.messages.length === 1 && !savedQueues.get(queue.key)?.paused, 'An unsent follow-up was paused on disconnect');
-      check(queue.mobileAwaitedTurn === lastTurn.id, 'Losing a bridge slot erased the turn to recheck on the next reconnect');
+      check(queue.awaitedTurn === lastTurn.id, 'Losing a bridge slot erased the turn to recheck on the next reconnect');
       api.rpc = autosendRpc;
       await connect(options); await settle();
       check(autosent === 2 && !queue.messages.length, 'The unsent follow-up did not resume exactly once');
@@ -3299,7 +3446,7 @@ async function checks(makeAndroidBridge) {
       await connect(options); await settle();
       check(!pendingSend && queue.paused, 'Reconnect sent a follow-up after its preceding turn failed');
 
-      delete queue.mobileAwaitedTurn;
+      delete queue.awaitedTurn;
       queue.paused = false;
       let bridgeSignal;
       const waitForBridgeSlot = (method, params, context) => {
@@ -3316,7 +3463,7 @@ async function checks(makeAndroidBridge) {
       await queued;
       check(queue.paused && queue.messages.length === 1 && !state.dispatching.has(queue.key), 'Pausing an unsent message lost its draft or kept its dispatch lock');
 
-      queue.paused = false; queue.mobileAwaitedTurn = 'before-stale-read';
+      queue.paused = false; queue.awaitedTurn = 'before-stale-read';
       const historyReplies = [];
       let resumed = 0;
       api.rpc = (method, params) => {
@@ -3379,7 +3526,7 @@ async function checks(makeAndroidBridge) {
         const missedStatus = scenario === 'interrupted' ? 'interrupted' : 'completed';
         if (scenario === 'no previous turn ID') observedTurns.delete(queueKey(thread.id));
         else observedTurns.set(queueKey(thread.id), baseline.id);
-        queue.paused = false; delete queue.mobileAwaitedTurn;
+        queue.paused = false; delete queue.awaitedTurn;
         handleNotification({ method: 'thread/status/changed', params: { threadId: thread.id, status: { type: 'active' } } });
         disconnect();
         const latest = { id: 'later-' + scenario, status: 'completed', items: [] };
@@ -4227,6 +4374,26 @@ async function checks(makeAndroidBridge) {
   const creditSection = $('usage-details').querySelector('.usage-credits');
   check(creditSection?.querySelector('h3').textContent === 'Early resets · 3 available' && creditSection.querySelectorAll('time').length === 2 && creditSection.querySelector('time').dateTime === new Date(quotaReset * 1000).toISOString(), 'Available early resets or sorted expiry dates were not shown');
   check(!creditSection.textContent.includes('Used reset') && !creditSection.textContent.includes('Expired reset') && creditSection.textContent.includes('Some expiry dates unavailable.'), 'Unavailable credits were offered or a capped list hid missing expiry details');
+  {
+    const requests = [], choice = Promise.withResolvers();
+    api.useUsageReset = selection => { requests.push(selection); return choice.promise; };
+    renderUsage();
+    const buttons = () => [...$('usage-details').querySelectorAll('.usage-credits button')];
+    check(buttons().length === 2 && !requests.length, 'Opening Usage spent a reset or offered an expired one');
+    const use = buttons()[0].onclick;
+    const pending = use();
+    await use();
+    check(requests.length === 1 && requests[0].creditId === 'earlier-reset' && requests[0].provider === 'codex'
+      && requests[0].machine === 'access:local' && buttons().every(button => button.disabled), 'Double click or rerender allowed a second reset');
+    choice.resolve('cancelled'); await pending;
+    check(buttons().length === 2 && !buttons()[0].disabled, 'Cancelling lost a reset');
+    api.useUsageReset = async () => 'reset';
+    usageSnapshot.rateLimitResetCredits = { availableCount: 0, credits: [] };
+    await buttons()[1].onclick();
+    check(!buttons().length && $('usage-details').textContent.includes('Reset applied.'), 'Usage did not refresh after a confirmed reset');
+    delete api.useUsageReset;
+    results.push('reset buttons target one unexpired credit, block double clicks and refresh after confirmation');
+  }
   $('close-usage').click();
   usageSnapshot.rateLimitResetCredits = { availableCount: 1, credits: null };
   await refreshUsage();
@@ -4377,6 +4544,14 @@ async function checks(makeAndroidBridge) {
     check(planRows[1]?.textContent.includes('Weekly reset') && planRows[1].querySelector('time')?.dateTime === new Date(weekly.resetsAt * 1000).toISOString() && planRows[2]?.textContent.includes('Plan ends') && planRows[2].querySelector('time')?.dateTime === new Date(expiresAt * 1000).toISOString(), 'ZCode weekly reset or plan end was missing from usage details');
     finishFirst({ rateLimits: { primary: { usedPercent: 99 } } }); await settle();
     check(usagePercent(1) === '88%' && usagePercent(2) === '63%', 'A previous ZCode model overwrote usage for the current model');
+    account.rateLimitResetCredits = { availableCount: 2, credits: [{ id: 'week', status: 'available', title: 'Weekly reset', count: 2, expiresAt }] };
+    let selection;
+    api.useUsageReset = async value => { selection = value; return 'cancelled'; };
+    await $('usage-meter').onclick();
+    check(requests.at(-1).params.excludeResetCreditDetails === false && $('usage-details').textContent.includes('Weekly reset × 2'), 'ZCode reset cards missing from the open Usage panel');
+    await $('usage-details').querySelector('.usage-credits button').onclick();
+    check(selection.provider === 'zcode' && selection.model === second && selection.creditId === 'week', 'ZCode reset did not target the selected plan');
+    $('close-usage').click(); delete api.useUsageReset; delete account.rateLimitResetCredits;
     account.rateLimits.secondary = null;
     await refreshUsage();
     check(usageRows().length === 2 && usagePercent(1) === '63%' && !$('usage-details').textContent.includes('Weekly reset'), 'Unavailable weekly quota was presented as reported');
@@ -4741,7 +4916,8 @@ async function checks(makeAndroidBridge) {
   const archiveRpc = async (method, params) => {
     archiveCalls.push({ method, params });
     if (method === 'thread/archive') { archived.add(params.threadId); return {}; }
-    if (method === 'thread/list') return { data: [archiveA, archiveB, archiveC].filter(thread => !archived.has(thread.id)), nextCursor: null };
+    if (method === 'thread/unarchive') { archived.delete(params.threadId); return {}; }
+    if (method === 'thread/list') return { data: [archiveA, archiveB, archiveC].filter(thread => archived.has(thread.id) === Boolean(params.archived)), nextCursor: null };
     if (method === 'thread/read') return { thread: [archiveA, archiveB, archiveC].find(thread => thread.id === params.threadId) };
     return { data: [], nextCursor: null };
   };
@@ -4755,8 +4931,19 @@ async function checks(makeAndroidBridge) {
   check(archived.has(archiveA.id) && archiveCalls.some(call => call.method === 'thread/archive' && call.params.threadId === archiveA.id), 'Archive did not target the context-menu conversation through the native API');
   check(!state.threads.some(thread => thread.id === archiveA.id) && !state.pinnedIds.has(archiveA.id) && !state.pinnedThreads.has(archiveA.id) && !state.unread.has(queueKey(archiveA.id)) && !state.completions.has(queueKey(archiveA.id)), 'Archived conversation retained a row, pin, or unread marker');
   check(state.thread.id === archiveB.id && $('prompt').value === 'Keep my draft', 'Archiving a background chat changed the selected conversation or draft');
+  check(!$('archive-toast').hidden, 'Archive did not offer Undo');
+  await $('undo-archive').onclick();
+  check(!archived.has(archiveA.id) && state.threads.some(row => row.id === archiveA.id) && $('prompt').value === 'Keep my draft', 'Undo did not restore the archived row or changed the draft');
+  await archiveConversation(archiveA);
   await archiveConversation(archiveB);
   check(!state.thread && !$('welcome').hidden && !state.threads.some(thread => thread.id === archiveB.id), 'Archiving the selected conversation did not return to a new chat');
+  await openArchive();
+  check($('archive-list').children.length === 2, 'Archive omitted a conversation');
+  $('archive-search').value = 'PINNED'; $('archive-search').oninput();
+  check($('archive-list').children.length === 1 && $('archive-list').textContent.includes(archiveA.name), 'Archive search did not filter titles');
+  await $('archive-list').querySelector('button').onclick();
+  check(!archived.has(archiveA.id) && archived.has(archiveB.id) && !$('archive-list').children.length, 'Restore targeted the wrong archived conversation');
+  $('archive-dialog').close(); hideArchiveUndo();
   await openThread(archiveC); setUnread(archiveC.id, true); $('prompt').value = 'Preserve on failure';
   api.rpc = async (method, params) => { if (method === 'thread/archive') throw new Error('Archive unavailable'); return archiveRpc(method, params); };
   await archiveConversation(archiveC);
@@ -4797,11 +4984,59 @@ async function checks(makeAndroidBridge) {
     state.options = priorOptions;
   }
   results.push('app-owned archiving works when the selected provider has no native archive method');
+  {
+    const savedRpc = api.rpc;
+    state.options = { mode: 'local' }; state.connected = true; resetThread();
+    setThread({ id: 'find-chat', cwd: '/tmp', name: 'Find messages' });
+    const item = { id: 'recent', type: 'agentMessage', text: 'A **literal** [x].' };
+    const old = { id: 'older', type: 'userMessage', content: [{ type: 'text', text: 'First part ' }, { type: 'text', text: 'Literal [x] again' }] };
+    renderItem(item, false, 'recent-turn');
+    state.turnCursor = 'page-two';
+    api.rpc = async (method, params) => {
+      check(method === 'thread/turns/list' && params.cursor === 'page-two', 'Find requested the wrong history');
+      return { data: [{ id: 'old-turn', items: [old] }], nextCursor: null };
+    };
+    $('prompt').value = 'Keep my draft';
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true }));
+    check(!$('find-bar').hidden && document.activeElement === $('find-text'), 'Cmd+F did not focus conversation search');
+    $('find-text').value = 'literal [x]'; runFind();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    check($('find-count').textContent === '1 of 2' && [...CSS.highlights.get('conversation-current')][0].toString() === 'literal [x]', 'Find missed split markup or older messages');
+    await $('find-next').onclick();
+    check(state.items.get(old.id)?.element.isConnected && $('find-count').textContent === '2 of 2' && $('prompt').value === 'Keep my draft' && state.turnCursor === 'page-two', 'Find missed the older match or changed the draft or timeline cursor');
+    await $('find-prev').onclick();
+    check(!pinnedMessages.context && $('find-count').textContent === '1 of 2', 'Find did not return to recent history');
+    const originalRange = [...CSS.highlights.get('conversation-match')][0];
+    const originalCurrent = CSS.highlights.get('conversation-current');
+    const reply = { id: 'live-find', type: 'agentMessage', text: 'Literal [x] then literal [x]' };
+    handleNotification({ method: 'item/completed', params: { threadId: state.thread.id, turnId: 'live-turn', item: reply } });
+    check(CSS.highlights.get('conversation-match').has(originalRange) && CSS.highlights.get('conversation-current') === originalCurrent, 'A live reply rebuilt unchanged search highlights');
+    check($('find-count').textContent === '3 of 4' && state.items.get(item.id).body.contains([...CSS.highlights.get('conversation-current')][0].startContainer), 'A completed reply displaced the selected result or did not refresh matches');
+    await $('find-prev').onclick();
+    check($('find-count').textContent === '2 of 4' && [...CSS.highlights.get('conversation-current')][0].startOffset === reply.text.lastIndexOf('literal'), 'Find selected the wrong occurrence within a reply');
+    handleNotification({ method: 'item/completed', params: { threadId: state.thread.id, turnId: 'live-turn', item: { ...reply, text: 'Replaced' } } });
+    check($('find-count').textContent === '1 of 2' && CSS.highlights.get('conversation-match').size === 1, 'Search retained replaced matches');
+    $('find-text').value = 'again'; runFind();
+    check($('find-count').textContent === '1 of 1' && [...CSS.highlights.get('conversation-current')][0].toString() === 'again', 'Cached multipart text disagreed with the rendered message');
+    const many = { term: 'x', pattern: /x/giu, results: [], count: 0 };
+    addFindMatches(many, { itemId: 'many' }, { text: 'x'.repeat(100000) });
+    check(many.count === 100000 && many.results.length === 1, 'Find allocated a result per occurrence or dropped matches');
+    $('find-text').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    check($('find-bar').hidden && !CSS.highlights.has('conversation-current'), 'Closing search retained a highlight');
+    let finish;
+    api.rpc = () => new Promise(resolve => { finish = resolve; });
+    openFind(); $('find-text').value = 'again'; runFind();
+    resetThread(); finish({ data: [{ id: 'old-turn', items: [old] }] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check($('find-bar').hidden && !state.items.has(old.id), 'A late search result crossed chats');
+    api.rpc = savedRpc;
+    results.push('conversation search highlights literal text across Markdown and unloaded history without changing drafts or leaking across chats');
+  }
 
   state.options = { mode: 'local' }; state.connected = true; resetThread();
   const scheduleThread = { id: 'scheduled-ui', cwd: '/tmp', name: 'Scheduled UI' }; setThread(scheduleThread);
   const scheduledRecords = [
-    { id: 'scheduled-pending', threadId: scheduleThread.id, status: 'pending', runAt: new Date(Date.now() + 43200000).toISOString(), prompt: '<img src=x> ' + 'Check in twelve hours. '.repeat(50) },
+    { id: 'scheduled-pending', threadId: scheduleThread.id, status: 'pending', repeatHours: 6, runAt: new Date(Date.now() + 43200000).toISOString(), prompt: '<img src=x> ' + 'Check in twelve hours. '.repeat(50) },
     { id: 'scheduled-other', threadId: 'another-chat', status: 'pending', runAt: new Date().toISOString(), prompt: 'Other chat' },
     { id: 'scheduled-uncertain', threadId: scheduleThread.id, status: 'unconfirmed', runAt: new Date().toISOString(), prompt: 'Possibly sent', error: 'Check history before rescheduling' },
     { id: 'scheduled-sent', threadId: scheduleThread.id, status: 'sent', runAt: new Date().toISOString(), prompt: 'Already delivered' }
@@ -4820,6 +5055,7 @@ async function checks(makeAndroidBridge) {
     const row = cancel.closest('.scheduled-message'), label = row.querySelector('.scheduled-copy');
     check(label.scrollWidth > label.clientWidth && container.scrollWidth === container.clientWidth && cancel.getBoundingClientRect().right <= container.getBoundingClientRect().right, 'A long scheduled message pushed its cancel button outside the visible row');
     const now = Date.now(), time = row.querySelector('time');
+    check(label.textContent.includes('Every 6 hours') && label.title.includes('Every 6 hours'), 'Recurring task omitted its cadence');
     check(time.dateTime === scheduledRecords[0].runAt && time.textContent.endsWith(' left') && row.textContent.includes('Send now'), 'The pending schedule omitted its countdown or send control');
     const tomorrow = new Date(now + 86400000);
     check(scheduledTimeLabel(now + 65 * 60000, now) === '1h 5m left' && scheduledTimeLabel(now + 1000, now) === '<1m left'
@@ -4853,22 +5089,27 @@ async function checks(makeAndroidBridge) {
     api.editLock = async (threadId, token) => { locks.push({ threadId, token }); return token ? undefined : 'schedule-lock'; };
     api.scheduledTask = async (id, token) => { check(id === task.id && token === 'schedule-lock', 'Scheduled editor read without its lock'); return structuredClone(task); };
     let savedEdit;
-    api.editScheduledTask = async (id, patch, token) => { savedEdit = { id, patch, token }; Object.assign(task, { prompt: patch.text, runAt: patch.runAt }); };
+    api.editScheduledTask = async (id, patch, token) => { savedEdit = { id, patch, token }; Object.assign(task, { prompt: patch.text, runAt: patch.runAt, repeatHours: patch.repeatHours }); };
     state.active.set(scheduleThread.id, 'scheduled-edit-running');
     await $('scheduled-messages').querySelector('[aria-label="Edit scheduled message"]').onclick();
     check($('edit-schedule-dialog').open && $('scheduled-text').value === task.prompt && $('scheduled-attachments').textContent.includes('kept-scheduled.png'), 'Scheduled editor did not open while another turn was running or hid its attachments');
+    check($('scheduled-repeat').value === '6', 'Scheduled editor lost the original cadence');
+    $('scheduled-repeat').value = '24';
     const originalTime = task.runAt;
     $('scheduled-text').value = 'Edited scheduled $cr';
     const newline = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true }); $('scheduled-text').dispatchEvent(newline);
     check(!newline.defaultPrevented && !savedEdit, 'Shift+Enter submitted the scheduled editor');
     const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }); $('scheduled-text').dispatchEvent(enter); await settle();
+    check(savedEdit?.patch.repeatHours === 24 && $('scheduled-messages').textContent.includes('Every day'), 'Editing did not update the repeat interval');
     check(enter.defaultPrevented && !$('edit-schedule-dialog').open && savedEdit?.patch.text === 'Edited scheduled $cr' && savedEdit.patch.runAt === originalTime && savedEdit.patch.skills[0]?.path === '/skills/cr/SKILL.md', 'Enter did not save the scheduled text/skills or changed its original exact send time');
     await new Promise(resolve => setTimeout(resolve, 0));
     check(locks.some(lock => lock.token === 'schedule-lock'), 'Closing the scheduled editor kept delivery locked');
     await openScheduledEdit(task);
     const nextTime = new Date(Date.now() + 86400000); nextTime.setMinutes(nextTime.getMinutes() - nextTime.getTimezoneOffset());
+    $('scheduled-repeat').value = '0';
     $('scheduled-time').value = nextTime.toISOString().slice(0, 16);
     await $('edit-schedule-form').onsubmit({ preventDefault() {} });
+    check(savedEdit.patch.repeatHours === 0 && !$('scheduled-messages').textContent.includes('Every day'), 'A recurring task could not be converted to a one-time send');
     check(savedEdit.patch.runAt === new Date($('scheduled-time').value).toISOString() && task.runAt !== originalTime, 'Changing a scheduled send time did not save the local date correctly');
     await new Promise(resolve => setTimeout(resolve, 0));
     const previousSkillRpc = api.rpc;
@@ -4952,18 +5193,26 @@ async function checks(makeAndroidBridge) {
   state.owned.clear(); state.active.clear(); state.queues.clear(); state.threads = [scheduleThread]; setThread(scheduleThread);
   $('model').replaceChildren(new Option('Scheduled model', 'scheduled-model')); $('model').value = 'scheduled-model';
   $('permissions').value = 'read-only';
-  $('send-time').value = '24'; $('prompt').value = 'Send tomorrow';
+  check($('send-repeat').hidden, 'A normal message exposed the repeat selector');
+  $('send-time').value = '24'; $('send-time').dispatchEvent(new Event('change', { bubbles: true }));
+  check(!$('send-repeat').hidden && $('send-repeat').value === '0', 'The repeat selector did not default to a one-time send');
+  $('send-repeat').value = '168'; $('send-repeat').dispatchEvent(new Event('change', { bubbles: true }));
+  $('prompt').value = 'Send tomorrow';
   state.images = [{ name: 'later.png', url: imagePng, size: 1 }];
   await send();
   check(scheduledSends.length === 1 && scheduledSends[0].hours === 24 && scheduledSends[0].message.input.some(part => part.type === 'image') && scheduledSends[0].message.turnSettings.model === 'scheduled-model' && !scheduledCalls.length, 'Scheduled Send dispatched immediately, claimed a writer, or dropped attachments/settings');
+  check(scheduledSends[0].message.repeatHours === 168 && $('send-repeat').hidden && $('send-repeat').value === '0', 'Sending did not apply and clear the selected recurrence');
   check(!$('prompt').value && !state.images.length && $('send-time').value === '0', 'Scheduling did not clear the saved draft and restore Now');
   api.scheduleMessage = async () => { throw new Error('Schedule write failed'); };
-  $('send-time').value = '168'; $('prompt').value = 'Keep this scheduled draft';
+  setSendTime(168, 3); $('prompt').value = 'Keep this scheduled draft';
   await send();
-  check($('prompt').value === 'Keep this scheduled draft' && $('send-time').value === '168' && scheduledSends.length === 1, 'Failed scheduling lost the draft or selected time');
+  check($('prompt').value === 'Keep this scheduled draft' && $('send-time').value === '168' && $('send-repeat').value === '3' && scheduledSends.length === 1, 'Failed scheduling lost the draft or selected time');
   state.owned.add(scheduleThread.id); state.active.set(scheduleThread.id, 'busy-schedule-chat'); updateBusy();
   check($('send').textContent === '↑' && $('send').getAttribute('aria-label') === 'Send message' && !$('send').classList.contains('queue-send'), 'Send changed into a Queue button while working');
-  $('send-time').value = '0'; $('prompt').value = 'Send after this turn'; await send();
+  $('send-time').value = '0'; $('send-time').dispatchEvent(new Event('change', { bubbles: true }));
+  check($('send-repeat').hidden && $('send-repeat').value === '0', 'Now did not reset the recurring schedule');
+  $('prompt').value = 'Send after this turn'; await send();
+  results.push('scheduled prompts allow a different repeat interval, preserve it through failed saves, and reset it after scheduling or choosing Now');
   check(state.queues.get(queueKey(scheduleThread.id))?.messages[0].text === 'Send after this turn' && !scheduledCalls.length, 'Now stopped preserving ordinary follow-up queue behavior');
   $('prompt').value = ''; $('prompt').dispatchEvent(new Event('input', { bubbles: true }));
   check($('send').type === 'button' && $('send').getAttribute('aria-label') === 'Stop task' && $('send').textContent === '■', 'Empty prompt did not turn the running chat action into Stop');
@@ -4996,6 +5245,24 @@ async function checks(makeAndroidBridge) {
   $('send-time').value = '48'; $('prompt').value = 'First message in two days'; await send();
   check(scheduledCalls.map(call => call.method).join(',') === 'thread/start,thread/name/set' && scheduledSends.at(-1).message.thread.id === 'scheduled-new-chat' && scheduledSends.at(-1).hours === 48 && $('send-time').value === '0', 'A scheduled first message was sent early, lost its target, or did not persist the empty conversation');
   results.push('Send time defaults to Now, schedules without executing or claiming writers, preserves attachments/model/access, retains failed drafts, resets after scheduling, and keeps Send unchanged while busy');
+
+  {
+    resetThread();
+    const id = 'agent:zcode:thread:scheduled', prompts = [];
+    const oldModel = $('model').value;
+    $('model').add(new Option('ZCode', 'agent:zcode:model:test', false, true));
+    api.title = async (_id, prompt) => { prompts.push(prompt); return 'Delivered title'; };
+    api.rpc = async method => method === 'thread/start' ? { thread: { id, cwd: '/tmp', provider: 'zcode' } } : {};
+    $('send-time').value = '24'; $('prompt').value = 'Original scheduled draft'; await send(); await state.titleTask;
+    check(scheduledSends.at(-1).message.thread.id === id && !prompts.length, 'Scheduled ZCode draft went to OpenRouter before delivery');
+    handleNotification({ method: 'item/started', provider: 'zcode', params: { threadId: id, turnId: 'delivered', firstPrompt: true,
+      item: { id: 'delivered-message', type: 'userMessage', content: [{ type: 'text', text: 'Edited before delivery' }] } } });
+    await state.titleTask;
+    check(prompts.length === 1 && prompts[0] === 'Edited before delivery', 'ZCode did not title the delivered version of a scheduled prompt');
+    delete api.title;
+    resetThread(); $('model').querySelector('option[value="agent:zcode:model:test"]')?.remove(); $('model').value = oldModel;
+  }
+  results.push('ZCode titles scheduled messages only after delivery');
 
   const draftData = new Map(); const draftLast = new Map(); const draftWrites = [];
   const draftId = target => JSON.stringify([target.machine, target.kind, target.threadId || [target.cwd, target.projectId || null], target.itemId || null]);
@@ -5152,7 +5419,7 @@ async function checks(makeAndroidBridge) {
   await openThread(draftA);
   results.push('explicit reasoning survives reopening empty composers and newly scheduled chats; synced drafts keep their own reasoning through catalog refresh and send');
   $('model').value = 'draft-model'; $('model').dispatchEvent(new Event('change', { bubbles: true }));
-  $('effort').value = 'high'; modes.plan = true; $('permissions').value = 'read-only'; $('send-time').value = '72';
+  $('effort').value = 'high'; modes.plan = true; $('permissions').value = 'read-only'; setSendTime(72, 12);
   const rawDraft = '  Unsent A\nwith its final newline\n';
   const unrelatedDraftRow = new MutationObserver(() => {});
   unrelatedDraftRow.observe(draftRow(draftB.id), { attributes: true, childList: true, subtree: true });
@@ -5181,7 +5448,7 @@ async function checks(makeAndroidBridge) {
   check(draftRow(draftA.id).querySelector('.thread-state.draft') && !draftRow(draftB.id).querySelector('.thread-state.draft'), 'Switching chats lost a background draft marker or marked an empty prompt');
   $('prompt').value = 'Draft B'; $('prompt').dispatchEvent(new Event('input', { bubbles: true }));
   await openThread(draftA);
-  check($('prompt').value === rawDraft && state.images[0]?.url === imagePng && $('send-time').value === '72' && $('model').value === 'draft-model' && $('effort').value === 'high' && modes.plan, 'Chat switching lost draft text, images, schedule, model or Plan mode');
+  check($('prompt').value === rawDraft && state.images[0]?.url === imagePng && $('send-time').value === '72' && $('send-repeat').value === '12' && $('model').value === 'draft-model' && $('effort').value === 'high' && modes.plan, 'Chat switching lost draft text, images, schedule, model or Plan mode');
   drafts.suspended = true; drafts.target = null; drafts.snapshot = null; state.thread = null; state.images = []; $('prompt').value = ''; drafts.suspended = false;
   const beforeDraftRestart = draftNativeCalls.length;
   await restoreLastDraft();
@@ -5222,7 +5489,7 @@ async function checks(makeAndroidBridge) {
     api.settleDraft = (target, turnId, action) => {
       const saved = held.get(turnId);
       if (action === 'queue' || action === 'restore' && api.draft(target)) return saved;
-      if (action === 'restore') api.saveDraft(target, saved);
+      if (action === 'restore') api.saveDraft(target, { ...saved, recoveredTurnId: turnId });
       held.delete(turnId);
     };
     return held;
@@ -5254,6 +5521,57 @@ async function checks(makeAndroidBridge) {
     check(!notice.checkVisibility(), 'The interruption notice remained visible after resending');
     finish();
     check(!api.draft(target) && !held.size && !$('prompt').value, 'Already recorded prompt returned after stopping');
+    {
+      const sendRpc = api.rpc;
+      const text = 'Interrupted before recording';
+      const start = async id => {
+        turn = { id, status: 'inProgress', items: [] };
+        $('prompt').value = text;
+        await send();
+        return [...state.items.values()].find(row => row.turnId === id && row.item.type === 'userMessage');
+      };
+      const stopped = await start('edit-after-stop');
+      finish(); await settle();
+      check($('prompt').value === text && openMessageEdit(stopped) && $('edited-message').value === text && !$('prompt').value,
+        'Editing the interrupted prompt left a duplicate in the composer');
+      await dismissMessageEdit();
+      check($('prompt').value === text && !held.size, 'Cancel lost the interrupted prompt');
+      const running = await start('edit-before-stop');
+      check(openMessageEdit(running), 'Could not open an unrecorded send for editing');
+      finish(); await settle();
+      check(!$('prompt').value && held.has(turn.id), 'Stopping during an edit duplicated the prompt');
+      $('prompt').value = text;
+      saveComposerDraft();
+      let resent;
+      api.rpc = (method, params) => {
+        if (method === 'thread/revert') return { thread: newDraftThread };
+        if (method === 'turn/start') resent = params.input[0].text;
+        return draftRpc(method, params);
+      };
+      await resendMessage(state.messageEdit, 'Corrected text');
+      check(resent === 'Corrected text' && !held.size && !state.messageEdit && $('prompt').value === text && api.draft(target)?.text === text
+        && !state.queues.get(queueKey(threadId))?.messages.length, 'Resending lost a separate identical draft or queued the interrupted original');
+      api.rpc = sendRpc;
+      const active = await start('edit-stop-and-resend');
+      check(openMessageEdit(active), 'Could not edit before Stop & resend');
+      const stopping = Promise.withResolvers();
+      api.rpc = async (method, params) => {
+        if (method === 'turn/interrupt') { stopping.resolve(); return {}; }
+        if (method === 'thread/revert') return { thread: newDraftThread };
+        if (method === 'turn/start') resent = params.input[0].text;
+        return draftRpc(method, params);
+      };
+      const sending = resendMessage(state.messageEdit, 'Background correction');
+      await Promise.race([stopping.promise, sending]);
+      check(composerSends.get(queueKey(threadId))?.stop, 'Stop & resend did not wait for interruption');
+      await openThread(draftB);
+      finish(); await sending;
+      check(resent === 'Background correction' && $('prompt').value === 'Draft B' && !api.draft(target) && !held.size
+        && !state.queues.get(queueKey(threadId))?.messages.length, 'Switching conversations during Stop & resend restored the replaced prompt');
+      await openThread(newDraftThread);
+      api.rpc = sendRpc;
+      results.push('editing an interrupted send keeps only one copy and preserves independent drafts');
+    }
     {
       const agentsBefore = state.options.agents;
       const skill = { name: 'cr', path: '/old/cr/SKILL.md' };
@@ -5669,6 +5987,10 @@ async function checks(makeAndroidBridge) {
     };
     await send();
     check($('prompt').value === 'Newer draft' && api.draft(target)?.text === 'Newer draft', 'Early stop lost the prompt');
+    const earlyRecord = [...state.items.values()].find(row => row.turnId === turn.id && row.item.type === 'userMessage');
+    check(openMessageEdit(earlyRecord) && !$('prompt').value, 'An early stop duplicated the prompt when editing');
+    await dismissMessageEdit();
+    check($('prompt').value === 'Newer draft', 'Cancel after an early stop lost the prompt');
     api.rpc = draftRpc;
     await send();
     api.consumeDraft = consume; delete api.settleDraft;
@@ -5932,6 +6254,37 @@ async function checks(makeAndroidBridge) {
   check($('shortcut-save-status').hidden, 'Saving the order left its queued notice visible');
   check(shortcutRow.lastElementChild.textContent === 'Fix' && (await api.preferences()).shortcuts[1].mode === 'fill', 'Dragging after another shortcut did not preserve its behavior and save its order');
   check($('prompt').value === beforeSorting && pendingShortcutReads === callsBeforeSorting, 'Dragging a shortcut ran it or changed the prompt');
+  {
+    const original = promptShortcuts(), save = api.savePreferences;
+    let exported, imported, revision;
+    api.exportShortcuts = async selected => { exported = selected; return false; };
+    api.importShortcuts = async () => imported;
+    $('open-settings').click();
+    check($('settings-dialog').open && $('settings-dialog').contains($('share-shortcuts')) && !$('share-shortcuts').hidden, 'Desktop shortcut sharing is missing from Settings');
+    $('share-shortcuts').click();
+    const confirm = $('share-confirm'), all = $('share-all'), list = $('share-list');
+    check(confirm.disabled && list.children.length === 2, 'Export should start with no shortcuts selected');
+    all.click(); await confirm.onclick();
+    check(exported.length === 2 && $('share-dialog').open, 'Select all or canceled export lost the selection');
+    list.querySelector('input').click(); await confirm.onclick();
+    check(all.indeterminate && exported.length === 1 && exported[0].mode === 'fill', 'Export ignored the chosen subset');
+    await $('import-shortcuts').onclick();
+    check(all.indeterminate && list.children.length === 2, 'Canceling the file picker changed the export selection');
+    imported = [{ id: 'new', label: '<test>', prompt: 'Check', mode: 'fill', workflow: { steps: ['Fix'], condition: 'Clean', maxIterations: 2 } }, original[0]];
+    await $('import-shortcuts').onclick();
+    check(list.textContent.includes('<test>') && list.textContent.includes('Fix') && all.checked && promptShortcuts().length === 2, 'Import did not preview the workflow safely before saving');
+    list.lastElementChild.querySelector('input').click();
+    api.savePreferences = async (_, expected) => { revision = expected; throw new Error('Shortcuts changed'); };
+    await confirm.onclick();
+    check(revision === original && $('share-dialog').open && !$('share-error').hidden && promptShortcuts().length === 2, 'A failed import dropped the preview or overwrote newer shortcuts');
+    api.savePreferences = save;
+    await confirm.onclick();
+    check(!$('share-dialog').open && promptShortcuts().length === 3 && promptShortcuts()[2].workflow.steps[0] === 'Fix' && pendingShortcutReads === callsBeforeSorting && $('prompt').value === beforeSorting, 'Import replaced existing shortcuts, ran a workflow or changed the draft');
+    check($('settings-dialog').open, 'Import closed Settings');
+    $('settings-done').click();
+    await savePreferences({ shortcuts: original }, promptShortcuts());
+    results.push('selective shortcut export, import preview, cancel and concurrent save protection');
+  }
   const beforeFill = $('prompt').value + ' \t'; const beforeFillCalls = pendingShortcutReads;
   $('prompt').value = beforeFill;
   await $('shortcut-buttons').lastElementChild.onclick();
@@ -6153,6 +6506,136 @@ async function checks(makeAndroidBridge) {
     await retry.onclick(); await settle();
     check(!paused.messages.length && calls.at(-1).input[0].text === 'Keep this follow-up', 'Retry lost the queued follow-up');
     complete('workflow-turn-' + calls.length, 'Done'); await settle();
+    {
+      const order = [], key = queueKey(id), decision = Promise.withResolvers();
+      let skillQuery, previousReply;
+      api.rpc = async (method, params, context) => {
+        if (method === 'skills/list') {
+          skillQuery = { params, context };
+          return { data: [{ skills: [{ name: 'cr', path: '/skills/cr/SKILL.md' }] }] };
+        }
+        if (method === 'thread/turns/list') return { data: [] };
+        if (method !== 'turn/start') return { data: [] };
+        order.push(params);
+        return { turn: { id: 'fifo-' + order.length, status: 'inProgress' } };
+      };
+      api.workflowVerdict = async (_, reply, options) => {
+        if (options.previous) { previousReply = reply; return 'CHECK'; }
+        return reply === 'Bug' ? decision.promise : 'DONE';
+      };
+      state.active.set(id, 'fifo-busy');
+      $('prompt').value = 'Preserve this draft';
+      const before = runShortcut({ prompt: 'First' });
+      const queued = runShortcut({ ...flow, workflow: { ...flow.workflow, usePreviousReply: true, previousReplyPrompt: 'Start with steps?' } });
+      await Promise.all([before, queued]);
+      check(!shortcutRow.lastElementChild.disabled && !workflows.size && !order.length && savedQueues.get(key)?.messages[1]?.workflowShortcut?.label === flow.label, 'Workflow skipped a pending shortcut or was disabled behind a message');
+      const row = $('queued-messages').lastElementChild;
+      check(row.textContent.includes(flow.label) && !row.textContent.includes('Steer') && !row.textContent.includes('Edit') && row.querySelector('.queue-drag-handle').draggable, 'Queued workflow lost its label, allowed plain text actions or could not be reordered');
+      await runShortcut({ prompt: 'Last' });
+      check($('prompt').value === 'Preserve this draft', 'Queueing a workflow changed the composer');
+      complete('fifo-busy', 'Ready'); await settle();
+      check(order.length === 1 && order[0].input[0].text === 'First' && !workflows.size, 'Workflow ran ahead of the queued message');
+      setThread({ id: 'agent:zcode:thread:other', cwd: '/other', name: 'Other chat' });
+      complete('fifo-1', 'First result'); await settle();
+      check(previousReply === 'First result' && order.length === 2 && order[1].input[1]?.name === 'cr' && skillQuery.params.cwds[0] === shortcutThread.cwd && skillQuery.context.provider === 'codex', 'Background workflow used the wrong reply, provider or skill');
+      complete('fifo-2', 'Bug'); await settle();
+      check(order.length === 2 && workflows.has(id), 'A queued follow-up bypassed workflow evaluation');
+      decision.resolve('CONTINUE'); await settle();
+      for (const [index, text] of [[3, 'Fixed'], [4, 'Passed'], [5, 'Clean'], [6, 'Finished']]) { complete('fifo-' + index, text); await settle(); }
+      check(order.map(params => params.input[0].text).join('|') === ['First', flow.prompt, 'Fix', 'Run tests', flow.prompt, 'Last'].join('|') &&
+        order.every(params => params.threadId === id) && !workflows.size && !savedQueues.has(key), 'Workflow and follow-ups ran out of order, twice, or in another chat');
+      setThread(shortcutThread);
+      state.active.set(id, 'fifo-interrupted');
+      await runShortcut({ prompt: 'Before pause' });
+      await shortcutRow.lastElementChild.onclick();
+      complete('fifo-interrupted', '', 'interrupted'); await settle();
+      check(state.queues.get(key).paused && state.queues.get(key).messages.length === 2 && order.length === 6, 'An interruption started or discarded a queued workflow');
+      await $('queued-messages').lastElementChild.querySelector('[aria-label="Remove queued message"]').onclick();
+      check(savedQueues.get(key)?.messages.length === 1 && !savedQueues.get(key).messages[0].workflowShortcut, 'Removing a queued workflow removed the earlier message');
+      await $('queued-messages').firstElementChild.querySelector('[aria-label="Remove queued message"]').onclick();
+      const nativeQueue = items => handleNotification({ method: 'provider/queue/updated', params: { threadId: id, queue: { items, autoDrain: true } } });
+      nativeQueue([{ queueItemId: 'native', text: 'Native first' }]);
+      await runShortcut(plainFlow); await settle();
+      check(!workflows.size && order.length === 6 && $('queued-messages').firstElementChild.textContent.includes('Native first'), 'Workflow bypassed the native queue');
+      nativeQueue([]); await settle();
+      check(workflows.has(id) && order.length === 7 && !savedQueues.has(key), 'Draining the native queue did not start the workflow exactly once');
+      complete('fifo-7', 'Clean'); await settle();
+      state.active.set(id, 'before-failed-workflow');
+      await runShortcut({ prompt: 'Before failure' });
+      await runShortcut(plainFlow);
+      await runShortcut({ prompt: 'After failure' });
+      complete('before-failed-workflow', 'Ready'); await settle();
+      const workingRpc = api.rpc;
+      api.rpc = async method => { throw new Error('Workflow failed before acceptance'); };
+      complete('fifo-8', 'Done'); await settle();
+      const failedQueue = state.queues.get(key);
+      check(failedQueue.paused && failedQueue.messages.length === 2 && failedQueue.messages[0].workflowShortcut && !workflows.size, 'Rejected first step lost the workflow or sent later messages');
+      api.rpc = workingRpc; dismissError();
+      const resume = retryQueue(failedQueue); await settle();
+      check(order.length === 9 && order[8].input[0].text === plainFlow.prompt && workflows.has(id), 'Retry sent a workflow as plain text');
+      const nextRetry = queueRows.get(failedQueue.messages[0]).retry;
+      check(nextRetry.disabled, 'Another retry was offered during a paused workflow retry');
+      await retryQueue(failedQueue);
+      check(!failedQueue.retry, 'A second retry was stranded behind the running workflow');
+      complete('fifo-9', 'Clean'); await resume; await settle();
+      check(!nextRetry.disabled, 'Retry did not become available after the workflow finished');
+      check(!workflows.size && failedQueue.paused && failedQueue.messages.length === 1 && order.length === 9, 'Retry bypassed the paused queue');
+      await $('queued-messages').firstElementChild.querySelector('[aria-label="Remove queued message"]').onclick();
+      results.push('queued workflows preserve shortcut order, workspace, skills and drafts, wait for verdicts and respect interruptions');
+      const pending = Promise.withResolvers();
+      composerSends.set(key, { ready: pending.promise });
+      const waitingWorkflow = runShortcut(plainFlow);
+      await settle();
+      state.selection++;
+      setThread({ id: 'workflow-other', name: 'Other chat', cwd: '/other' });
+      state.active.set(id, 'original-send');
+      composerSends.delete(key); pending.resolve(); await waitingWorkflow;
+      check(savedQueues.get(key)?.messages[0]?.workflowShortcut && !savedQueues.has(queueKey('workflow-other')), 'Navigation lost or redirected a workflow waiting for send readiness');
+      complete('original-send', 'Ready'); await settle();
+      check(order.length === 10 && order[9].threadId === id && state.thread.id === 'workflow-other', 'Background workflow did not start in its original conversation');
+      complete('fifo-10', 'Clean'); await settle();
+      setThread(shortcutThread);
+      const originalAccess = $('permissions').value, storedAccess = localStorage.getItem(accessKey());
+      $('permissions').value = 'danger-full-access';
+      state.active.set(id, 'permission-change');
+      await runShortcut({ prompt: 'Regular message' });
+      await runShortcut(plainFlow);
+      $('permissions').value = 'read-only'; $('permissions').onchange(); await settle();
+      complete('permission-change', 'Ready'); await settle();
+      check(savedQueues.get(key)?.paused && order.length === 10, 'Permission change left a queued workflow runnable');
+      await retryQueue(state.queues.get(key)); await settle();
+      check(order[10]?.input[0].text === 'Regular message' && order[10].sandboxPolicy.type === 'readOnly' && order[10].approvalPolicy === 'on-request', 'Regular retry reused full access');
+      complete('fifo-11', 'Done'); await settle();
+      const retryRestricted = retryQueue(state.queues.get(key)); await settle();
+      check(order[11]?.sandboxPolicy.type === 'readOnly' && order[11].approvalPolicy === 'on-request', 'Retry reused the previous full-access policy');
+      complete('fifo-12', 'Clean'); await retryRestricted; await settle();
+      const delayed = Promise.withResolvers();
+      composerSends.set(key, { ready: delayed.promise });
+      const changing = runShortcut(plainFlow);
+      $('permissions').value = originalAccess; $('permissions').onchange();
+      composerSends.delete(key); delayed.resolve(); await changing; await settle();
+      check(savedQueues.get(key)?.paused && order.length === 12, 'A pending workflow missed a permission change before enqueue');
+      await $('queued-messages').firstElementChild.querySelector('[aria-label="Remove queued message"]').onclick();
+      if (storedAccess === null) localStorage.removeItem(accessKey()); else localStorage.setItem(accessKey(), storedAccess);
+      results.push('workflows survive navigation during send, pause on permission changes and retry with current access');
+      for (const navigate of [false, true]) {
+        const lookup = Promise.withResolvers();
+        api.rpc = (method, ...args) => method === 'skills/list' ? lookup.promise : workingRpc(method, ...args);
+        const earlier = runShortcut({ prompt: '$cr first' });
+        await settle();
+        const dependent = runShortcut(plainFlow);
+        if (navigate) {
+          state.selection++;
+          setThread({ id: 'workflow-other', name: 'Other chat', cwd: '/other' });
+          lookup.resolve({ data: [{ skills: [{ name: 'cr', path: '/skills/cr/SKILL.md' }] }] });
+        } else lookup.reject(new Error('Skill lookup failed'));
+        await Promise.all([earlier, dependent]); await settle();
+        check(savedQueues.get(key)?.paused && savedQueues.get(key).messages[0]?.workflowShortcut && !workflows.size && order.length === 12, 'A workflow ran after the prior shortcut failed or was cancelled');
+        api.rpc = workingRpc; dismissError(); setThread(shortcutThread); renderQueue();
+        await $('queued-messages').firstElementChild.querySelector('[aria-label="Remove queued message"]').onclick();
+      }
+      results.push('dependent workflows pause when a preceding skill lookup fails or navigation cancels the shortcut');
+    }
     const replies = [], pages = [];
     api.workflowVerdict = async (_, text) => { replies.push(text); return 'DONE'; };
     for (const status of ['completed', 'interrupted', 'missing']) {
@@ -7404,6 +7887,209 @@ async function checks(makeAndroidBridge) {
   }
   results.push('stopped prompts keep their editor, recover overlapping confirmation events, and preserve an active native editor during reconciliation');
   {
+    const previous = { options: state.options, connected: state.connected, rpc: api.rpc };
+    state.connected = true;
+    state.options = { mode: 'local', agents: [{ id: 'claude', connected: true, methods: ['thread/read', 'thread/turns/list', 'turn/start', 'turn/steer', 'turn/interrupt'] }] };
+    const thread = { id: 'agent:claude:thread:peer', provider: 'claude', cwd: '/tmp' };
+    const turn = { id: 'agent:claude:turn:peer', status: 'completed' };
+    const prompt = { id: 'peer-prompt', type: 'userMessage', content: [{ type: 'text', text: 'Question' }] };
+    const reply = { id: 'peer-reply', type: 'agentMessage', text: 'Answer from another computer' };
+    let reads = 0;
+    api.rpc = async method => {
+      if (method === 'thread/read') return { thread };
+      if (method === 'thread/turns/list') {
+        reads++;
+        return { data: [{ ...turn, items: [prompt, reply] }], nextCursor: null };
+      }
+      return { data: [], nextCursor: null };
+    };
+    setThread(thread);
+    applyInitialTurns({ data: [{ ...turn, status: 'inProgress', items: [prompt] }] }, thread, null);
+    state.active.set(thread.id, turn.id);
+    $('prompt').value = 'Unsent draft';
+    const completion = { provider: 'claude', method: 'turn/completed', params: { threadId: thread.id, turn, fromPeer: true } };
+    handleNotification(completion);
+    await settle();
+    handleNotification(completion);
+    handleNotification({ ...completion, params: { ...completion.params, threadId: 'agent:claude:thread:other', turn: { ...turn, id: 'other-turn' } } });
+    await settle();
+    check(reads === 1 && state.items.size === 2 && state.items.get(reply.id)?.element.checkVisibility() &&
+      $('prompt').value === 'Unsent draft' && !state.active.has(thread.id), 'Peer completion did not refresh the visible reply exactly once or disturbed the draft');
+    const readPeer = api.rpc;
+    for (const cancel of [false, true]) {
+      const lookup = Promise.withResolvers(), other = 'agent:claude:thread:lookup-' + cancel;
+      api.rpc = (method, params) => params.threadId === other ? lookup.promise : readPeer(method, params);
+      const navigating = readThreadForNavigation(other, nextThreadNavigation()).catch(() => {});
+      const before = reads;
+      turn.id = 'agent:claude:turn:lookup-' + cancel;
+      handleNotification(completion);
+      await settle();
+      check(reads === before, 'Peer refresh interrupted navigation');
+      if (cancel) nextThreadNavigation();
+      lookup.reject(new Error('Lookup failed'));
+      await navigating;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await settle();
+      check(reads === before + 1 && state.thread.id === thread.id, 'Peer refresh lost after ' + (cancel ? 'canceled' : 'failed') + ' navigation');
+    }
+    state.owned.add(thread.id);
+    $('prompt').value = '';
+    for (const fromPeer of [true, false]) {
+      const task = { id: 'agent:claude:turn:' + (fromPeer ? 'reopen' : 'owner'), status: 'inProgress', fromPeer, items: [prompt] };
+      const sends = [];
+      let historyReads = 0;
+      const complete = turn => handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn, fromPeer: turn.fromPeer } });
+      api.rpc = async (method, params) => {
+        if (method === 'thread/turns/list') { historyReads++; return { data: [{ ...task }], nextCursor: null }; }
+        if (method === 'turn/start') {
+          sends.push(params);
+          const next = { id: task.id + '-follow-' + sends.length, status: 'inProgress' };
+          if (sends.length === 1) complete({ ...next, status: 'completed' });
+          return { turn: next };
+        }
+        return readPeer(method, params);
+      };
+      await openThread(thread);
+      const message = { thread, machine: accessKey(), text: 'Follow up', images: [], input: messageInput('Follow up', []), access: policy(), mode: 'default' };
+      const queue = await enqueueMessage(message);
+      historyReads = 0;
+      if (fromPeer) {
+        task.status = 'interrupted';
+        await openThread(thread);
+        await settle();
+        check(!sends.length && queue.paused && queue.messages[0] === message, 'Reopening before the peer stop notification sent a follow-up');
+        const pause = queue.interruptionPause;
+        complete(task);
+        await settle();
+        check(pause && queue.interruptionPause === pause && !sends.length, 'Delayed peer stop prevented automatic resume after a manual send');
+        $('model').replaceChildren(new Option('Claude', 'agent:claude:model:'));
+        $('prompt').value = 'Resume';
+        await send();
+        await settle();
+        check(sends.length === 2 && sends[0].input[0].text === 'Resume' && sends[1].expectedCompletedTurnId === task.id + '-follow-1'
+          && !queue.messages.length, 'Early manual resume completion lost the Claude follow-up guard');
+      } else {
+        await enqueueMessage({ ...message, text: 'Second', input: messageInput('Second', []) });
+        task.status = 'completed';
+        complete(task);
+        await settle();
+        check(sends.length === 2 && sends[0].expectedCompletedTurnId === task.id && sends[1].expectedCompletedTurnId === task.id + '-follow-1'
+          && !queue.messages.length, 'Early Claude completion lost the next follow-up’s locked history check');
+        check(!historyReads, 'Known local Claude completions reread the full conversation');
+      }
+      state.queues.delete(queue.key);
+      state.active.delete(thread.id);
+    }
+    for (const interrupted of [false, true]) {
+      const local = { id: 'agent:claude:turn:local-' + interrupted, status: 'completed' };
+      const peer = { id: 'agent:claude:turn:peer-' + interrupted, status: 'completed' };
+      const history = [peer, local];
+      if (interrupted) history.splice(1, 0, { id: 'agent:claude:turn:stopped', status: 'interrupted' });
+      const sends = [];
+      api.rpc = async (method, params) => {
+        if (method === 'thread/turns/list') return { data: history, nextCursor: null };
+        if (method === 'turn/start') { sends.push(params); return { turn: { id: 'after-peer', status: 'inProgress' } }; }
+        return readPeer(method, params);
+      };
+      const queue = await enqueueMessage({ thread, machine: accessKey(), text: 'Next', images: [], input: messageInput('Next', []), access: policy(), mode: 'default' });
+      queue.editing = true;
+      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: local } });
+      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: peer, fromPeer: true } });
+      await settle();
+      queue.editing = false;
+      await flushQueue(thread.id);
+      check(interrupted ? !sends.length && queue.paused : sends.length === 1 && sends[0].expectedCompletedTurnId === peer.id,
+        'Claude did not recheck intervening turns after a peer took over');
+      state.queues.delete(queue.key);
+      state.active.delete(thread.id);
+    }
+    for (const [status, steering] of [['interrupted'], ['failed'], ['interrupted', true], ['completed']]) {
+      const message = { thread, machine: accessKey(), text: 'Follow up', images: [], input: [{ type: 'text', text: 'Follow up' }], access: policy(), mode: 'default' };
+      const queue = { key: queueKey(thread.id), thread, machine: accessKey(), messages: [message], paused: false };
+      state.queues.set(queue.key, queue);
+      turn.id = 'agent:claude:turn:before-' + status + (steering ? '-steering' : '');
+      const running = { ...turn, status: 'inProgress', fromPeer: !steering, items: [prompt] };
+      const newer = { id: 'agent:claude:turn:newer-' + status, status, items: [] };
+      let finished = false, refreshes = 0;
+      const sends = [];
+      api.rpc = async (method, params) => {
+        if (method === 'thread/turns/list') {
+          if (!finished) return { data: [running], nextCursor: null };
+          if (params.limit === 1) return { data: [{ ...turn, fromPeer: true }], nextCursor: null };
+          if (params.itemsView === 'full') refreshes++;
+          return { data: [newer, { ...turn, items: [prompt, reply] }], nextCursor: null };
+        }
+        if (method === 'turn/start') { sends.push(params); return { turn: { id: 'follow-up', status: 'inProgress' } }; }
+        return readPeer(method, params);
+      };
+      await openThread(thread);
+      const steer = [...$('queued-messages').querySelectorAll('button')].find(button => button.textContent === 'Steer');
+      check(canStopTurn() === Boolean(steering) && Boolean(steer) === Boolean(steering), 'Claude controls did not match the running task owner');
+      finished = true;
+      if (steering) { await steer.onclick(); await settle(); }
+      handleNotification(completion);
+      await settle();
+      check(refreshes === 1 && state.items.has(reply.id), 'Claude completion did not refresh the reply exactly once');
+      check(status === 'completed' ? sends.length === 1 && sends[0].expectedCompletedTurnId === newer.id && !queue.messages.length
+        : !sends.length && queue.paused && queue.messages[0] === message,
+        'Peer completion ignored newer ' + status + ' turn when draining the queue');
+      state.queues.delete(queue.key);
+    }
+    state.active.delete(thread.id); state.owned.delete(thread.id);
+    $('prompt').value = '';
+    resetThread(); api.rpc = previous.rpc; state.options = previous.options; state.connected = previous.connected;
+  }
+  results.push('Claude peer replies survive canceled navigation, preserve drafts and respect newer stops before sending follow-ups');
+  {
+    const saved = { options: state.options, rpc: api.rpc, models: state.models, connected: state.connected };
+    resetThread(); state.active.clear(); state.threads = []; state.connected = true;
+    state.options = { mode: 'ssh', machine: 'test:handoff', agents: ['codex','claude','zcode'].map(id => ({ id, name: id, connected: true, methods: ['thread/read','thread/resume','thread/start','thread/turns/list','turn/start'] })) };
+    const threads = Object.fromEntries(state.options.agents.map(({ id }) => [id, {
+      id: id === 'codex' ? 'original' : 'agent:' + id + ':thread:other', provider: id, cwd: '/project',
+      model: id === 'codex' ? 'gpt' : 'agent:' + id + ':model:other', name: id === 'codex' ? 'Original title' : '', status: { type: 'idle' }
+    }]));
+    state.models = Object.values(threads).map(({ model, provider }) => ({ model, provider }));
+    const calls = [], pages = { codex: [{ id: 'first', status: 'completed', items: [{ id: 'original-reply', type: 'agentMessage', text: 'Keep the new API.' }] }], claude: [], zcode: [] };
+    let failed = true;
+    api.rpc = async (method, params, { provider }) => {
+      calls.push({ method, params, provider });
+      if (method === 'thread/start' && failed) throw Error('offline');
+      if (['thread/start','thread/read','thread/resume'].includes(method)) return { thread: threads[provider] };
+      if (method === 'thread/turns/list') return { data: pages[provider], nextCursor: null };
+      if (method === 'turn/start') {
+        const turn = { id: 'turn-' + calls.length, status: 'completed', items: [{ type: 'userMessage', id: 'prompt-' + calls.length, content: params.input }] };
+        pages[provider].unshift(turn); return { turn };
+      }
+      return { data: [] };
+    };
+    try {
+      renderModels(); state.threads = [threads.codex]; await openThread(threads.codex);
+      const select = provider => { $('model').value = threads[provider].model; $('model').onchange(); };
+      select('claude');
+      check(!calls.some(row => row.method === 'thread/start') && !$('model').selectedOptions[0].disabled && selectedProvider() === 'claude', 'Choosing another agent was disabled or created a session before send');
+      $('prompt').value = 'Continue the migration'; await send();
+      check(state.thread.id === 'original' && $('prompt').value === 'Continue the migration' && !activeHandoff('original'), 'Failed handoff lost the draft or changed sessions');
+      failed = false;
+      state.queues.set(queueKey('original'), { thread: threads.codex, messages: [{ text: 'Pending' }], paused: true, interruptionPause: { turnId: 'first' } });
+      await send();
+      check(state.thread.id === 'original' && !pages.claude.length && state.queues.get(queueKey('original')).interruptionPause?.turnId === 'first' && $('prompt').value === 'Continue the migration', 'Agent switch disturbed queued work or lost the prompt');
+      state.queues.delete(queueKey('original'));
+      await send();
+      check(state.thread.id === threads.claude.id && pages.claude[0]?.items[0].content[0].text.includes('Keep the new API.'), 'Handoff lost source text or sent to the wrong agent ' + $('error-text').textContent + JSON.stringify(calls.map(row => row.method)));
+      check($('messages').textContent.includes('Keep the new API.') && !$('messages').textContent.includes('Remote Codex context') && $('thread-title').textContent === 'Original title', 'Handoff exposed metadata or dropped history/title');
+      handoffs = null;
+      select('codex'); $('prompt').value = 'Review it'; await send();
+      check(state.thread.id === 'original' && calls.some(row => row.method === 'thread/resume' && row.params.threadId === 'original') && !calls.some(row => row.method === 'thread/start' && row.provider === 'codex'), 'Switching back did not resume the original agent ' + $('error-text').textContent);
+      check($('messages').textContent.split('Keep the new API.').length === 2 && $('messages').textContent.includes('Continue the migration') && $('messages').textContent.includes('Review it') && !$('messages').textContent.includes('Remote Codex context'), 'Returning duplicated or lost handoff messages ' + $('messages').textContent.slice(0,300));
+      select('zcode'); $('prompt').value = 'Check this too'; await send();
+      check(state.thread.id === threads.zcode.id && pages.zcode[0].items[0].content[0].text.includes('Review it') && $('threads').querySelectorAll('.thread').length === 1, 'ZCode handoff failed or duplicated the sidebar row');
+    } finally {
+      localStorage.removeItem(sessionLinks().key); handoffs = null;
+      resetThread(); state.threads = []; api.rpc = saved.rpc; state.options = saved.options; state.models = saved.models; state.connected = saved.connected;
+    }
+    results.push('Model picker handoff keeps a single timeline and resumes native sessions across agents');
+  }
+  {
     const previousOptions = state.options, previousRpc = api.rpc, previousAgents = agents.available, previousModels = state.models;
     resetThread(); state.active.clear(); state.threads = []; state.connected = true;
     const codex = { id: 'codex', name: 'Codex', connected: true, defaultModel: '', methods: ['model/list', 'thread/start', 'thread/list', 'thread/read', 'thread/turns/list', 'turn/start', 'turn/interrupt', 'thread/revert'] };
@@ -8435,20 +9121,20 @@ async function checks(makeAndroidBridge) {
     saved.set(key(scheduleTarget), { text: 'Saved scheduled local', runAt: '2026-11-20T10:30' });
     await openScheduledEdit(task); $('scheduled-text').setSelectionRange(5, 5);
     check($('edit-schedule-dialog').open && $('scheduled-time').value === '2026-11-20T10:30', 'The real scheduled editor did not restore its saved date baseline');
-    saved.set(key(scheduleTarget), { text: 'Remote scheduled draft', runAt: '2026-11-21T11:45' }); await notify();
-    check($('scheduled-text').value === 'Remote scheduled draft' && $('scheduled-time').value === '2026-11-21T11:45' && document.activeElement === $('scheduled-text') && $('scheduled-text').selectionStart === 5, 'A clean scheduled editor did not update both remote text/date while preserving text focus/caret');
+    saved.set(key(scheduleTarget), { text: 'Remote scheduled draft', runAt: '2026-11-21T11:45', repeatHours: 24 }); await notify();
+    check($('scheduled-text').value === 'Remote scheduled draft' && $('scheduled-time').value === '2026-11-21T11:45' && $('scheduled-repeat').value === '24' && document.activeElement === $('scheduled-text') && $('scheduled-text').selectionStart === 5, 'A clean scheduled editor did not update both remote text/date while preserving text focus/caret');
     $('scheduled-time').value = '2026-11-22T12:50'; $('scheduled-time').dispatchEvent(new Event('input', { bubbles: true }));
-    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-21T11:45' }) && lastWrite('edit-schedule').patch.runAt === '2026-11-22T12:50', 'Editing a schedule date omitted its last read text/date precondition');
+    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-21T11:45', repeatHours: 24 }) && lastWrite('edit-schedule').patch.runAt === '2026-11-22T12:50', 'Editing a schedule date omitted its last read text/date precondition');
     $('scheduled-text').value = 'After changing the date'; $('scheduled-text').dispatchEvent(new Event('input', { bubbles: true }));
-    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-22T12:50' }), 'Scheduled text editing did not advance its baseline after saving a date change');
+    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: 'Remote scheduled draft', runAt: '2026-11-22T12:50', repeatHours: 24 }), 'Scheduled text editing did not advance its baseline after saving a date change');
     saved.delete(key(scheduleTarget)); await notify();
     check($('scheduled-text').value === task.message.text && $('scheduled-time').value === schedules.editing.time, 'Clearing a synced scheduled draft did not restore its original text and date');
     $('scheduled-text').value = 'Recreated scheduled draft'; $('scheduled-text').dispatchEvent(new Event('input', { bubbles: true }));
-    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: null, runAt: null }), 'A cleared scheduled draft did not use an empty text/date write precondition');
+    check(JSON.stringify(lastWrite('edit-schedule').expected) === JSON.stringify({ text: null, runAt: null, repeatHours: null }), 'A cleared scheduled draft did not use an empty text/date write precondition');
     const visibleScheduleTime = $('scheduled-time').value;
     saved.set(key(scheduleTarget), { text: 'Unseen remote scheduled draft before cancellation', runAt: '2026-11-30T21:15' });
     $('cancel-schedule-edit').click(); await settle();
-    check(!$('edit-schedule-dialog').open && JSON.stringify(lastClear('edit-schedule').expected) === JSON.stringify({ text: 'Recreated scheduled draft', runAt: visibleScheduleTime }), 'Cancelling a stale schedule editor omitted its visible text/date baseline');
+    check(!$('edit-schedule-dialog').open && JSON.stringify(lastClear('edit-schedule').expected) === JSON.stringify({ text: 'Recreated scheduled draft', runAt: visibleScheduleTime, repeatHours: 0 }), 'Cancelling a stale schedule editor omitted its visible text/date baseline');
     resetThread();
     for (const method of methods) { if (previousApi[method] === undefined) delete api[method]; else api[method] = previousApi[method]; }
     state.options = before.options; state.connected = before.connected; state.threads = before.threads; state.active = before.active; state.queues = before.queues; state.pinnedIds = before.pinnedIds; state.pinnedThreads = before.pinnedThreads; state.unread = before.unread; state.completions = before.completions;
@@ -8630,13 +9316,14 @@ async function checkZCodeReview() {
   api.saveQueue = async () => {};
   state.connected = true;
   const model = 'agent:zcode:model:fixture';
-  const zcode = { id: 'zcode', name: 'ZCode', connected: true, methods: ['skills/list', 'review/start', 'turn/start', 'turn/steer', 'thread/read', 'thread/turns/list', 'thread/items/read', 'thread/edit', 'queue/delete'] };
+  const zcode = { id: 'zcode', name: 'ZCode', connected: true, methods: ['skills/list', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/read', 'thread/turns/list', 'thread/items/read', 'thread/edit', 'queue/delete'] };
   state.options = { mode: 'local', machine: 'access:local', localCwd: '/tmp', agents: [zcode] };
   state.models = [{ model, provider: 'zcode', displayName: 'Test model' }];
   const thread = { id: 'agent:zcode:thread:skill-selection', provider: 'zcode', cwd: '/tmp', model };
   renderModels(); setThread(thread);
   {
-    const saved = $('permissions').value;
+    const saved = $('permissions').value, previousAccess = localStorage.getItem(accessKey());
+    localStorage.setItem(accessKey(), 'workspace-write');
     $('permissions').value = 'workspace-write';
     zcode.methods.push('thread/resume');
     const threadId = 'agent:zcode:thread:reopen', turnId = 'agent:zcode:turn:paused';
@@ -8648,7 +9335,8 @@ async function checkZCodeReview() {
         if (method === 'thread/resume') return { thread: { ...thread, id: threadId, cwd: scenario === 'moved' ? '/other' : '/tmp',
           status: { type: scenario === 'busy' ? 'active' : 'idle' } }, queuedMessageCount: Number(scenario === 'queued') };
         if (method === 'thread/turns/list') {
-          if (scenario === 'permissions') $('permissions').value = 'read-only';
+          if (scenario === 'permissions') localStorage.setItem(accessKey(), 'read-only');
+          if (scenario === 'interrupted') $('permissions').value = 'danger-full-access';
           if (scenario === 'overtaken') observedTurns.set(queueKey(threadId), 'new-turn');
           if (['partial-empty', 'interrupted'].includes(scenario) && !params.cursor) {
             return { historyEpoch: 'log', nextCursor: 'header', data: [{ id: turnId, status: 'completed', statusKnown: false, items: [{ type: 'userMessage', sourceCommandId: 'guide' }] }] };
@@ -8690,6 +9378,7 @@ async function checkZCodeReview() {
         check(!pendingContinuations.has(threadId), 'Reconnected provider retained a claimed continuation');
       } else await continueInterruptedRun(run, state.options);
       observedTurns.delete(queueKey(threadId));
+      localStorage.setItem(accessKey(), 'workspace-write');
       $('permissions').value = 'workspace-write';
       check(sent.length === Number(scenario === 'interrupted'), 'Incorrect restart continuation for ' + scenario);
     }
@@ -8711,6 +9400,8 @@ async function checkZCodeReview() {
     check(sends === 1 && !pendingContinuations.has(threadId), 'An uncertain continuation send was retried');
     state.owned.delete(threadId);
     zcode.methods.pop();
+    if (previousAccess === null) localStorage.removeItem(accessKey());
+    else localStorage.setItem(accessKey(), previousAccess);
     $('permissions').value = saved;
   }
   state.owned.add(thread.id);
@@ -8749,6 +9440,34 @@ async function checkZCodeReview() {
   finishStart({ turn: { id: 'agent:zcode:turn:late', status: 'completed' } });
   await stoppedWorkflow;
   check(!workflows.size && $('workflow-status').textContent.includes('Stopped'), 'Late ZCode reply restarted a stopped workflow');
+  $('stop-workflow').click();
+  const stops = [];
+  for (const scenario of ['corrected', 'early correction', 'stop', 'early stop', 'skipped stop', 'missing owner']) {
+    const turn = { id: 'agent:zcode:turn:' + scenario, sourceCommandId: 'agent:zcode:turn:owner', historyEpoch: 'log', status: 'inProgress' };
+    const correct = () => handleNotification({ method: 'turn/commandUpdated', provider: 'zcode',
+      params: { threadId: thread.id, turn: { ...turn, sourceCommandId: 'agent:zcode:turn:other' } } });
+    api.rpc = async (method, params) => {
+      if (method === 'turn/interrupt') { stops.push(params); return { skipped: scenario === 'skipped stop' }; }
+      if (method !== 'turn/start') return beforeWorkflow(method, params);
+      if (scenario === 'early correction') correct();
+      if (scenario === 'missing owner') delete turn.sourceCommandId;
+      if (scenario === 'early stop') await $('stop-workflow').onclick();
+      return { turn };
+    };
+    const running = runWorkflow({ label: 'Review', prompt: 'Check', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 1 } });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (scenario === 'corrected') correct();
+    if (['stop', 'skipped stop', 'missing owner'].includes(scenario)) await $('stop-workflow').onclick();
+    if (scenario === 'skipped stop' || scenario === 'missing owner') {
+      check(threadErrors.get(thread.id)?.message.includes('ZCode may still be running'), 'Unconfirmed stop was silent for ' + scenario);
+      $('dismiss-error').click();
+    }
+    check(!workflows.has(thread.id), 'Workflow waited after ' + scenario);
+    await running;
+    state.active.delete(thread.id);
+  }
+  check(stops.length === 3 && stops.every(stop => stop.turnId.endsWith('stop') && stop.expectedRun?.commandId === 'agent:zcode:turn:owner' &&
+    stop.expectedRun.historyEpoch === 'log'), 'Workflow stopped another ZCode command or lost its ownership guard');
   $('stop-workflow').click(); api.rpc = beforeWorkflow;
   check(sent?.params.input[0].text === `[$scout](<${skills[0].path}>) Check this`, 'Selecting the workspace skill lost its exact path');
   const edited = skillInputs('$scout Check again', skills, thread.cwd, [skills[0]]);

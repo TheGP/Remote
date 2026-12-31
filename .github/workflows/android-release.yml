@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published Remote Codex release tag
+        description: Published Remote release tag
         required: true
         type: string
 
@@ -78,7 +78,7 @@ jobs:
           unset ANDROID_KEYSTORE_B64
           android/gradlew -p android :app:assembleRelease "-PreleaseVersion=$RELEASE_VERSION" "-PreleaseVersionCode=$RELEASE_VERSION_CODE"
           mkdir -p android-release
-          apk="Remote-Codex-$RELEASE_VERSION-android.apk"
+          apk="Remote-$RELEASE_VERSION-android.apk"
           cp android/app/build/outputs/apk/release/app-release.apk "android-release/$apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "android-release/$apk"
           cd android-release

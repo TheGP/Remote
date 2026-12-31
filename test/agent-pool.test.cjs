@@ -42,6 +42,104 @@ function fixture(t) {
   return { pool, registry, adapters };
 }
 
+test('conversation MCP cache is invalidated for native history mutations', async t => {
+  const { pool } = fixture(t);
+  const invalidated = [];
+  await pool.connect({ mode: 'local' }, async () => ({ invalidate: (id, archived) => invalidated.push([id, archived]), close() {} }));
+  for (const method of ['thread/read', 'thread/revert', 'thread/edit', 'thread/archive']) await pool.call(method, { threadId: 'same-chat' });
+  pool.notification('sample', { method: 'thread/archived', params: { threadId: 'same-chat' } });
+  assert.deepEqual(invalidated, [['same-chat', false], ['same-chat', false], ['same-chat', true], [agentId('sample', 'thread', 'same-chat'), true]]);
+});
+
+test('conversation MCP credentials stay local and each endpoint closes when its connection ends', async t => {
+  const { pool, adapters } = fixture(t);
+  let closed = 0;
+  const open = async () => ({ token: 'private', close() { closed++; } });
+  await pool.connect({ mode: 'local' }, open);
+  assert.equal(adapters.get('codex').conversationMcp.token, 'private');
+  await pool.connect({ mode: 'ssh' }, open);
+  assert.equal(closed, 1);
+  assert.equal(adapters.get('codex').conversationMcp, undefined);
+  assert.equal(adapters.get('sample').conversationMcp, undefined);
+  pool.disconnect();
+  assert.equal(closed, 2);
+  const remote = Promise.resolve({ configPath: '/server/shortcuts.json' });
+  await pool.connect({ mode: 'ssh' }, async () => ({ ...await open(), remote }));
+  for (const adapter of adapters.values()) assert.equal(adapter.conversationMcp, remote);
+});
+
+test('SSH shortcuts register on failed startup and retry with shared backoff without restarting agents', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
+  const { createConversationMcp } = require('../conversation-mcp.cjs');
+  const { pool, adapters } = fixture(t);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shortcut-recovery-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { mode: 'ssh' };
+  const tunnels = [];
+  const first = Promise.withResolvers();
+  await pool.connect(options, () => createConversationMcp(pool, {}, home, {
+    options, confirmShortcut: () => false,
+    async openTunnel(options, tools, fail) {
+      const tunnel = { id: options.tunnelId, generation: options.generation, fail, close() { this.closed = true; } };
+      tunnels.push(tunnel);
+      if (tunnels.length === 1) await first.promise;
+      if (tunnels.length <= 2) throw new Error('Unavailable');
+      return tunnel;
+    }
+  }));
+  const command = adapters.get('codex').conversationMcp;
+  assert.equal(command.command, 'node', 'Agent startup must not wait for SSH forwarding');
+  assert.ok(command.args[1].includes(tunnels[0].id));
+  first.resolve();
+  await pool.conversationMcp.recoverRemote();
+  for (const delay of [15000, 30000]) {
+    const count = tunnels.length;
+    assert.equal(pool.conversationMcp.remoteFailed, true);
+    t.mock.timers.tick(delay - 1);
+    await pool.recover();
+    assert.equal(tunnels.length, count);
+    t.mock.timers.tick(1);
+    await Promise.all([pool.recover(), pool.recover()]);
+    await new Promise(resolve => setImmediate(resolve)); // Settle the background attempt before advancing the clock.
+    assert.equal(tunnels.length, count + 1);
+  }
+  assert.equal(pool.conversationMcp.remoteFailed, false);
+  for (const adapter of adapters.values()) {
+    assert.equal(adapter.disconnects, 0);
+    assert.equal(await adapter.conversationMcp, command);
+  }
+  tunnels[2].fail();
+  for (const adapter of adapters.values()) adapter.disconnect();
+  t.mock.timers.tick(15000);
+  await pool.recover();
+  for (const adapter of adapters.values()) assert.equal(await adapter.conversationMcp, command);
+  tunnels[2].fail();
+  assert.equal(pool.conversationMcp.remoteFailed, false);
+  assert.deepEqual(tunnels.map(t => t.generation), [1, 2, 3, 4]);
+  assert.ok(tunnels.every(t => t.id === tunnels[0].id));
+  pool.disconnect();
+  await Promise.resolve();
+  assert.ok(tunnels[3].closed);
+});
+
+test('agent recovery notifies the UI while the shortcut tunnel is still reconnecting', async t => {
+  const { pool, adapters } = fixture(t);
+  const tunnel = Promise.withResolvers(), updates = [];
+  let started = false;
+  await pool.connect({ mode: 'ssh' }, async () => ({
+    remoteRetryDue: true,
+    recoverRemote() { started = true; return tunnel.promise; },
+    close() { tunnel.resolve(); }
+  }));
+  pool.on('notification', event => { if (event.method === 'providers/updated') updates.push(event.params.reconnected); });
+  adapters.get('sample').disconnect();
+  const recovery = pool.recover();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(started);
+  assert.deepEqual(updates, [['sample']]);
+  assert.deepEqual(await recovery, { reused: true, reconnected: ['sample'] });
+});
+
 test('parallel agents share a machine while models, chats, history and turns retain their owner', async t => {
   const { pool, adapters } = fixture(t);
   await pool.connect({ mode: 'local' });
@@ -136,11 +234,19 @@ test('project pages include workspace-only providers and keep unmatched chats in
   assert.deepEqual(other.data.map(thread => thread.id), [agentId('sample', 'thread', 'outside')]);
 });
 
-test('workspace providers share catalog loads and filter project membership before paging', async t => {
-  const pool = new AgentPool(), zcode = new ZCodeConnection(), claude = new ClaudeCodeConnection();
-  pool.session = {}; zcode.ready = true; zcode.session = {}; zcode.options = { localCwd: '/tmp' };
+function claudeCatalog(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-pool-claude-'));
+  const claude = new ClaudeCodeConnection(undefined, { directory });
+  t.after(() => { claude.disconnect(); fs.rmSync(directory, { recursive: true, force: true }); });
+  fs.mkdirSync(claude.store);
   claude.ready = true; claude.session = {};
-  t.after(() => { zcode.disconnect(); claude.disconnect(); });
+  return claude;
+}
+
+test('workspace providers share catalog loads and filter project membership before paging', async t => {
+  const pool = new AgentPool(), zcode = new ZCodeConnection(), claude = claudeCatalog(t);
+  pool.session = {}; zcode.ready = true; zcode.session = {}; zcode.options = { localCwd: '/tmp' };
+  t.after(() => zcode.disconnect());
   const folders = ['/work/a', '/work/b', '/work/ambiguous', '/unmatched'];
   const rows = Array.from({ length: 300 }, (_, index) => ({ id: randomUUID(), cwd: folders[index % 4], name: 'Chat ' + index, preview: '', model: 'sonnet', createdAt: 400 - index, updatedAt: 400 - index }));
   const sessions = rows.map(row => ({ sessionId: row.id, workspace: { workspacePath: row.cwd }, updatedAt: row.updatedAt * 1000 }));
@@ -177,9 +283,8 @@ test('workspace providers share catalog loads and filter project membership befo
 });
 
 test('a workspace remap during listing refreshes the first page and expires a stale continuation', async t => {
-  const pool = new AgentPool(), claude = new ClaudeCodeConnection();
-  pool.session = {}; claude.ready = true; claude.session = {};
-  t.after(() => claude.disconnect());
+  const pool = new AgentPool(), claude = claudeCatalog(t);
+  pool.session = {};
   const rows = ['/old', '/new', '/new'].map((cwd, index) => ({ id: randomUUID(), cwd, name: cwd, preview: '', model: 'sonnet', createdAt: 100 - index, updatedAt: 100 - index }));
   for (const row of rows) claude.sessions.set(row.id, row);
   let firstStarted, releaseFirst, scans = 0;
@@ -886,4 +991,18 @@ test('an evicted ZCode snapshot expires the entire retained project cursor', asy
   assert.notEqual(next.data[0].id, first.data[0].id);
   pool.connections.delete('codex');
   await assert.rejects(pool.call('thread/list', { ...params, cursor: nativeCursor }), expired);
+});
+
+test('ZCode workflow and quit guards target only the native command of that provider', t => {
+  const { pool } = fixture(t);
+  const params = { expectedRun: { commandId: agentId('zcode', 'turn', 'owner:1'), historyEpoch: 'log' } };
+  assert.deepEqual(pool.nativeParams('zcode', params).expectedRun, { commandId: 'owner:1', historyEpoch: 'log' });
+  assert.throws(() => pool.nativeParams('zcode', { expectedRun: { commandId: 'agent:claude:turn:other' } }), /another coding agent/);
+});
+
+test('Claude follow-ups use the verified native turn ID', t => {
+  const { pool } = fixture(t);
+  const params = { expectedCompletedTurnId: agentId('claude', 'turn', 'completed') };
+  assert.equal(pool.nativeParams('claude', params).expectedCompletedTurnId, 'completed');
+  assert.throws(() => pool.nativeParams('zcode', params), /another coding agent/);
 });

@@ -161,17 +161,28 @@ class AgentPool extends EventEmitter {
     if (params.item) params.item = this.item(provider, params.item);
     if (params.requestId !== undefined) params.requestId = agentId(provider, 'request', params.requestId);
     let method = message.method;
+    if (provider === 'zcode' && method === 'thread/historyChanged') {
+      this.conversationMcp?.invalidate(params.threadId);
+      return null;
+    }
+    if (method === 'thread/archived') this.conversationMcp?.invalidate(params.threadId, true);
+    if (method === 'thread/project/updated') this.conversationMcp?.invalidateProjectSearch();
     if (method === 'connection/closed') this.errors.set(provider, params.message || 'Connection closed.');
     if (method === 'connection/closed' && [...this.connections].some(([id, connection]) => id !== provider && connection.ready)) { method = 'provider/closed'; params.provider = provider; }
     return { ...message, method, params, provider, machine: this.machine, ...(message.id !== undefined ? { id: agentId(provider, 'request', message.id) } : {}) };
   }
 
-  async connect(value) {
+  async connect(value, openMcp) {
     const primary = poolOptions(value, this.registry);
     const options = this.launchSettings(primary);
     this.disconnect(); this.errors.clear(); this.session = { generation: ++this.generation }; this.machine = connectionKey({ ...primary, provider: 'codex' });
     this.launchOptions = options; this.configuration = primary;
     const session = this.session;
+    if (openMcp) {
+      const mcp = await openMcp();
+      if (session !== this.session) { mcp?.close(); throw new Error('The agent connections changed.'); }
+      this.conversationMcp = mcp;
+    }
     const results = await this.startConnections(options, session);
     if (this.session !== session) throw new Error('The agent connections changed.');
     if (!this.ready && options.length) throw new Error(results.find(result => result.status === 'rejected')?.reason?.message || 'No coding agent connected.');
@@ -213,7 +224,7 @@ class AgentPool extends EventEmitter {
       }
       this.connecting.add(id); this.attempts.set(id, option);
       const current = () => this.session === session && this.launchOptions.includes(option);
-      try { await connection.connect(option); if (current()) this.errors.delete(id); }
+      try { await connection.connect(option, option.mode === 'local' ? this.conversationMcp : this.conversationMcp?.remote); if (current()) this.errors.delete(id); }
       catch (error) { if (current()) this.errors.set(id, error.message); throw error; }
       finally { if (this.attempts.get(id) === option) { this.connecting.delete(id); this.attempts.delete(id); } }
     }));
@@ -224,6 +235,8 @@ class AgentPool extends EventEmitter {
     const session = this.session;
     if (!session) return Promise.reject(new Error('Connect to a coding agent first.'));
     const options = this.launchOptions.filter(option => !this.connections.get(option.provider)?.ready && !this.connecting.has(option.provider));
+    const mcp = this.conversationMcp;
+    if (mcp?.remoteRetryDue && this.ready && !this.connecting.size) void mcp.recoverRemote();
     if (!options.length) return Promise.resolve({ reused: true, reconnected: [] });
     const before = JSON.stringify(this.listProviders());
     const pending = (async () => {
@@ -245,6 +258,11 @@ class AgentPool extends EventEmitter {
 
   nativeParams(provider, params) {
     const native = { ...params };
+    if (provider === 'zcode' && native.expectedRun) {
+      const command = agentTarget(native.expectedRun.commandId, 'turn');
+      if (command.provider !== provider) throw new Error('This command belongs to another coding agent.');
+      native.expectedRun = { ...native.expectedRun, commandId: command.value };
+    }
     if (native.itemIds !== undefined) {
       if (!Array.isArray(native.itemIds) || !native.itemIds.length || native.itemIds.length > 100 || native.itemIds.some(id => typeof id !== 'string' || !id)) throw new Error('Invalid message identities.');
       native.itemIds = native.itemIds.map(id => {
@@ -253,7 +271,7 @@ class AgentPool extends EventEmitter {
         return target.value;
       });
     }
-    for (const [key, kind] of [['threadId', 'thread'], ['turnId', 'turn'], ['beforeTurnId', 'turn'], ['expectedTurnId', 'turn'], ['itemId', 'item'], ['projectId', 'project'], ['beforeProjectId', 'project'], ['model', 'model']]) {
+    for (const [key, kind] of [['threadId', 'thread'], ['turnId', 'turn'], ['beforeTurnId', 'turn'], ['expectedTurnId', 'turn'], ['expectedCompletedTurnId', 'turn'], ['itemId', 'item'], ['projectId', 'project'], ['beforeProjectId', 'project'], ['model', 'model']]) {
       if (native[key] === undefined || native[key] === null || native[key] === '') continue;
       const target = agentTarget(native[key], kind);
       if (target.provider !== provider) throw new Error('This conversation belongs to another coding agent.');
@@ -269,6 +287,11 @@ class AgentPool extends EventEmitter {
   }
   async call(method, params = {}, timeout, context = {}) {
     const session = this.session;
+    if (method === 'thread/list' && params.cursor && context.bufferedThreadIds instanceof Set) {
+      for (const rows of this.pages.get(params.cursor)?.buffers.values() || []) {
+        for (const row of rows) context.bufferedThreadIds.add(row.id);
+      }
+    }
     if (method === 'thread/list' && params.projectId && !params.provider && this.projects.has(params.projectId) && (!context.provider || context.provider === agentTarget(params.projectId, 'project').provider)) return this.list(method, params, timeout);
     if (['thread/list', 'project/list'].includes(method) && !params.provider && !context.provider && (params.projectId === undefined || params.projectId === null)) return this.list(method, params, timeout, context.onSearchTitles);
     if (['model/list', 'collaborationMode/list'].includes(method) && !params.provider && !context.provider) {
@@ -286,6 +309,8 @@ class AgentPool extends EventEmitter {
     if (canonicalThreadId !== requestedThreadId) params = { ...params, threadId: canonicalThreadId };
     const native = this.nativeParams(provider, params); delete native.provider;
     const result = this.result(provider, method, await connection.call(method, native, timeout));
+    if (['thread/archive', 'thread/revert', 'thread/edit'].includes(method)) this.conversationMcp?.invalidate(canonicalThreadId, method === 'thread/archive');
+    if (method === 'thread/metadata/update' && Object.hasOwn(params, 'projectId')) this.conversationMcp?.invalidateProjectSearch();
     if (canonicalThreadId !== requestedThreadId && result?.thread?.id === canonicalThreadId) result.requestedThreadId = requestedThreadId;
     return ['thread/list', 'project/list'].includes(method) ? { ...result, providers: [provider] } : result;
   }
@@ -411,6 +436,8 @@ class AgentPool extends EventEmitter {
   async respond(id, result) { const target = agentTarget(id, 'request'); return this.connectionFor(target.provider).respond(target.value, result); }
   async rejectRequest(id) { const target = agentTarget(id, 'request'); return this.connectionFor(target.provider).rejectRequest(target.value); }
   disconnect() {
+    this.conversationMcp?.close();
+    this.conversationMcp = null;
     this.session = null; this.pages.clear(); this.connecting.clear(); this.attempts.clear(); this.launchOptions = []; this.recovering = null; this.configuration = null;
     this.threadAliases.clear(); this.threadOrigins.clear();
     this.projects.clear();

@@ -67,7 +67,7 @@ function call(method, params = {}) {
 }
 
 async function main() {
-  if (Number(process.versions.node.split('.')[0]) < 24 || args.length !== 2) throw new Error('ZCode requires Node.js 24 and an installed CLI with its native SDK.');
+  if (Number(process.versions.node.split('.')[0]) < 24 || (args.length !== 2 && args.length !== 3)) throw new Error('ZCode requires Node.js 24 and an installed CLI with its native SDK.');
   if (!path.isAbsolute(args[0]) || !path.isAbsolute(args[1]) || args.some(value => value.includes('\0'))) throw new Error('Invalid ZCode launch path.');
   const cli = fs.realpathSync(args[0]), cwd = path.resolve(args[1]);
   if (!fs.statSync(cli).isFile() || !fs.statSync(cwd).isDirectory()) throw new Error('Invalid ZCode launch path.');
@@ -134,35 +134,57 @@ async function main() {
     const selection = registry && providerSdk.resolveInitialModelSelection({ configuredDefault: runtime.configuredDefaultModelSelection, registry });
     return { models, defaultModelSelection: selection?.selection || null };
   }
+  async function accountUser(family) {
+    const keys = auth.SHARED_ZCODE_CREDENTIAL_KEYS;
+    const key = { zai: keys.zaiUserInfo, zai_cn: keys.zaiCnUserInfo, bigmodel: keys.bigmodelUserInfo }[family];
+    const store = auth.createSharedZCodeCredentialStore({ env, cipher: credentialCipher });
+    const userInfo = key && await store.load(key);
+    return userInfo ? JSON.parse(userInfo) : null;
+  }
   async function accountDetails(modelSelection) {
     const selection = modelSelection || catalog().defaultModelSelection;
     const provider = selection && runtime.runtime.registryService.getProvider(selection.providerId);
     if (!provider) return { account: null };
     const access = provider.config.access;
     if (access.type !== 'zhipu-account') return { account: { type: access.type, provider: provider.providerName } };
-    const keys = auth.SHARED_ZCODE_CREDENTIAL_KEYS;
-    const key = { zai: keys.zaiUserInfo, zai_cn: keys.zaiCnUserInfo, bigmodel: keys.bigmodelUserInfo }[access.accountType];
-    const store = auth.createSharedZCodeCredentialStore({ env, cipher: credentialCipher });
-    const userInfo = key && await store.load(key);
-    const user = userInfo ? JSON.parse(userInfo) : null;
+    const user = await accountUser(access.accountType);
     return { account: user ? { type: access.type, provider: provider.providerName, name: user.name, email: user.email } : null };
   }
-  async function accountUsage(modelSelection) {
+  async function accountUsage(modelSelection, includeResets, redeem) {
     const selection = modelSelection || catalog().defaultModelSelection;
     const provider = selection && runtime.runtime.registryService.getProvider(selection.providerId);
     const access = provider?.config.access;
-    if (!provider || !provider.models.some(model => model.modelId === selection.modelId)) throw new Error('Select an available ZCode model and reopen usage.');
-    if (access?.type !== 'zhipu-account' || access.mode !== 'individual-coding-plan') return { usageMessage: 'ZCode quota is available for individual Coding Plan models.' };
-    return readZCodeUsage({
+    if (!provider || !provider.models.some(model => model.modelId === selection.modelId)) {
+      if (redeem) return { outcome: 'notSubmitted' };
+      throw new Error('Select an available ZCode model and reopen usage.');
+    }
+    if (access?.type !== 'zhipu-account' || access.mode !== 'individual-coding-plan') {
+      if (redeem) return { outcome: 'notSubmitted' };
+      return { usageMessage: 'ZCode quota is available for individual Coding Plan models.' };
+    }
+    const resets = () => zcodeResets({
+      family: access.accountType,
+      loadTokens: async () => {
+        const keys = auth.SHARED_ZCODE_CREDENTIAL_KEYS;
+        const store = auth.createSharedZCodeCredentialStore({ env, cipher: credentialCipher });
+        const [jwt, plan] = await Promise.all([store.load(keys.zcodeJwtToken), store.load(access.accountType === 'zai' ? keys.zaiAccessToken : keys.bigmodelAccessToken)]);
+        return { jwt, plan };
+      }
+    }, redeem);
+    if (redeem) return resets();
+    const usage = readZCodeUsage({
       family: access.accountType,
       authenticate: async (abortSignal, expectedAccountScope) => {
-        const result = await runtime.providerRuntimeHeadersPort.refreshBeforeModelRequest({
+        const [result, user] = await Promise.all([runtime.providerRuntimeHeadersPort.refreshBeforeModelRequest({
           providerId: selection.providerId, modelId: selection.modelId, accountAccess: access,
           reason: 'initial', abortSignal, expectedAccountScope
-        });
-        return result.requestAuth;
+        }), accountUser(access.accountType).catch(() => null)]);
+        return { ...result.requestAuth, userId: user?.user_id };
       }
     });
+    if (!includeResets) return usage;
+    const [account, credits] = await Promise.all([usage, resets().catch(() => null)]);
+    return credits ? { ...account, rateLimitResetCredits: credits } : { ...account, resetMessage: 'ZCode resets unavailable. Check your Coding Plan sign-in.' };
   }
   function validWorkspace(workspace) {
     if (!workspace || workspace.workspaceIdentity || workspace.remoteSessionId || typeof workspace.workspacePath !== 'string' || !path.isAbsolute(workspace.workspacePath) || workspace.workspaceKey !== workspace.workspacePath) return false;
@@ -218,6 +240,28 @@ async function main() {
     }
     return false;
   }
+  // ZCode replaces the entire MCP list when a session supplies its own servers.
+  let mcpServers;
+  if (args[2]) {
+    try {
+      const shortcut = JSON.parse(fs.readFileSync(args[2], 'utf8')).mcpServers.remote_codex_shortcuts;
+      const { createConfig } = await import(nativeEntry('@zcode/adapters', './config'));
+      const { config, sources } = createConfig({ workingDirectory: cwd, env });
+      const pairs = values => Object.entries(values || {}).map(([name, value]) => ({ name, value }));
+      if (config.mcp.enabled !== false && !Object.hasOwn(config.mcp.servers, 'remote_codex_shortcuts')) {
+        const servers = [];
+        for (const [name, server] of Object.entries(config.mcp.servers)) {
+          if (server.enabled === false) continue;
+          const { type, source, enabled, env, headers, ...rest } = server;
+          const scope = sources.mcp.serverSources[name] === 'project' ? 'workspace' : 'user';
+          servers.push(type === 'stdio' ? { name, scope, args: [], ...rest, env: pairs(env) }
+            : { name, scope, type, ...rest, headers: pairs(headers) });
+        }
+        servers.push({ name: 'remote_codex_shortcuts', scope: 'user', ...shortcut, env: [], timeoutMs: 60000 });
+        mcpServers = servers;
+      }
+    } catch { warning('Remote shortcut tools unavailable.'); }
+  }
   phase = 'CLI startup';
   child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'app-server', '--cwd', cwd], { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   child.on('error', () => close(1, 'ZCode CLI could not be started.'));
@@ -255,9 +299,9 @@ async function main() {
       if (message.id !== undefined) writeParent({ id: message.id, result: catalog() });
       return;
     }
-    if (['remote-codex/usage', 'remote-codex/account'].includes(message.method) && message.id !== undefined) {
+    if (['remote-codex/usage', 'remote-codex/account', 'remote-codex/use-reset'].includes(message.method) && message.id !== undefined) {
       const read = message.method === 'remote-codex/account' ? accountDetails : accountUsage;
-      read(message.params?.modelSelection).then(
+      read(message.params?.modelSelection, message.params?.includeResets, message.method === 'remote-codex/use-reset' ? message.params : null).then(
         result => { if (!disposed) writeParent({ id: message.id, result }); },
         error => { if (!disposed) writeParent({ id: message.id, error: { code: -32000, message: error.message } }); }
       );
@@ -266,6 +310,14 @@ async function main() {
     if (typeof message.method === 'string' && message.method.startsWith('remote-codex/')) {
       if (message.id !== undefined) writeParent({ id: message.id, error: { code: -32601, message: 'Unsupported ZCode host operation.' } });
       return;
+    }
+    if (mcpServers) {
+      const { method, params } = message;
+      if (method === 'v4/command' && params.type === 'createSession') {
+        params.payload.mcpServers = mcpServers;
+        return writeChild(message);
+      }
+      if (method === 'mcp/list' || method === 'session/resume') return writeChild({ ...message, params: { ...params, mcpServers } });
     }
     child.stdin.write(line + '\n');
   });
@@ -289,6 +341,6 @@ async function main() {
   phase = 'native account synchronization';
   await call('runtime/capabilities');
   await syncAccount();
-  if (!disposed) writeParent({ method: 'remote-codex/ready', params: {} });
+  if (!disposed) writeParent({ method: 'remote-codex/ready', params: { shortcuts: Boolean(mcpServers) } });
 }
 main().catch(() => close(1, `ZCode host could not initialize (${phase}). Check the CLI installation and sign in through ZCode.`));

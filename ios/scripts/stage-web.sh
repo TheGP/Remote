@@ -10,7 +10,7 @@ fi
 rm -rf "$out"
 mkdir -p "$out/assets" "$out/node_modules/marked/lib" "$out/node_modules/dompurify/dist"
 cd "$root"
-cp style.css renderer.js path-mapping.js title-icons.js workflow-rules.js android/web/android.css android/web/android.js ios/web/ios.css "$out/"
+cp style.css renderer.js path-mapping.js title-icons.js workflow-rules.js handoff.js android/web/android.css android/web/android.js ios/web/ios.css "$out/"
 cp assets/completion.wav "$out/assets/"
 cp node_modules/marked/lib/marked.umd.js "$out/node_modules/marked/lib/"
 cp node_modules/dompurify/dist/purify.min.js "$out/node_modules/dompurify/dist/"

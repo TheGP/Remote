@@ -891,3 +891,41 @@ test('server-only receipt cleanup works without a native provider and releases s
     }
   });
 });
+
+test('a shared series advances once after completion even if a receipt is replayed during the next run', async t => {
+  const f = fixture(t), a = f.client('computer-a'), b = f.client('computer-b');
+  await Promise.all([a.shared.configure(options), b.shared.configure(options)]);
+  const source = { ...message(), draftId: 'repeat-draft', repeatHours: 2 };
+  const task = await a.shared.create(source, 1);
+  f.clock.value += 3600000;
+  await Promise.all([a.shared.tick(), b.shared.tick()]);
+  assert.equal(sends(a).length + sends(b).length, 1);
+  const [winner, other] = sends(a).length ? [a, b] : [b, a];
+  assert.equal(f.database.get(task.id).active, true);
+  winner.shared.completed({ threadId: task.threadId, turn: { ...winner.connection.turns[0], status: 'completed' } });
+  winner.bridge.after = method => { if (method === 'complete') throw new Error('Lost acknowledgement'); };
+  await winner.shared.tick();
+  assert.equal(winner.shared.state.receipts.length, 1);
+  const next = f.database.get(task.id);
+  assert.equal(next.status, 'pending');
+  assert.equal(next.repeatHours, 2);
+  assert.equal(Date.parse(next.runAt), f.clock.value + 7200000);
+  assert.deepEqual(next.message.input, source.input);
+  await assert.rejects(other.shared.runNow(task.id, task.machine), /already sent/);
+  f.clock.value += 7200000;
+  await other.shared.tick();
+  assert.equal(sends(other).length, 1);
+  const active = f.database.get(task.id);
+  winner.bridge.after = null;
+  await winner.shared.tick();
+  assert.equal(winner.shared.state.receipts.length, 0);
+  assert.deepEqual(f.database.get(task.id), active);
+  other.shared.completed({ threadId: task.threadId, turn: { ...other.connection.turns[0], status: 'completed' } });
+  await other.shared.tick();
+  assert.equal(f.request('list').length, 1);
+  assert.equal(Date.parse(f.database.get(task.id).runAt), f.clock.value + 7200000);
+  await winner.shared.mutation('cancel', { id: task.id });
+  f.clock.value += 7200000;
+  await Promise.all([a.shared.tick(), b.shared.tick()]);
+  assert.equal(sends(a).length + sends(b).length, 2);
+});

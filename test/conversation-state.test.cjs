@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { SharedScheduleDatabase } = require('../shared-schedules-host.cjs');
 const { ConversationState } = require('../conversation-state.cjs');
+const { createConversationMcp } = require('../conversation-mcp.cjs');
 const { PinStore } = require('../pins.cjs');
 const { DraftStore, registerDraftIpc } = require('../drafts.cjs');
 const { PreferencesStore } = require('../preferences.cjs');
@@ -63,6 +64,204 @@ function fixture(t) {
   t.after(() => { clients.forEach(client => client.state.sync.close()); for (const databases of servers.values()) databases.forEach(database => database.close()); fs.rmSync(directory, { recursive: true, force: true }); });
   return { a: clients[0], b: clients[1], database: databases[0] };
 }
+
+test('read-only conversation search never queues metadata or history for sync', async t => {
+  const { a } = fixture(t);
+  const row = { id: 'native', cwd: a.root, name: 'Read only', updatedAt: 1 };
+  a.connection.call = async method => {
+    assert.equal(method, 'thread/list');
+    return { data: [row], nextCursor: null };
+  };
+  const page = await a.state.threadPage({ searchTerm: 'Read' }, { readOnly: true });
+  assert.deepEqual(page.data, [row]);
+  assert.deepEqual(a.state.sync.state.pending, []);
+  assert.deepEqual(a.bridgeCalls, []);
+});
+
+async function conversationTools(t, client, options) {
+  client.connection.machine = machine;
+  const mcp = await createConversationMcp(client.connection, client.state, client.root, options);
+  t.after(() => mcp.close());
+  return async (name, args) => {
+    const { result } = await (await fetch(mcp.url, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + mcp.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    })).json();
+    if (result.isError) throw new Error(result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+}
+
+test('approved MCP workflows sync to a second desktop and can be converted back to simple shortcuts', async t => {
+  const { a, b } = fixture(t);
+  const call = await conversationTools(t, a, { confirmShortcut: async () => true });
+  const { id } = await call('create_shortcut', { label: 'Verify', prompt: 'Run tests', workflow: { condition: 'All pass', steps: ['Fix'] } });
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(b.state.visiblePreferences().shortcuts.find(row => row.id === id).workflow.maxIterations, 5);
+  await call('update_shortcut', { id, mode: 'fill', workflow: null });
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.deepEqual(b.state.visiblePreferences().shortcuts.find(row => row.id === id), { id, label: 'Verify', mode: 'fill', prompt: 'Run tests' });
+});
+
+test('conversation MCP uses synced project names and cached preferences while respecting pending archives', async t => {
+  const { a, b } = fixture(t);
+  const project = { id: 'native', provider: 'codex', name: 'Original', roots: [{ path: a.root }] };
+  const row = { id: 'chat', name: 'Test', cwd: a.root, updatedAt: 10, createdAt: 1, provider: 'codex', projectId: project.id };
+  const { sharedId } = a.state.captureProject(project, true);
+  a.state.captureThread(row);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.state.sync.capture('project', machine, sharedId, { name: 'Renamed', provider: 'codex' });
+  await b.state.sync.tick(); await a.state.sync.tick();
+  a.connection.projects = new Map([[project.id, project]]);
+  a.connection.call = async method => {
+    if (method === 'thread/list') return { data: [row], nextCursor: null, providers: ['codex'] };
+    if (method === 'thread/read') return { thread: row };
+    assert.equal(method, 'thread/turns/list');
+    return { data: [{ items: [{ type: 'agentMessage', text: 'x'.repeat(240000) }] }] };
+  };
+  const call = await conversationTools(t, a);
+  const readDisk = t.mock.method(a.preferences, 'readDisk');
+  const result = await call('search_conversations', { project: 'Renamed' });
+  assert.equal(result.conversations[0].project, 'Renamed');
+  const read = cursor => call('read_conversation', { id: row.id, cursor });
+  let cursor, pages = 0;
+  do {
+    cursor = (await read(cursor)).nextCursor;
+    pages++;
+  } while (cursor);
+  assert.equal(pages, 11);
+  assert.ok(readDisk.mock.callCount() <= 1);
+  a.state.captureProject({ ...project, name: 'Pending' }, true);
+  const first = await read();
+  assert.equal(first.project, 'Pending');
+  a.state.sync.capture('thread', machine, row.id, null);
+  await assert.rejects(read(first.nextCursor), /unavailable/);
+});
+
+test('conversation MCP expires a filtered page when a peer moves a skipped chat into the project', async t => {
+  const { a, b, chat, target, local } = await mergeFixture(t);
+  const folder = path.join(b.root, 'destination');
+  fs.mkdirSync(folder);
+  const dest = await b.state.bind(target.sharedId, folder);
+  const slow = { ...chat, id: 'slow', cwd: folder, projectId: dest.id };
+  b.connection.projects = new Map([[local.id, local], [dest.id, dest]]);
+  let moved = false;
+  b.connection.call = async (method, params, timeout, context) => {
+    if (method === 'thread/list') {
+      if (!params.cursor) return { data: Array.from({ length: 30 }, (_, i) => ({ id: String(i), updatedAt: 10 })), nextCursor: 'more' };
+      context.bufferedThreadIds.add(chat.id);
+      context.bufferedThreadIds.add(slow.id);
+      return { data: [chat, slow] };
+    }
+    assert.equal(method, 'thread/read');
+    if (!moved) {
+      assert.equal(params.threadId, slow.id);
+      moved = true;
+      a.state.captureThreadProject(chat.id, target.id);
+      await a.state.sync.tick(); await b.state.sync.tick();
+    }
+    return { thread: params.threadId === slow.id ? slow : chat };
+  };
+  const call = await conversationTools(t, b);
+  const search = cursor => call('search_conversations', { project: target.name, cursor });
+  const first = await search();
+  await assert.rejects(search(first.nextCursor), /expired/);
+  const fresh = await search((await search()).nextCursor);
+  assert.ok(fresh.conversations.some(row => row.id === chat.id && row.project === target.name));
+});
+
+test('conversation MCP respects a peer clearing the project despite stale native metadata', async t => {
+  const { a, b, chat, local } = await mergeFixture(t);
+  b.connection.projects = new Map([[local.id, local]]);
+  b.connection.call = async () => ({ data: [chat] });
+  const call = await conversationTools(t, b);
+  const search = project => call('search_conversations', { project });
+  assert.equal((await search(local.name)).conversations[0].id, chat.id);
+  a.state.captureThreadProject(chat.id, null);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.deepEqual((await search(local.name)).conversations, []);
+  assert.equal((await search()).conversations[0].project, null);
+  b.connection.call = async () => ({ data: [{ ...chat, name: 'New title', updatedAt: chat.updatedAt + 1 }] });
+  const [updated] = (await b.state.threadPage()).data;
+  assert.equal(updated.projectId, null);
+  assert.equal(updated.name, 'New title');
+  await b.state.sync.tick(); await a.state.sync.tick();
+  for (const client of [a, b]) {
+    assert.equal(client.state.catalog('thread', chat.id).project, null);
+    assert.equal(client.state.catalog('thread', chat.id).name, 'New title');
+  }
+});
+
+test('conversation MCP keeps a project discovered after the initial chat sync', async t => {
+  const { a } = fixture(t);
+  const project = { id: 'late', name: 'Release planning', roots: [{ path: a.root }] };
+  const chat = { id: 'chat', name: 'Chat', cwd: a.root, projectId: project.id, updatedAt: 1 };
+  a.state.captureThread(chat);
+  await a.state.sync.tick();
+  a.connection.projects = new Map([[project.id, project]]);
+  a.connection.call = async () => ({ data: [chat] });
+  const { sharedId } = a.state.captureProject(project);
+  const call = await conversationTools(t, a);
+  const page = await call('search_conversations', { project: project.name });
+  assert.deepEqual(page.conversations.map(row => row.id), [chat.id]);
+  await a.state.threadPage();
+  await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', chat.id).project, sharedId);
+});
+
+test('conversation MCP expires a filtered cursor when a peer clears a late-discovered project', async t => {
+  const { a, b } = fixture(t);
+  const project = { id: 'late', name: 'Release planning', roots: [{ path: a.root }] };
+  const chat = { id: 'chat', name: 'Chat', cwd: a.root, projectId: project.id, updatedAt: 5 };
+  a.state.captureThread(chat);
+  await a.state.sync.tick();
+  a.connection.projects = new Map([[project.id, project]]);
+  a.state.captureProject(project, true);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  a.connection.call = async (_, { cursor }) => cursor ? { data: [] } : {
+    data: [chat, ...Array.from({ length: 29 }, (_, i) => ({ id: String(i), updatedAt: 1 }))], nextCursor: 'more'
+  };
+  const call = await conversationTools(t, a);
+  const search = cursor => call('search_conversations', { project: project.name, cursor });
+  const first = await search();
+  assert.equal(first.conversations[0].id, chat.id);
+  b.state.captureThreadProject(chat.id, null);
+  await b.state.sync.tick(); await a.state.sync.tick();
+  await assert.rejects(search(first.nextCursor), /expired/);
+  assert.deepEqual((await search()).conversations, []);
+});
+
+test('conversation MCP keeps a filtered cursor when an unrelated ungrouped chat arrives', async t => {
+  const { a, b } = fixture(t);
+  a.connection.projects = new Map();
+  a.connection.call = async (_, { cursor }) => cursor
+    ? { data: [{ id: 'match', cwd: '/target' }] }
+    : { data: Array.from({ length: 30 }, (_, i) => ({ id: String(i) })), nextCursor: 'more' };
+  const call = await conversationTools(t, a);
+  const search = cursor => call('search_conversations', { project: 'target', cursor });
+  const first = await search();
+  b.state.sync.capture('thread', machine, 'other', { id: 'other', name: 'Other', project: null });
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.deepEqual((await search(first.nextCursor)).conversations.map(row => row.id), ['match']);
+});
+
+test('read-only conversation search resolves a pending rename without writing it back', async t => {
+  const { a } = fixture(t);
+  const row = { id: 'chat', name: 'Before', updatedAt: 1, cwd: a.root };
+  a.state.captureThread(row);
+  await a.state.sync.tick();
+  const [buffered] = a.state.threads([]);
+  assert.equal(buffered.catalogOnly, true);
+  a.state.captureThreadName(row.id, 'After');
+  const pending = structuredClone(a.state.sync.state.pending);
+  assert.equal(a.state.captureThread(buffered, undefined, undefined, { readOnly: true }).name, 'After');
+  a.connection.call = async (_, params) => ({ data: params.searchTerm ? [] : [row], nextCursor: null });
+  for (const params of [{}, { searchTerm: 'After' }]) {
+    const page = await a.state.threadPage(params, { readOnly: true });
+    assert.deepEqual(page.data.map(item => item.name), ['After']);
+  }
+  assert.deepEqual(a.state.sync.state.pending, pending);
+});
 
 test('fresh native thread capture initializes sync state before the first background tick', async t => {
   const { a, b } = fixture(t);
@@ -963,6 +1162,110 @@ test('app archives hide provider chats across restart and sync without provider 
   assert.deepEqual(a.state.threads([thread], null), [thread], 'archives must stay machine scoped');
 });
 
+test('only an explicit restore makes archived chats visible again locally and across sync', async t => {
+  const { a, b } = fixture(t), id = agentId('sample', 'thread', 'restore-me');
+  const thread = { id, provider: 'sample', name: 'Keep history', cwd: a.root, updatedAt: 1 };
+  a.state.archive(id);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  a.state.captureThread(thread);
+  assert.deepEqual(a.state.threads([thread], null), []);
+  a.state.restore(thread);
+  assert.deepEqual(a.state.threads([thread], null).map(row => row.id), [id]);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.restart();
+  assert.deepEqual(b.state.threads([thread], null).map(row => row.id), [id]);
+  b.state.archive(id);
+  b.state.restore(thread);
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.deepEqual(a.state.threads([thread], null).map(row => row.id), [id]);
+});
+
+test('a first sync after archive keeps the title and a cleared project through restore', async t => {
+  const { a, b } = fixture(t), id = 'archived-before-first-sync';
+  const thread = { id, name: 'Original title', provider: 'codex', project: null };
+  a.state.sync.capture('thread', machine, id, thread);
+  await a.state.sync.tick();
+  a.state.archive(id);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.restart();
+  assert.deepEqual(b.state.archivedThread(id), thread);
+  assert.equal(b.state.catalog('thread', id), null);
+  b.state.projectId = () => 'stale-folder';
+  b.state.restore({ id, projectId: 'old-local-folder' });
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', id).name, thread.name);
+  assert.equal(a.state.catalog('thread', id).project, null);
+  assert.equal(a.state.sync.receivedEntry(stateKey('thread', machine, id)).archivedThread, undefined);
+});
+
+test('a pending restore stays visible across restart and keeps its project and later rename', async t => {
+  const { a, b } = fixture(t), id = 'pending-restore';
+  const thread = { id, provider: 'codex', name: 'Shared title', project: 'shared-folder' };
+  a.state.sync.capture('thread', machine, id, thread);
+  await a.state.sync.tick();
+  a.state.archive(id);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  b.state.restore(b.state.archivedThread(id));
+  assert.equal(b.state.threads([], undefined)[0].name, thread.name);
+  b.state.captureThreadName(id, 'New title');
+  b.restart();
+  assert.equal(b.state.threads([], undefined)[0].name, 'New title');
+  assert.equal(b.state.threadRecord(id).project, thread.project);
+  await b.state.sync.tick(); await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', id).name, 'New title');
+});
+
+test('archive keeps a pending manual rename and restore rejects a stale provider title', async t => {
+  const { a, b } = fixture(t), id = 'manual-archive';
+  const thread = { id, provider: 'codex', name: 'Provider title', updatedAt: 1 };
+  a.state.captureThread(thread);
+  await a.state.sync.tick();
+  a.state.captureThreadName(id, 'Manual title');
+  a.state.archive(id);
+  await a.state.sync.tick(); await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(b.state.archivedThread(id).name, 'Manual title');
+  b.state.restore(thread);
+  await b.state.sync.tick();
+  assert.equal(b.state.hasManualTitle(id), true);
+  assert.equal(b.state.captureThread({ ...thread, updatedAt: 2 }, undefined, b.state.threadObservation()).name, 'Manual title');
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.catalog('thread', id).name, 'Manual title');
+});
+
+test('archiving before the first upload preserves pending metadata for other computers', async t => {
+  const { a, b } = fixture(t), id = 'archived-before-upload';
+  const thread = { id, name: 'Pending title', provider: 'codex', project: 'project' };
+  a.state.sync.capture('thread', machine, id, thread);
+  a.state.archive(id);
+  assert.deepEqual(a.state.archivedThread(id), thread);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.deepEqual(b.state.archivedThread(id), thread);
+});
+
+test('undo survives an in-flight archive acknowledgement but cannot overwrite a later archive', async t => {
+  const { a, b } = fixture(t), id = 'undo-archive', key = stateKey('thread', machine, id);
+  const thread = { id, name: 'History', provider: 'codex' };
+  const call = a.shared.bridge.call;
+  let undo = true;
+  a.shared.bridge.call = async (method, args) => {
+    const response = await call(method, args);
+    if (undo && method === 'state-push') { undo = false; a.state.restore(thread); }
+    return response;
+  };
+  a.state.archive(id);
+  await a.state.sync.tick(); await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(b.state.catalog('thread', id)?.name, thread.name);
+  a.state.archive(id); await a.state.sync.tick(); await b.state.sync.tick();
+  b.restart();
+  assert.equal(b.state.archivedThread(id).name, thread.name);
+  a.state.restore(thread);
+  b.state.restore({ ...thread, name: 'Old native name' }); await b.state.sync.tick();
+  assert.equal(b.state.catalog('thread', id).name, thread.name);
+  b.state.archive(id); await b.state.sync.tick(); await a.state.sync.tick();
+  assert.equal(a.state.sync.receivedEntry(key).value, null);
+  assert.deepEqual(a.state.threads([thread], null), []);
+});
+
 test('a received archive hides both native and shared rows even when the preference write fails', async t => {
   const { a, b } = fixture(t), id = 'archive-write-failure', key = stateKey('thread', machine, id);
   const thread = { id, provider: 'codex', name: 'Archive me', cwd: a.root, createdAt: 1, updatedAt: 1 };
@@ -1382,7 +1685,7 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   const project = a.state.captureProject({ id: 'native-project-0', provider: 'codex', name: 'Shared project', roots: [{ path: a.root }] });
   const targetA = { machine, kind: 'composer', cwd: a.root, projectId: project.id, threadId: null };
   const bytes = Buffer.from('Draft attachment content 世界🙂');
-  a.drafts.save(targetA, { text: 'Continue this work', images: [{ name: 'preview.png', url: 'data:image/png;base64,' + bytes.toString('base64') }], hours: 24, model: 'saved-model', effort: '', explicitDefault: true, mode: 'plan', access: 'read-only' });
+  a.drafts.save(targetA, { text: 'Continue this work', images: [{ name: 'preview.png', url: 'data:image/png;base64,' + bytes.toString('base64') }], hours: 24, repeatHours: 6, model: 'saved-model', effort: '', explicitDefault: true, mode: 'plan', access: 'read-only' });
   await a.state.tick(); await b.state.tick();
   assert.deepEqual(b.drafts.list(), []);
   assert.deepEqual(b.calls, []);
@@ -1390,12 +1693,13 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   const targetB = { ...targetA, cwd: b.root, projectId: mapped.id };
   const received = b.drafts.read(targetB);
   assert.equal(received.text, 'Continue this work'); assert.equal(received.target.cwd, b.root); assert.equal(received.target.projectId, mapped.id);
-  assert.equal(received.hours, 24); assert.equal(received.model, 'saved-model'); assert.equal(received.effort, ''); assert.equal(received.explicitDefault, true); assert.equal(received.mode, 'plan'); assert.equal(received.access, 'read-only');
+  assert.equal(received.hours, 24); assert.equal(received.repeatHours, 6); assert.equal(received.model, 'saved-model'); assert.equal(received.effort, ''); assert.equal(received.explicitDefault, true); assert.equal(received.mode, 'plan'); assert.equal(received.access, 'read-only');
   assert.deepEqual(Buffer.from(received.images[0].url.split(',')[1], 'base64'), bytes);
   assert.equal(b.drafts.list().some(entry => entry.target.cwd === a.root), false);
-  a.drafts.save(targetA, { effort: 'high', explicitDefault: false, inheritEffort: true });
+  a.drafts.save(targetA, { effort: 'high', explicitDefault: false, inheritEffort: true, repeatHours: 0 });
   a.state.captureDraft(targetA);
   await a.state.tick(); await b.state.tick();
+  assert.equal(b.drafts.read(targetB).repeatHours, 0);
   assert.equal(b.drafts.read(targetB).inheritEffort, true);
   assert.equal(b.drafts.read(targetB).explicitDefault, false);
   a.drafts.clear(targetA); a.state.captureDraft(targetA);
