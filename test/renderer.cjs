@@ -5608,8 +5608,12 @@ async function checks(makeAndroidBridge) {
     $('prompt').value = 'Keep my draft';
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true }));
     check(!$('find-bar').hidden && document.activeElement === $('find-text'), 'Cmd+F did not focus conversation search');
-    $('find-text').value = 'literal [x]'; runFind();
-    await new Promise(resolve => setTimeout(resolve, 30));
+    const findAndWait = async term => {
+      $('find-text').value = term; runFind();
+      const deadline = Date.now() + 3000;
+      while (conversationFind.loading && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+    };
+    await findAndWait('literal [x]');
     check($('find-count').textContent === '1 of 2' && [...CSS.highlights.get('conversation-current')][0].toString() === 'literal [x]', 'Find missed split markup or older messages');
     await $('find-next').onclick();
     check(state.items.get(old.id)?.element.isConnected && $('find-count').textContent === '2 of 2' && $('prompt').value === 'Keep my draft' && state.turnCursor === 'page-two', 'Find missed the older match or changed the draft or timeline cursor');
@@ -5625,7 +5629,7 @@ async function checks(makeAndroidBridge) {
     check($('find-count').textContent === '2 of 4' && [...CSS.highlights.get('conversation-current')][0].startOffset === reply.text.lastIndexOf('literal'), 'Find selected the wrong occurrence within a reply');
     handleNotification({ method: 'item/completed', params: { threadId: state.thread.id, turnId: 'live-turn', item: { ...reply, text: 'Replaced' } } });
     check($('find-count').textContent === '1 of 2' && CSS.highlights.get('conversation-match').size === 1, 'Search retained replaced matches');
-    $('find-text').value = 'again'; runFind();
+    await findAndWait('again');
     check($('find-count').textContent === '1 of 1' && [...CSS.highlights.get('conversation-current')][0].toString() === 'again', 'Cached multipart text disagreed with the rendered message');
     const many = { term: 'x', pattern: /x/giu, results: [], count: 0 };
     addFindMatches(many, { itemId: 'many' }, { text: 'x'.repeat(100000) });
