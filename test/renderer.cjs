@@ -4030,6 +4030,176 @@ async function checks(makeAndroidBridge) {
     results.push('Android keeps unconfirmed drafts, resumes unattempted follow-ups, pauses uncertain ones, and retains shortcut edits on conflict');
   }
 
+  {
+    const before = { ...api }, beforeDrafts = { ...drafts }, beforeOptions = state.options, beforeThreads = state.threads, stored = new Map();
+    const thread = { id: 'reopened-chat', name: 'Reopened chat', cwd: '/tmp', status: { type: 'idle' } };
+    const options = { mode: 'ssh', host: 'reopen-fixture', port: 22, cwd: '/tmp', sharedServer: true, agents: [{ id: 'codex', name: 'Codex', connected: true }] };
+    const turn = n => ({ id: 'reopen-turn-' + n, status: 'completed', items: [{ id: 'reopen-question-' + n, type: 'userMessage', content: [{ type: 'text', text: 'Question ' + n }] }, { id: 'reopen-answer-' + n, type: 'agentMessage', text: ('Answer ' + n + '. ').repeat(60) }] });
+    const turns = [1, 2, 3, 4, 5].map(turn), row = n => $('messages').querySelector(`[data-item-id="reopen-answer-${n}"]`);
+    let release, seen = [];
+    const watcher = new MutationObserver(() => seen.push([!$('welcome').hidden, $('thread-title').textContent, $('messages').childElementCount, $('error').hidden, $('prompt').disabled && state.offlineHistory === 'cached']));
+    try {
+      api.mobile = true;
+      api.saveDraft = (target, patch) => { stored.set(target.threadId, { images: [], ...stored.get(target.threadId), ...patch }); };
+      api.autosaveDraft = undefined;
+      api.draft = target => structuredClone(stored.get(target.threadId) ?? null);
+      api.lastDraft = () => ({ target: { machine: accessKey(), kind: 'composer', threadId: thread.id }, draft: null });
+      api.connect = () => new Promise(resolve => { release = () => resolve({ connected: true, options: { ...options } }); });
+      api.pins = async () => [];
+      api.rpc = async (method, params) => {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        if (method === 'thread/read' || method === 'thread/resume') return { thread };
+        if (method === 'thread/list') return { data: [thread], nextCursor: null };
+        if (method === 'thread/turns/list') {
+          const all = [...turns].reverse(), from = Number(params.cursor || 0);
+          return { data: all.slice(from, from + params.limit), nextCursor: from + params.limit < all.length ? String(from + params.limit) : null };
+        }
+        return { data: [], nextCursor: null };
+      };
+      state.options = options; state.connected = true;
+      await openThread(thread);
+      while (state.turnCursor) await $('older-turns').onclick();
+      check(Boolean(row(1) && row(5)), 'The chat to reopen did not load');
+      await settle();
+      $('timeline').scrollTop = 0; $('timeline').scrollTop = row(2).offsetTop - $('timeline').offsetTop;
+      $('timeline').dispatchEvent(new Event('scroll')); await settle();
+      const place = () => Math.round(row(2).getBoundingClientRect().top - $('timeline').getBoundingClientRect().top);
+      const placeBefore = place(), rowBefore = row(2);
+      watcher.observe(document.body, { subtree: true, childList: true, attributes: true });
+      handleNotification({ method: 'connection/closed', params: { message: 'Paused', paused: true } });
+      check($('error').hidden && state.offlineHistory === 'cached', 'Leaving the phone app showed an error');
+      turns.push(turn(6));
+      const reconnecting = connect(options);
+      await settle();
+      check($('activity').textContent === 'Connecting…' && $('activity').classList.contains('busy'), 'Reopening the phone app does not say that it connects: ' + $('activity').textContent);
+      $('prompt').value = 'Typed while connecting'; $('prompt').dispatchEvent(new Event('input', { bubbles: true }));
+      release(); await reconnecting; await settle();
+      watcher.disconnect();
+      check(seen.length && !seen.some(([home]) => home), 'Reopening the phone app showed the page for a new conversation');
+      check(!seen.some(([, title, count, quiet]) => title !== 'Reopened chat' || !count || !quiet), 'Reopening the phone app emptied the chat or showed an error');
+      check(!seen.some(([, , , , locked]) => locked), 'Refreshing a reopened chat locked the message box');
+      check(row(2) === rowBefore && Math.abs(place() - placeBefore) < 2, `Reopening the phone app lost the place in the chat (${placeBefore}, ${place()})`);
+      check(Boolean(row(6) && row(1)) && !$('activity').textContent, 'The answer that came meanwhile is missing');
+      check($('prompt').value === 'Typed while connecting' && !$('prompt').disabled, 'Reopening the phone app lost what was typed');
+    } finally {
+      watcher.disconnect();
+      Object.keys(api).filter(key => !(key in before)).forEach(key => delete api[key]);
+      Object.assign(api, before);
+      Object.assign(drafts, beforeDrafts);
+      $('prompt').value = '';
+      state.options = beforeOptions; state.connected = true; state.threads = beforeThreads; state.active.clear(); state.owned.clear();
+      resetThread(); $('error').hidden = true;
+    }
+    results.push('Reopening the phone app keeps the chat, its place and the typed text on screen, and adds what is new');
+  }
+
+  {
+    const before = { ...api }, beforeOptions = state.options, beforeThreads = state.threads, asked = [];
+    const options = { mode: 'ssh', host: 'saved-fixture', port: 22, cwd: '/tmp', sharedServer: false, agents: [{ id: 'claude', name: 'Claude Code', connected: true }] };
+    const chat = (id, updatedAt) => ({ id: 'agent:claude:thread:' + id, provider: 'claude', name: id, cwd: '/tmp', status: { type: 'idle' }, updatedAt });
+    const chats = [chat('saved-a', 30), chat('saved-b', 20)];
+    const answer = (thread, n) => ({ id: `${thread.name}-turn-${n}`, status: 'completed', items: [{ id: `${thread.name}-question-${n}`, type: 'userMessage', content: [{ type: 'text', text: 'Question' }] },
+      { id: `${thread.name}-tool-${n}`, type: 'commandExecution', command: 'ls', aggregatedOutput: 'long' }, { id: `${thread.name}-answer-${n}`, type: 'agentMessage', text: `Answer ${n} of ${thread.name}` }] });
+    let release = Promise.resolve(), newest = 1;
+    try {
+      api.mobile = true;
+      api.draft = () => null;
+      api.saveDraft = () => null;
+      api.autosaveDraft = undefined;
+      api.rpc = async (method, params) => {
+        if (method.startsWith('thread/')) asked.push([method, params.threadId]);
+        await release;
+        const thread = chats.find(row => row.id === params.threadId);
+        if (method === 'thread/read') return { thread };
+        if (method === 'thread/turns/list') return { data: Array.from({ length: newest }, (_, i) => answer(thread, newest - i)).slice(0, params.limit), nextCursor: null };
+        return { data: [], nextCursor: null };
+      };
+      state.options = options; state.connected = true; state.connecting = false; state.threads = chats; resetThread();
+      await saveChangedChats();
+      check(asked.filter(([method]) => method === 'thread/turns/list').length === 2, 'The newest chats were not saved ahead');
+      asked.length = 0; await saveChangedChats();
+      check(!asked.length, 'Chats without news were loaded again');
+      chats[1] = { ...chats[1], updatedAt: 40 }; state.threads = [...chats]; newest = 2;
+      await saveChangedChats();
+      check(asked.length === 1 && asked[0][1] === chats[1].id, 'Only the chat with news should be loaded');
+      const saved = await readOfflineHistory([accessKey(), chats[1].id]);
+      check(JSON.stringify(saved.turns.map(turn => turn.items.map(item => item.type))) === JSON.stringify([['userMessage', 'agentMessage'], ['userMessage', 'agentMessage']]), 'The saved chat is not what offline reading shows');
+
+      let answerNow; release = new Promise(resolve => { answerNow = resolve; }); asked.length = 0; newest = 3;
+      const opening = openThread(chats[1]);
+      for (let i = 0; i < 50 && !$('messages').childElementCount; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      check($('messages').textContent.includes('Answer 2 of saved-b') && state.loading, 'A saved chat waits for the server');
+      check(asked.map(([method]) => method).sort().join() === 'thread/read,thread/turns/list', 'Opening a chat asks one question after the other: ' + asked);
+      check(!$('prompt').disabled && /Refreshing/.test($('activity').textContent), 'A saved chat cannot be written in while it refreshes');
+      answerNow(); await opening;
+      check($('messages').textContent.includes('Answer 3 of saved-b') && !state.offlineHistory && $('messages').textContent.split('Answer 2 of saved-b').length === 2, 'The saved messages were not replaced by the current ones');
+    } finally {
+      Object.keys(api).filter(key => !(key in before)).forEach(key => delete api[key]);
+      Object.assign(api, before);
+      clearTimeout(recentChats.timer);
+      state.options = beforeOptions; state.connected = true; state.threads = beforeThreads; state.active.clear(); state.owned.clear();
+      resetThread(); $('error').hidden = true;
+    }
+    results.push('Phones save the newest chats ahead, load only those with news, and show the saved messages while a chat opens');
+  }
+
+  {
+    const beforeOptions = state.options, thread = { id: 'agent:claude:thread:helpers', provider: 'claude', name: 'Helpers', cwd: '/tmp', status: { type: 'active' } }, turnId = 'helpers-turn';
+    const send = (id, helper, more) => handleNotification({ method: 'item/completed', params: { threadId: thread.id, turnId, item: { id, type: 'mcpToolCall', server: 'Claude Code', tool: 'Agent', status: 'completed', arguments: { prompt: 'Task of ' + id }, helper: { kind: 'agent', status: 'running', startedAtMs: Date.now() - 65000, ...helper }, ...more } } });
+    const rows = () => [...$('helpers').querySelectorAll('.helper')].map(row => [row.querySelector('.helper-title').textContent, row.querySelector('.helper-activity').textContent, row.dataset.status].join(' | '));
+    try {
+      state.options = { mode: 'ssh', host: 'helpers-fixture', port: 22, cwd: '/tmp' }; state.connected = true; resetThread(); state.thread = thread;
+      state.active.set(thread.id, turnId); updateBusy();
+      check($('helpers').hidden, 'A chat without helpers shows a list');
+      send('one', { title: 'Check <b>login</b>', activity: 'Reading a file', steps: 1, tokens: 12400 }); send('two', { title: 'Write tests' });
+      send('shell', { kind: 'command', title: 'Start the server' }, { type: 'commandExecution', command: 'npm start', aggregatedOutput: 'Running' });
+      check(!$('helpers').hidden && $('helpers').firstElementChild.textContent === '2 agents working · 1 command running', 'The list does not count the helpers: ' + $('helpers').firstElementChild.textContent);
+      check(JSON.stringify(rows()) === JSON.stringify(['Check <b>login</b> | Reading a file · 1 step · 12k tokens | running', 'Write tests | Thinking | running', 'Start the server | Running | running']), 'The rows are wrong: ' + JSON.stringify(rows()));
+      check(/^1:0[5-7]$/.test($('helpers').querySelector('.helper-time').textContent), 'The time is wrong');
+      check(state.items.get('shell').label.textContent === '◌ Start the server', 'A command that still runs looks finished');
+      const row = $('helpers').querySelector('.helper'); $('helpers').open = true; row.open = true;
+      send('one', { title: 'Check <b>login</b>', status: 'completed', steps: 9, endedAtMs: Date.now(), report: 'All good' });
+      check($('helpers').firstElementChild.textContent === '1 agent working · 1 command running · 1 done', 'A finished helper is not counted as done');
+      check(rows().at(-1) === 'Check <b>login</b> | Done · 9 steps | completed' && row.isConnected && row.open && $('helpers').open, 'A finished helper lost its open row');
+      check(row.querySelector('pre').textContent === 'Task\nTask of one\n\nReport\nAll good', 'The report is missing');
+      check(state.items.get('one').label.textContent.startsWith('✓ Check <b>login</b> · 9 steps'), 'The activity log does not show the helper');
+      handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: { id: turnId, status: 'completed', items: [] } } });
+      check($('helpers').hidden && !$('helpers').querySelector('.helper'), 'The list stays after the answer');
+    } finally { state.active.clear(); state.options = beforeOptions; resetThread(); $('error').hidden = true; }
+    results.push('Background agents show live above the message box, with their step, time and report');
+  }
+
+  {
+    const before = { ...api }, beforeOptions = state.options, beforeThreads = state.threads;
+    const chat = { id: 'agent:claude:thread:stopped', provider: 'claude', name: 'Stopped', cwd: '/tmp', status: { type: 'idle' }, updatedAt: 5 };
+    const items = n => [{ id: 'stopped-q' + n, type: 'userMessage', content: [{ type: 'text', text: 'Question ' + n }] }, { id: 'stopped-r' + n, type: 'reasoning', summary: ['Thinking'], content: [] }];
+    let turns = [{ id: 'stopped-1', status: 'failed', items: items(1), error: { message: 'Claude Code did not finish successfully.\n[claude-code:unrecognized_model] {}' } }];
+    try {
+      api.rpc = async method => method === 'thread/turns/list' ? { data: turns, nextCursor: null } : method.startsWith('thread/') ? { thread: chat } : { data: [], nextCursor: null };
+      state.options = { mode: 'ssh', host: 'stopped-fixture', port: 22, cwd: '/tmp', sharedServer: false, agents: [{ id: 'claude', name: 'Claude Code', connected: true }] };
+      state.connected = true; state.connecting = false; state.threads = [chat]; resetThread();
+      check($('unfinished').hidden, 'An empty chat says that it stopped');
+      await openThread(chat);
+      check(!$('unfinished').hidden && $('unfinished').textContent === 'This answer stopped because of a problem. Claude Code did not finish successfully. Nothing is running now. Send a message to go on.', 'A reopened chat hides why it stopped: ' + $('unfinished').textContent);
+      check(timelineView.following && timelineAtBottom(), 'The note is out of view');
+      handleNotification({ method: 'turn/started', params: { threadId: chat.id, turn: { id: 'stopped-2', status: 'inProgress' } } });
+      check($('unfinished').hidden, 'The note stays while the chat goes on');
+      handleNotification({ method: 'turn/completed', params: { threadId: chat.id, turn: { id: 'stopped-2', status: 'completed', items: [] } } });
+      check($('unfinished').hidden, 'The note comes back after a good answer');
+      handleNotification({ method: 'turn/started', params: { threadId: chat.id, turn: { id: 'stopped-3', status: 'inProgress' } } });
+      handleNotification({ method: 'turn/completed', params: { threadId: chat.id, turn: { id: 'stopped-3', status: 'interrupted', items: [] } } });
+      check($('unfinished').textContent.startsWith('This answer was stopped before it was finished. Nothing is running now.') && !$('unfinished').hidden, 'A stopped answer is not marked');
+      resetThread();
+      check($('unfinished').hidden, 'The note follows into another chat');
+    } finally {
+      Object.keys(api).filter(key => !(key in before)).forEach(key => delete api[key]);
+      Object.assign(api, before);
+      state.options = beforeOptions; state.connected = true; state.threads = beforeThreads; state.active.clear(); state.owned.clear();
+      resetThread(); $('error').hidden = true;
+    }
+    results.push('A chat that stopped says so, and why, also when it is opened later');
+  }
+
   const unreadOptions = state.options;
   state.options = { mode: 'ssh', host: 'unread-test-machine', port: 22 };
   const unreadStorage = accessKey() + ':unread'; localStorage.removeItem(unreadStorage); state.unread.clear();
@@ -5002,6 +5172,21 @@ async function checks(makeAndroidBridge) {
   api.savePreferences = savePreferenceRpc; $('error').hidden = true;
   applyTheme('invalid-theme'); check(document.documentElement.dataset.theme === 'system', 'Invalid theme did not fall back safely');
   await savePreferences({ theme: 'system' });
+  {
+    const previousLogo = api.logo, asked = [];
+    let kept = 'clover';
+    api.logo = async name => { asked.push(name); if (name) kept = name; return kept; };
+    await showLogo();
+    check($('logo-select').value === 'clover' && $('logo-select').closest('#settings-dialog') && !$('logo-select').closest('form'), 'Settings do not show the logo of this device');
+    $('logo-select').value = 'classic'; await $('logo-select').onchange();
+    check(kept === 'classic' && $('logo-select').value === 'classic' && !$('logo-select').disabled, 'The chosen logo was not saved');
+    api.logo = async () => { throw new Error('No logo today'); };
+    $('logo-select').value = 'clover'; await $('logo-select').onchange();
+    check($('logo-select').value === 'classic' && !$('error').hidden && !$('logo-select').disabled, 'Settings show a logo that could not be set');
+    api.logo = previousLogo; $('error').hidden = true;
+    check(asked.length === 2 && asked[0] === undefined, 'Opening settings changed the logo');
+    results.push('settings show the logo that this device keeps, change it, and go back when that fails');
+  }
   results.push('all six explicit themes have distinct palettes, persist across reloads, override system colors, and handle failed saves');
 
   resetThread(); state.active.clear(); state.queues.clear(); state.owned.clear();
@@ -7596,6 +7781,49 @@ async function checks(makeAndroidBridge) {
   followQueue.messages = []; await persistQueue(followQueue); state.queues.delete(followQueue.key);
   state.active.delete(state.thread.id); state.owned.delete(state.thread.id); resetThread();
   results.push('queued follow-ups keep the latest output visible through composer resizes, continue streaming, and preserve manual scrolling and anchored diffs');
+  {
+    const beforeRpc = api.rpc, box = $('prompt'), chat = { id: 'long-send-chat', cwd: '/work/project', status: { type: 'idle' } };
+    const height = async value => { box.style.minHeight = value; await paintDiff(); };
+    try {
+      let sent = 0;
+      api.rpc = async method => method === 'turn/start' ? { turn: { id: 'long-send-turn-' + ++sent, status: 'inProgress', items: [] } } : { data: [], nextCursor: null };
+      resetThread(); setThread(chat); state.connected = true; state.owned.add(chat.id); $('welcome').hidden = true;
+      renderItem({ id: 'long-send-reply', type: 'agentMessage', text: 'Earlier output.\n\n'.repeat(100) }, false, 'long-send-earlier');
+      updateBusy(); scrollToBottom(true); await paintDiff();
+      const roomy = $('timeline').clientHeight;
+      box.value = 'A long message.\n'.repeat(60); await height('220px');
+      check($('timeline').clientHeight < roomy - 60, 'The long message did not take space from the chat');
+      check(timelineView.following && timelineAtBottom() && $('jump-latest').hidden, 'A growing message box covered the end of the chat');
+      box.style.minHeight = '320px';
+      handleNotification({ method: 'item/started', params: { threadId: chat.id, turnId: 'long-send-earlier', item: { id: 'long-send-late', type: 'agentMessage', text: 'Late output. '.repeat(80) } } });
+      check(timelineView.following, 'Output that arrived while the message box grew stopped following');
+      await paintDiff();
+      check(timelineAtBottom() && $('jump-latest').hidden, 'The chat fell behind while the message box grew');
+      // Folding a phone makes the chat narrower, and all its lines break anew.
+      const fold = async width => { $('timeline').style.right = 'auto'; $('timeline').style.maxWidth = width; $('timeline').dispatchEvent(new Event('scroll')); await paintDiff(); await paintDiff(); };
+      renderItem({ id: 'long-send-wide', type: 'agentMessage', text: 'Words that need more lines on a narrow screen. '.repeat(60) }, false, 'long-send-earlier'); scrollToBottom(true); await paintDiff();
+      const wide = $('timeline').scrollHeight;
+      await fold('300px');
+      check($('timeline').scrollHeight > wide + 100, 'The narrow chat did not get longer');
+      check(timelineView.following && timelineAtBottom() && $('jump-latest').hidden, 'Folding the phone lost the end of the chat');
+      await fold('');
+      check(timelineView.following && timelineAtBottom() && $('jump-latest').hidden, 'Unfolding the phone lost the end of the chat');
+      $('timeline').scrollTop = 0; $('timeline').dispatchEvent(new Event('scroll'));
+      check(!timelineView.following, 'Scrolling up did not pause following');
+      await height('380px');
+      await fold('300px');
+      check(!timelineView.following && $('timeline').scrollTop === 0, 'Folding the phone moved a chat that is being read');
+      await fold('');
+      check(!timelineView.following && $('timeline').scrollTop === 0, 'A growing message box moved a chat that is being read');
+      await send(); await height('');
+      check(sent === 1 && timelineView.following && timelineAtBottom() && $('jump-latest').hidden, 'Sending a long message did not show it');
+      check($('messages').lastElementChild.classList.contains('userMessage') && $('messages').lastElementChild.getBoundingClientRect().bottom <= $('timeline').getBoundingClientRect().bottom + 1, 'The end of the sent message is out of view');
+    } finally {
+      box.style.minHeight = ''; box.value = ''; $('timeline').style.maxWidth = ''; $('timeline').style.right = ''; api.rpc = beforeRpc;
+      state.active.delete(chat.id); state.owned.delete(chat.id); resetThread();
+    }
+    results.push('sending shows the new message from wherever the chat was read, and a growing message box or a folded phone keeps the end of the chat in view');
+  }
   const diffCases = [
     ['const pattern = /驗證碼|認証コード/;', 'const pattern = /驗證碼|確認碼|認証コード/;', [], ['確認碼|']],
     ['const total = first + second;', 'const amount = first - second;', ['total', '+'], ['amount', '-']],

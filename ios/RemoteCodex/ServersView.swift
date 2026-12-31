@@ -17,11 +17,15 @@ enum TrustPrompt {
 /// The saved Macs and servers. `onDone` receives whether the chat page has to reconnect.
 struct ServersView: View {
     let store: ServerStore
+    let sharing: Sharing
     let onDone: (Bool) -> Void
     @State private var servers: [ServerProfile] = []
     @State private var current: UUID?
     @State private var path: [ServerProfile] = []
     @State private var changed = false
+    @State private var isShared = false
+    @State private var stops = false
+    @State private var problem: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -40,11 +44,25 @@ struct ServersView: View {
                         Text("Your code and commands run on that computer. This iPhone connects to it over SSH.")
                     }
                 }
+                Section {
+                    Toggle("Share with My iPhones", isOn: Binding(get: { isShared }, set: { $0 ? share() : (stops = true) }))
+                        .confirmationDialog("Stop sharing?", isPresented: $stops, titleVisibility: .visible) {
+                            Button("Stop Sharing", role: .destructive) {
+                                sharing.turnOff()
+                                refresh()
+                            }
+                        } message: { Text("Your iPhones keep the servers, settings and key they have now. Changes are no longer shared.") }
+                    if let problem { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+                } footer: {
+                    Text(isShared
+                        ? "Your servers, settings and the key that opens them are the same on all iPhones with your Apple Account and this app. iCloud Keychain carries them, encrypted end to end."
+                        : "Gives your servers, settings and this iPhone’s key to your other iPhones with this app. They need the same Apple Account and iCloud Keychain. Any of them can then open your servers.")
+                }
             }
             .navigationTitle("Servers")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: ServerProfile.self) { server in
-                EditServerView(server: server, isNew: !servers.contains { $0.id == server.id }) { saved in
+                EditServerView(server: server, isNew: !servers.contains { $0.id == server.id }, ring: sharing.ring, isShared: isShared) { saved in
                     store.save(saved)
                     onDone(true)
                 }
@@ -56,6 +74,20 @@ struct ServersView: View {
             }
         }
         .onAppear(perform: refresh)
+        .task {
+            // The first servers of a new iPhone may arrive while the person looks at this list.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                if sharing.sync() != Sharing.News() { changed = current != nil }
+                refresh()
+            }
+        }
+    }
+
+    private func share() {
+        problem = nil
+        do { try sharing.turnOn() } catch { problem = error.localizedDescription }
+        refresh()
     }
 
     private func row(_ server: ServerProfile) -> some View {
@@ -94,6 +126,7 @@ struct ServersView: View {
     private func refresh() {
         servers = store.servers
         current = store.current?.id
+        isShared = sharing.isOn
     }
 }
 
@@ -104,6 +137,8 @@ extension ServerProfile: Hashable {
 private struct EditServerView: View {
     let original: ServerProfile
     let isNew: Bool
+    let ring: KeyRing
+    let isShared: Bool
     let onSaved: (ServerProfile) -> Void
     @State private var server: ServerProfile
     @State private var port: String
@@ -115,9 +150,11 @@ private struct EditServerView: View {
     @State private var untrusted: String?
     @State private var check: Task<Void, Never>?
 
-    init(server: ServerProfile, isNew: Bool, onSaved: @escaping (ServerProfile) -> Void) {
+    init(server: ServerProfile, isNew: Bool, ring: KeyRing, isShared: Bool, onSaved: @escaping (ServerProfile) -> Void) {
         original = server
         self.isNew = isNew
+        self.ring = ring
+        self.isShared = isShared
         self.onSaved = onSaved
         _server = State(initialValue: server)
         _port = State(initialValue: String(server.port))
@@ -138,7 +175,7 @@ private struct EditServerView: View {
             }
             Section {
                 Picker("Key", selection: $server.usesImportedKey) {
-                    Text("This iPhone’s Key").tag(false)
+                    Text(isShared ? "My iPhones’ Key" : "This iPhone’s Key").tag(false)
                     Text("Existing Key").tag(true)
                 }
                 if server.usesImportedKey {
@@ -172,7 +209,7 @@ private struct EditServerView: View {
             } footer: {
                 Text(server.usesImportedKey
                     ? "Ed25519 and ECDSA keys without a passphrase work. The key stays in this iPhone’s Keychain."
-                    : "Add the public key as one line in ~/.ssh/authorized_keys on the server. The private key never leaves this iPhone.")
+                    : "Add the public key as one line in ~/.ssh/authorized_keys on the server. " + (isShared ? "Your iPhones share the private key through iCloud Keychain." : "The private key never leaves this iPhone."))
             }
             if let problem {
                 Section { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
@@ -192,7 +229,7 @@ private struct EditServerView: View {
         .navigationTitle(isNew ? "Add Server" : original.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            do { publicKey = try IdentityStore.phoneIdentity().publicKeyLine(comment: "remote-codex-iphone") }
+            do { publicKey = try ring.identities().first?.publicKeyLine(comment: "remote-codex-iphone") ?? "" }
             catch { problem = error.localizedDescription }
         }
         .onDisappear { check?.cancel() }
@@ -222,16 +259,21 @@ private struct EditServerView: View {
             do {
                 try candidate.validate()
                 var imported: SSHIdentity?
-                let identity: SSHIdentity
+                let identities: [SSHIdentity]
                 if candidate.usesImportedKey {
-                    if pastedKey.isEmpty, let saved = try IdentityStore.load(candidate.keyAccount) { identity = saved }
-                    else { identity = try SSHIdentity.parse(pastedKey); imported = identity }
-                } else { identity = try IdentityStore.phoneIdentity() }
-                let transport = try SSHTransport(profile: candidate, key: identity.privateKey())
+                    if pastedKey.isEmpty, let saved = try IdentityStore.load(candidate.keyAccount) { identities = [saved] }
+                    else {
+                        let pasted = try SSHIdentity.parse(pastedKey)
+                        identities = [pasted]
+                        imported = pasted
+                    }
+                } else { identities = try ring.identities() }
+                let transport = try SSHTransport(profile: candidate, identities: identities)
                 defer { transport.close() }
                 try await transport.authenticate()
                 try Task.checkCancellation()
                 if let imported { try IdentityStore.save(imported, account: candidate.keyAccount) }
+                else if !candidate.usesImportedKey, let key = transport.accepted { ring.accepted(key) }
                 onSaved(candidate)
             } catch is CancellationError {
             } catch SSHFailure.untrusted(let fingerprint) {

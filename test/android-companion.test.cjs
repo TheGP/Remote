@@ -720,7 +720,7 @@ test('excess concurrent requests can retry on the same socket', { timeout: 10000
   assert.deepEqual((await phone.rpc('metadata')).pins, []);
 });
 
-function mobileBridge(sent, storage = new Map()) {
+function mobileBridge(sent, storage = new Map(), clock = {}) {
   const errors = [];
   const bridge = { postMessage: line => sent.push(JSON.parse(line)) };
   const window = { remoteAndroid: bridge, remoteCodexMobile: true };
@@ -729,7 +729,9 @@ function mobileBridge(sent, storage = new Map()) {
     AbortController, AbortSignal, structuredClone,
     window, showError: error => errors.push(error.message), TextEncoder, crypto: require('node:crypto').webcrypto,
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
-    document: { body: { classList: { toggle() {} } } }, setTimeout, clearTimeout, addEventListener() {}
+    document: { body: { classList: { toggle() {} } } }, clearTimeout, addEventListener() {},
+    // Long timers of a page that is done must not keep the tests waiting.
+    setTimeout: (run, delay) => { const timer = setTimeout(run, delay); if (delay >= 20000) timer.unref(); return timer; }, ...clock
   });
   return { bridge, window, errors };
 }
@@ -912,6 +914,110 @@ test('Android preserves the companion startup failure across SSH channel closure
     close('The Android companion connection closed.');
   }
   assert.deepEqual(notices, [missing, missing, missing]);
+});
+
+test('leaving the phone app is no error, and a request that slept waits for its answer', async () => {
+  const sent = [], notices = [], timers = [];
+  let now = 0;
+  const { bridge, window } = mobileBridge(sent, new Map(), { Date: { now: () => now }, setTimeout: (run, delay) => timers.push({ run, delay }), clearTimeout() {} });
+  const receive = value => bridge.onmessage({ data: JSON.stringify(value) });
+  window.agent.onNotification(message => notices.push(message));
+  const settings = window.agent.settings();
+  receive({ id: sent.at(-1).id, result: { configured: true } });
+  await settings;
+  const connecting = window.agent.connect();
+  receive({ id: sent.at(-1).id, result: true });
+  await new Promise(resolve => setImmediate(resolve));
+  receive({ id: sent.at(-1).id, result: { machine: 'access:m1' } });
+  await connecting;
+
+  timers.length = 0;
+  const slept = window.agent.rpc('thread/list', {});
+  now = 600000; timers.at(-1).run();
+  assert.deepEqual(timers.map(timer => timer.delay), [95000, 10000]);
+  receive({ id: sent.at(-1).id, result: 'late' });
+  assert.equal(await slept, 'late');
+  const lost = window.agent.rpc('thread/list', {});
+  now += 95000; timers.at(-1).run();
+  await assert.rejects(lost, /did not respond/);
+
+  window.pauseRemoteAndroid();
+  assert.deepEqual(JSON.parse(JSON.stringify(notices.at(-1))), { method: 'connection/closed', params: { message: 'Paused. Reconnect to check for new messages.', paused: true } });
+});
+
+test('the phone app connects again by itself while it is open, and waits longer each time', async () => {
+  const sent = [], timers = [], settle = () => new Promise(resolve => setImmediate(resolve));
+  let now = 0, attempts = 0;
+  const { bridge, window } = mobileBridge(sent, new Map(), { Date: { now: () => now }, state: { options: {} },
+    setTimeout: (run, delay) => { const timer = { run, delay }; timers.push(timer); return timer; },
+    clearTimeout: timer => { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); } });
+  const receive = value => bridge.onmessage({ data: JSON.stringify(value) });
+  const retry = () => timers.find(timer => timer.delay <= 20000 && timer.delay >= 3000);
+  const settings = window.agent.settings();
+  receive({ id: sent.at(-1).id, result: { configured: true } });
+  await settings;
+  window.remoteCodexConnect = () => { attempts++; return window.agent.connect().catch(() => {}); };
+  const fail = async extra => { receive({ id: sent.at(-1).id, error: 'No signal.', ...extra }); await settle(); };
+  const fire = async () => { const timer = retry(); timers.splice(timers.indexOf(timer), 1); timer.run(); await settle(); };
+
+  window.remoteCodexConnect();
+  const waits = [];
+  for (let i = 0; i < 5; i++) { await fail({ retry: true }); waits.push(retry().delay); await fire(); }
+  assert.deepEqual(waits, [3000, 6000, 12000, 20000, 20000]);
+  assert.equal(attempts, 6);
+
+  receive({ id: sent.at(-1).id, result: true }); await settle();
+  receive({ id: sent.at(-1).id, result: { machine: 'access:m1' } }); await settle();
+  now = 60000;
+  receive({ notification: { method: 'connection/closed', params: { message: 'Lost.', retry: true } } }); await settle();
+  assert.equal(retry().delay, 3000, 'A connection that worked for a while starts over');
+  window.pauseRemoteAndroid();
+  assert.equal(retry(), undefined, 'A closed app does not connect');
+
+  window.resumeRemoteAndroid(); await settle();
+  await fail({});
+  assert.equal(retry(), undefined, 'A rejected key is not tried again');
+});
+
+test('the phone app sends the first questions of last time together, and drops answers that news has made old', async () => {
+  const machine = 'access:m1', storage = new Map(), settle = () => new Promise(resolve => setImmediate(resolve));
+  const plain = value => JSON.parse(JSON.stringify(value));
+  storage.set('android-last-draft:' + machine, JSON.stringify({ machine, kind: 'composer', threadId: 'one' }));
+  const open = async () => {
+    const sent = [], timers = [], { bridge, window } = mobileBridge(sent, storage, { setTimeout: (run, delay) => timers.push({ run, delay }), clearTimeout() {} });
+    const receive = value => bridge.onmessage({ data: JSON.stringify(value) });
+    const settings = window.agent.settings(); receive({ id: sent.at(-1).id, result: { configured: true } }); await settings;
+    const connecting = window.agent.connect(); receive({ id: sent.at(-1).id, result: true }); await settle();
+    sent.length = 0;
+    receive({ id: 3, result: { machine } }); await connecting;
+    const asked = () => sent.filter(entry => entry.method === 'rpc').map(entry => [entry.params.method, entry.params.params.threadId ?? null]);
+    const reply = (method, result) => receive({ id: sent.find(entry => entry.params.method === method).id, ...result });
+    return { agent: window.agent, sent, timers, receive, asked, reply };
+  };
+  const list = { limit: 50 }, turns = { threadId: 'one', sortDirection: 'desc', limit: 2 };
+  const first = await open();
+  assert.deepEqual(first.asked(), [], 'Nothing is known the first time');
+  for (const [method, params] of [['model/list', { limit: 100 }], ['thread/list', list], ['thread/turns/list', turns],
+    ['thread/turns/list', { ...turns, cursor: 'older' }], ['thread/turns/list', { ...turns, threadId: 'two' }], ['turn/start', { threadId: 'one' }]]) first.agent.rpc(method, params).catch(() => {});
+  first.timers.find(timer => timer.delay === 25000).run();
+
+  storage.set('android-last-draft:' + machine, JSON.stringify({ machine, kind: 'composer', threadId: 'three' }));
+  const second = await open(), later = { ...turns, threadId: 'three' };
+  assert.deepEqual(second.asked(), [['model/list', null], ['thread/list', null], ['thread/turns/list', 'three']], 'The last chat, no older pages, nothing that changes something');
+  second.reply('model/list', { result: { data: ['m'] } });
+  second.reply('thread/turns/list', { result: { data: ['t'] } });
+  assert.deepEqual(plain(await second.agent.rpc('model/list', { limit: 100 })), { data: ['m'] });
+  assert.equal(second.asked().length, 3, 'The waiting answer is used');
+  void second.agent.rpc('model/list', { limit: 100 });
+  assert.equal(second.asked().length, 4, 'and only once');
+  second.receive({ notification: { method: 'item/completed', params: { threadId: 'three', item: {} } } });
+  void second.agent.rpc('thread/turns/list', later);
+  assert.equal(second.asked().length, 5, 'News about the chat makes its answer old');
+  const threads = second.agent.rpc('thread/list', list);
+  second.reply('thread/list', { error: 'Server busy.' }); await settle();
+  assert.equal(second.asked().length, 6, 'A question that failed is asked again');
+  second.receive({ id: second.sent.at(-1).id, result: { data: [] } });
+  assert.deepEqual(plain(await threads), { data: [] });
 });
 
 test('Android drains a burst in order and abandons unsent requests on disconnect', async () => {

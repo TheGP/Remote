@@ -10,7 +10,7 @@ const { ClaudeCodeConnection } = require('../claude-code.cjs');
 
 const model = 'test-gateway-model';
 const token = 'test-private-gateway-token';
-async function fixture(t) {
+async function fixture(t, retryDelays = []) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-claude-test-'));
   fs.writeFileSync(path.join(directory, 'claude-code.json'), JSON.stringify({ ANTHROPIC_BASE_URL: 'https://example.invalid/api', ANTHROPIC_AUTH_TOKEN: token, ANTHROPIC_MODEL: model }), { mode: 0o600 });
   const previous = process.env.CLAUDE_CONFIG_DIR;
@@ -25,7 +25,7 @@ async function fixture(t) {
     child.kill = () => child.close(null);
     children.push(child);
     return child;
-  }, { directory });
+  }, { directory, retryDelays });
   connection.on('notification', message => notifications.push(message));
   const options = { mode: 'local', executablePath: process.execPath, localCwd: directory };
   t.after(() => {
@@ -47,6 +47,62 @@ function reply(child, text) {
   child.send({ type: 'result', subtype: 'success', is_error: false, result: text });
   child.close(0);
 }
+
+test('an order from the open Mac screen goes along with the window and without thinking, and the chat only shows the order', async t => {
+  const f = await fixture(t), c = f.connection, picture = { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'anBlZw==' } };
+  let looks = 0;
+  const asks = [];
+  c.macTools = given => { asks.push(given.asks); return []; };
+  c.macScreen = async () => { looks++; return [{ type: 'text', text: '<mac-screen>\nMail\n@e1 button “Send”' }, picture]; };
+  const thread = await f.thread(), order = { threadId: thread.id, input: [{ type: 'text', text: 'Open Mail' }], sandboxPolicy: { type: 'workspaceWrite' } };
+  const { turn } = await c.call('turn/start', { ...order, screen: true }), child = f.children.at(-1);
+  await new Promise(resolve => setImmediate(resolve));
+  const sent = child.messages[0].message.content;
+  assert.deepEqual(sent.map(part => part.type), ['text', 'text', 'image']);
+  assert.deepEqual([child.options.env.MAX_THINKING_TOKENS, JSON.parse(child.options.env.CLAUDE_CODE_EXTRA_BODY)], ['0', { thinking: { type: 'disabled' } }]);
+  assert.deepEqual(turn.items.map(item => item.content), [[{ type: 'text', text: 'Open Mail' }]]);
+  const look = f.notifications.find(message => message.method === 'item/completed' && message.params.item.tool === 'look');
+  assert.deepEqual(look.params.item.result.content, [{ type: 'text', text: 'Mail\n@e1 button “Send”' }]);
+  // A command that the chat may not run is declined without a question. A question by the AI itself still gets through.
+  child.send({ type: 'control_request', request_id: 'command', request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'b', input: { command: 'rm file' } } });
+  child.send({ type: 'control_request', request_id: 'question', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', tool_use_id: 'q', input: { questions: [{ question: 'Which one?', options: [] }] } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(child.messages.at(-1).response.request_id, 'command');
+  assert.equal(child.messages.at(-1).response.response.behavior, 'deny');
+  assert.deepEqual(f.notifications.filter(message => /request/i.test(message.method)).map(message => message.method), ['item/tool/requestUserInput']);
+  reply(child, 'Done'); await new Promise(resolve => setImmediate(resolve));
+
+  await f.start(await f.thread());
+  const plain = f.children.at(-1);
+  assert.notEqual(plain, child);
+  assert.deepEqual([plain.options.env.CLAUDE_CODE_EXTRA_BODY, plain.options.env.MAX_THINKING_TOKENS, looks], [process.env.CLAUDE_CODE_EXTRA_BODY, process.env.MAX_THINKING_TOKENS, 1]);
+  assert.deepEqual(asks, [false, true], 'only a written message asks before risky steps');
+});
+
+test('questions from the Mac tools reach the phone, and pictures of the Mac do not', async t => {
+  const f = await fixture(t), c = f.connection;
+  c.macTools = () => ['--mcp-config', 'mac'];
+  const thread = await f.thread(), turn = await f.start(thread), child = f.children.at(-1);
+  assert.deepEqual(child.args.slice(-2), ['--mcp-config', 'mac']);
+  const ask = (id, server) => child.send({ type: 'control_request', request_id: id, request: { subtype: 'elicitation', mcp_server_name: server, message: 'Click “Send” in Mail?', mode: 'form' } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  for (const [decision, action] of [['accept', 'accept'], ['decline', 'decline']]) {
+    ask(decision, 'remote-codex-mac'); await settle();
+    const question = f.notifications.filter(message => message.method === 'item/commandExecution/requestApproval').at(-1);
+    assert.deepEqual([question.params.threadId, question.params.turnId, question.params.command], [thread.id, turn.id, 'Click “Send” in Mail?']);
+    await c.respond(question.id, { decision }); await settle();
+    assert.equal(child.messages.at(-1).response.request_id, decision);
+    assert.equal(child.messages.at(-1).response.response.action, action);
+  }
+  ask('other', 'another-server'); await settle();
+  assert.equal(child.messages.at(-1).response.subtype, 'error');
+  child.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'tool_use', id: 'step', name: 'mcp__remote-codex-mac__click', input: { element: '@e1' } }] } });
+  child.send({ type: 'user', uuid: randomUUID(), message: { content: [{ type: 'tool_result', tool_use_id: 'step', content: [{ type: 'text', text: 'Mail' }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' } }] }] } });
+  await settle();
+  const step = f.notifications.filter(message => message.method === 'item/completed' && message.params.item.id === 'step').at(-1).params.item;
+  assert.deepEqual([step.server, step.tool, step.status, step.result.content], ['Mac', 'click', 'completed', [{ type: 'text', text: 'Mail' }]]);
+  reply(child, 'Done');
+});
 
 test('Claude Code launches with a private conversation MCP configuration file', async t => {
   const f = await fixture(t);
@@ -153,8 +209,9 @@ test('configured Claude Code model streams a turn, resumes the native session, a
   assert.ok(!JSON.stringify(catalog).includes(token));
   const thread = await f.thread(), first = await f.start(thread);
   const child = f.children[0];
-  assert.equal(child.options.env.ANTHROPIC_AUTH_TOKEN, token);
-  assert.equal(child.options.env.ANTHROPIC_BASE_URL, 'https://example.invalid/api');
+  // Claude Code reaches the gateway through the relay, so it never sees the real token.
+  assert.match(child.options.env.ANTHROPIC_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(child.options.env.ANTHROPIC_AUTH_TOKEN, /^[0-9a-f]{64}$/);
   assert.equal(child.args[child.args.indexOf('--permission-mode') + 1], 'default');
   assert.equal(child.args[child.args.indexOf('--session-id') + 1], thread.id);
   assert.equal(child.messages[0].uuid, first.id);
@@ -358,6 +415,15 @@ function nativePrompt(f, thread, turnId, prompt, replyText) {
   fs.appendFileSync(file, rows.map(JSON.stringify).join('\n') + '\n');
   return file;
 }
+
+test('the window that went along with an order never shows up in a saved chat', async t => {
+  const f = await fixture(t), c = f.connection, chat = { id: randomUUID(), cwd: f.directory };
+  nativePrompt(f, chat, randomUUID(), [{ type: 'text', text: 'Open Mail' }, { type: 'text', text: '<mac-screen>\nMail\n@e1 button “Send”' }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'anBlZw==' } }]);
+  await c.connect(f.options);
+  const [{ preview }] = (await c.call('thread/list', { cwd: f.directory, limit: 10 })).data, [turn] = (await c.call('thread/turns/list', { threadId: chat.id, limit: 10 })).data;
+  assert.equal(preview, 'Open Mail');
+  assert.deepEqual(turn.items[0].content, [{ type: 'text', text: 'Open Mail' }]);
+});
 
 test('Claude Code skips unreadable native files and malformed rows without blocking healthy chats', async t => {
   const f = await fixture(t), c = f.connection, diagnostics = [];
@@ -588,6 +654,238 @@ function deferred() {
   return { promise, resolve };
 }
 
+const tasks = (...types) => ({ type: 'system', subtype: 'background_tasks_changed', tasks: types.map((task_type, index) => ({ task_id: 'task-' + index, task_type })) });
+const says = (child, text) => child.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'text', text }] } });
+const result = (text, more) => ({ type: 'result', subtype: 'success', is_error: false, result: text, ...more });
+const report = { origin: { kind: 'task-notification' } };
+const until = async check => { for (let i = 0; i < 400 && !check(); i++) await new Promise(resolve => setImmediate(resolve)); assert.ok(check()); };
+const last = async (f, thread) => (await f.connection.call('thread/turns/list', { threadId: thread.id })).data[0];
+
+test('Claude Code keeps running after an answer until its helpers are done, and the message ends with their report', async t => {
+  const f = await fixture(t), thread = await f.thread(), turn = await f.start(thread), child = f.children[0];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const kills = []; child.kill = () => { kills.push(true); child.close(143); };
+  const done = () => f.notifications.filter(event => event.method === 'turn/completed');
+  child.send({ ...child.messages[0], isReplay: true });
+  child.send(tasks('local_agent', 'local_agent')); says(child, 'Two helpers are on it.'); child.send(result('Two helpers are on it.'));
+  t.mock.timers.tick(3600000);
+  assert.equal(child.stdin.writableEnded, false);
+  assert.deepEqual([kills.length, done().length], [0, 0]);
+  // The first helper reports back, and right after that the second one.
+  child.send(tasks('local_agent')); child.send({ type: 'system', subtype: 'status', status: 'requesting' });
+  t.mock.timers.tick(60000);
+  says(child, 'The first is done.'); child.send(tasks()); child.send(result('The first is done.', report));
+  t.mock.timers.tick(1000);
+  child.send({ type: 'system', subtype: 'status', status: 'requesting' });
+  t.mock.timers.tick(60000);
+  assert.deepEqual([kills.length, done().length, child.stdin.writableEnded], [0, 0, false]);
+  // Until then the person can still write to it.
+  const steering = f.connection.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'And hurry' }] });
+  child.send({ ...child.messages.at(-1), isReplay: true }); await steering;
+  says(child, 'All done.'); child.send(result('All done.', report));
+  t.mock.timers.tick(1500);
+  assert.equal(child.stdin.writableEnded, true);
+  // A process that does not end by itself is closed. That is not a failure of the answer.
+  t.mock.timers.tick(5000);
+  assert.equal(kills.length, 1);
+  assert.deepEqual(done().map(event => event.params.turn.status), ['completed']);
+  assert.deepEqual((await last(f, thread)).items.filter(item => item.type === 'agentMessage').map(item => item.text), ['Two helpers are on it.', 'The first is done.', 'All done.']);
+});
+
+test('the chat shows live what a helper of Claude Code does, and keeps its report', async t => {
+  const f = await fixture(t), thread = await f.thread(); await f.start(thread);
+  const child = f.children[0], task = (subtype, more) => child.send({ type: 'system', subtype, task_id: 'a', tool_use_id: 'agent', ...more });
+  const shown = () => f.notifications.filter(event => event.params?.item?.helper).map(event => event.params.item.helper);
+  child.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'tool_use', id: 'agent', name: 'Agent', input: { prompt: 'Look at the login' } }, { type: 'tool_use', id: 'shell', name: 'Bash', input: { command: 'ls' } }] } });
+  // A command that Claude Code waits for is no helper.
+  child.send({ type: 'system', subtype: 'task_started', task_id: 'b', tool_use_id: 'shell', task_type: 'local_bash', is_backgrounded: false, description: 'List' });
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
+  task('task_started', { task_type: 'local_agent', subagent_type: 'Explore', is_backgrounded: true, description: 'Check the login' });
+  assert.deepEqual(shown(), [{ kind: 'agent', type: 'Explore', title: 'Check the login', status: 'running', startedAtMs: 1000000 }]);
+  for (let step = 1; step <= 30; step++) { t.mock.timers.tick(200); task('task_progress', { description: 'Reading file ' + step, usage: { tool_uses: step, total_tokens: step * 1000 } }); }
+  assert.ok(shown().length <= 5, 'too much for a phone: ' + shown().length);
+  assert.match(shown().at(-1).activity, /^Reading file \d+$/);
+  // The tool's own result arrives while the helper works, and must not end it.
+  child.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent', content: 'Started ' + token }] } });
+  assert.equal(shown().at(-1).status, 'running');
+  assert.equal(shown().at(-1).steps, 30);
+  task('task_updated', { patch: { status: 'completed' } }); t.mock.timers.tick(50);
+  task('task_notification', { status: 'completed', summary: 'The login is fine. ' + token, usage: { tool_uses: 31, total_tokens: 7 } });
+  child.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'tool_use', id: 'second', name: 'Agent', input: {} }] } });
+  child.send({ type: 'system', subtype: 'task_started', task_id: 'c', tool_use_id: 'second', task_type: 'local_agent', is_backgrounded: true, description: 'Too slow' });
+  child.close(1);
+  const items = (await last(f, thread)).items;
+  assert.deepEqual(items.find(item => item.id === 'agent').helper, { kind: 'agent', type: 'Explore', title: 'Check the login', status: 'completed', startedAtMs: 1000000, activity: '', steps: 31, tokens: 30000, endedAtMs: 1006000, report: 'The login is fine. [redacted]' });
+  assert.equal(items.find(item => item.id === 'shell').helper, undefined);
+  assert.equal(items.find(item => item.id === 'second').helper.status, 'stopped');
+});
+
+test('a background shell that never ends does not keep a message open forever, and a finished helper without a report ends it soon', async t => {
+  const f = await fixture(t), shell = await f.thread(), quiet = await f.thread();
+  await f.start(shell); await f.start(quiet);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.children[0].send(tasks('local_bash')); says(f.children[0], 'The server runs.'); f.children[0].send(result('The server runs.'));
+  f.children[1].send(tasks('local_agent')); says(f.children[1], 'Working.'); f.children[1].send(result('Working.')); f.children[1].send(tasks());
+  t.mock.timers.tick(10000); t.mock.timers.tick(1500); t.mock.timers.tick(5000);
+  assert.deepEqual([(await last(f, shell)).status, (await last(f, quiet)).status], ['inProgress', 'completed']);
+  t.mock.timers.tick(600000); t.mock.timers.tick(1500); t.mock.timers.tick(5000);
+  assert.equal((await last(f, shell)).status, 'completed');
+});
+
+test('a report about helpers of an earlier message is not taken for the answer', async t => {
+  const f = await fixture(t), thread = await f.thread(); await f.start(thread, 'Second question');
+  const child = f.children[0];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  child.send(result('', { num_turns: 0, ...report }));
+  t.mock.timers.tick(60000);
+  assert.equal(child.closed, undefined);
+  assert.equal(child.stdin.writableEnded, false);
+  child.send({ ...child.messages[0], isReplay: true });
+  reply(child, 'Second answer');
+  const turn = await last(f, thread);
+  assert.deepEqual([turn.status, turn.items.at(-1).text], ['completed', 'Second answer']);
+});
+
+test('Claude Code starts again by itself after a crash and goes on in the same message', async t => {
+  const f = await fixture(t, [1, 1]), thread = await f.thread(), turn = await f.start(thread, 'Do two steps');
+  // It dies before it saved anything, so the message is sent again as it was.
+  f.children[0].close(1);
+  assert.equal((await f.connection.call('thread/read', { threadId: thread.id })).thread.status.type, 'active');
+  const notice = f.notifications.find(event => event.method === 'error').params;
+  assert.deepEqual([notice.willRetry, notice.turnId], [true, turn.id]);
+  assert.match(notice.error.message, /exit code 1[^]*Trying again by itself \(1 of 2\)/);
+  await until(() => f.children[1]?.messages.length);
+  assert.deepEqual(f.children[1].messages, f.children[0].messages);
+  assert.ok(f.children[1].args.includes('--session-id'));
+  // Now a step is done and saved. Claude Code only gets a hidden message to go on.
+  const file = nativePrompt(f, thread, turn.id, 'Do two steps');
+  f.children[1].send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'tool_use', id: 'one', name: 'Bash', input: { command: 'one' } }] } });
+  f.children[1].send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'one', content: 'ok' }] } });
+  f.children[1].send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'tool_use', id: 'two', name: 'Bash', input: { command: 'two' } }] } });
+  f.children[1].close(null);
+  await until(() => f.children[2]?.messages.length);
+  const [hidden] = f.children[2].messages;
+  assert.equal(hidden.isSynthetic, true);
+  assert.notEqual(hidden.uuid, turn.id);
+  assert.match(hidden.message.content[0].text, /Go on with it from where you stopped/);
+  assert.equal(f.children[2].args[f.children[2].args.indexOf('--resume') + 1], file);
+  // What the old process still says does not count.
+  f.children[1].emit('close', 1);
+  f.children[2].send({ ...hidden, isReplay: true });
+  reply(f.children[2], 'Both steps are done');
+  const saved = await last(f, thread);
+  assert.deepEqual([saved.id, saved.status, saved.error], [turn.id, 'completed', undefined]);
+  assert.deepEqual(saved.items.map(item => item.type + ':' + (item.status || '')), ['userMessage:', 'commandExecution:completed', 'commandExecution:failed', 'agentMessage:']);
+  assert.equal(f.notifications.filter(event => event.method === 'turn/completed').length, 1);
+  assert.equal(f.notifications.filter(event => event.method === 'turn/started').length, 1);
+});
+
+test('Claude Code tries again after passing API errors and empty answers, but not after errors that would stay', async t => {
+  const f = await fixture(t, [1]), error = (text, status) => ({ type: 'result', subtype: 'success', is_error: true, result: text, ...(status && { api_error_status: status }) });
+  for (const [prompt, answer, tries] of [
+    ['a', error('API Error: API returned an empty or malformed response (HTTP 200)'), true], ['b', error('API Error: 529 Overloaded', 529), true], ['c', error('API Error: 429 slow down', 429), true],
+    ['d', { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [] }, true], ['e', result(''), true],
+    ['f', error('API Error: 400 prompt is too long', 400), false], ['g', error('API Error: 401 wrong key', 401), false], ['h', error('Not logged in'), false], ['/compact', result(''), false], ['i', result('Fine'), false]]) {
+    const thread = await f.thread(); await f.start(thread, prompt);
+    const child = f.children.at(-1), before = f.children.length;
+    if (answer.is_error) child.send({ type: 'assistant', uuid: randomUUID(), message: { model: '<synthetic>', content: [{ type: 'text', text: answer.result || '' }] } });
+    child.send(answer); child.close(answer.is_error ? 1 : 0);
+    if (!tries) { await new Promise(resolve => setTimeout(resolve, 15)); assert.equal(f.children.length, before, prompt); continue; }
+    await until(() => f.children.length > before && f.children.at(-1).messages.length);
+    reply(f.children.at(-1), 'Now it worked');
+    const turn = await last(f, thread);
+    assert.deepEqual([turn.status, turn.items.filter(item => item.text?.startsWith('API Error')).length], ['completed', 0], prompt);
+  }
+});
+
+const gone = `There's an issue with the selected model (${model}). It may not exist or you may not have access to it.`;
+const fails = (child, text, status) => {
+  child.send({ type: 'assistant', uuid: randomUUID(), message: { model: '<synthetic>', content: [{ type: 'text', text }] } });
+  child.send({ type: 'result', subtype: 'success', is_error: true, result: text, api_error_status: status });
+};
+
+test('a model that just answered and is suddenly unknown is asked again, but a wrong model name fails at once', async t => {
+  const f = await fixture(t, [1]), wrong = await f.thread(); await f.start(wrong);
+  fails(f.children[0], gone, 404); f.children[0].close(1);
+  const failed = await last(f, wrong);
+  assert.deepEqual([failed.status, failed.items.length], ['failed', 1]);
+  assert.match(failed.error.message, /HTTP 404[^]*issue with the selected model/);
+  // It worked a moment ago in the same message.
+  const thread = await f.thread(), { id } = await f.start(thread); says(f.children[1], 'Step one.');
+  nativePrompt(f, thread, id, 'Hello', 'Step one.');
+  fails(f.children[1], gone, 404); f.children[1].close(1);
+  await until(() => f.children[2]?.messages.length);
+  says(f.children[2], 'Step two.'); f.children[2].send(result('Step two.')); f.children[2].close(0);
+  const turn = await last(f, thread);
+  assert.deepEqual([turn.status, turn.items.slice(1).map(item => item.text)], ['completed', ['Step one.', 'Step two.']]);
+  // And here in the message before.
+  await f.start(thread, 'Next');
+  fails(f.children[3], gone, 404); f.children[3].close(1);
+  await until(() => f.children[4]?.messages.length);
+});
+
+test('the main agent goes on after a passing error while its helpers keep working', async t => {
+  const f = await fixture(t, [1000, 5000]), thread = await f.thread(), turn = await f.start(thread), child = f.children[0];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const kills = []; child.kill = () => { kills.push(true); child.close(143); };
+  const notices = () => f.notifications.filter(event => event.method === 'error').map(event => event.params);
+  child.send({ ...child.messages[0], isReplay: true });
+  child.send(tasks('local_agent', 'local_agent')); says(child, 'Two helpers are on it.');
+  fails(child, gone, 404);
+  assert.deepEqual([notices().length, notices()[0].willRetry, notices()[0].turnId], [1, true, turn.id]);
+  t.mock.timers.tick(999); assert.equal(child.messages.length, 1);
+  t.mock.timers.tick(1); assert.equal(child.messages.length, 2);
+  const [, hidden] = child.messages;
+  assert.equal(hidden.isSynthetic, true);
+  assert.match(hidden.message.content[0].text, /Helpers that you started still work/);
+  // It fails once more, and before the next try a helper reports back, which wakes the main agent as well.
+  child.send({ ...hidden, isReplay: true }); fails(child, 'API Error: 529 Overloaded', 529);
+  assert.equal(notices().length, 2);
+  child.send(tasks('local_agent')); child.send({ type: 'system', subtype: 'status', status: 'requesting' });
+  t.mock.timers.tick(60000);
+  assert.equal(child.messages.length, 2);
+  says(child, 'The first is done.'); child.send(result('The first is done.', report));
+  t.mock.timers.tick(3600000);
+  assert.deepEqual([f.children.length, kills.length, child.stdin.writableEnded], [1, 0, false]);
+  // The person can stop it while it waits for the next try.
+  fails(child, gone, 404);
+  await f.connection.call('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+  t.mock.timers.tick(5000);
+  assert.deepEqual([child.messages.filter(message => message.type === 'user').length, kills.length], [2, 1]);
+  const saved = await last(f, thread);
+  assert.deepEqual([saved.status, saved.items.slice(1).map(item => item.text)], ['interrupted', ['Two helpers are on it.', 'The first is done.']]);
+});
+
+test('Claude Code gives up after its tries, says why, and can be stopped while it waits', async t => {
+  const f = await fixture(t, [1, 60000]), stopped = await f.thread(), turn = await f.start(stopped);
+  const warning = '[claude-code:unrecognized_model] {"model":"' + model + '","query_source":"sdk"}\n';
+  f.children[0].close(1); await until(() => f.children[1]?.messages.length); f.children[1].close(1);
+  await assert.rejects(f.connection.call('turn/steer', { threadId: stopped.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Hello?' }] }), /starting again/);
+  await f.connection.call('turn/interrupt', { threadId: stopped.id, turnId: turn.id });
+  assert.equal((await last(f, stopped)).status, 'interrupted');
+  f.connection.retryDelays = [1];
+  const thread = await f.thread(); await f.start(thread);
+  f.children[2].close(1); await until(() => f.children[3]?.messages.length);
+  f.children[3].stderr.write(warning); await new Promise(resolve => setImmediate(resolve)); f.children[3].close(137);
+  const failed = await last(f, thread);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error.message, 'Claude Code did not finish successfully.\nIt stopped before it was done (exit code 137).');
+  assert.equal(f.children.length, 4);
+});
+
+test('reports of helpers and hidden messages never show up as if the person wrote them', async t => {
+  const f = await fixture(t), thread = await f.thread(), id = randomUUID();
+  const file = nativePrompt(f, thread, id, 'Start helpers', 'On it');
+  const row = more => fs.appendFileSync(file, JSON.stringify({ sessionId: thread.id, cwd: thread.cwd, timestamp: new Date().toISOString(), uuid: randomUUID(), ...more }) + '\n');
+  row({ type: 'user', ...report, message: { content: '<task-notification>done</task-notification>' } });
+  row({ type: 'assistant', message: { content: [{ type: 'text', text: 'They are done' }] } });
+  row({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] } });
+  row({ type: 'user', isMeta: true, message: { content: 'Go on' } });
+  await f.connection.call('thread/list', {});
+  const { data } = await f.connection.call('thread/turns/list', { threadId: thread.id });
+  assert.deepEqual(data.map(turn => turn.items.map(item => item.text || item.content[0].text)), [['Start helpers', 'On it', 'They are done']]);
+});
+
 test('an older native discovery cannot erase history found by a newer send', async t => {
   const f = await fixture(t), c = f.connection;
   const thread = await f.thread(), first = await f.start(thread);
@@ -653,7 +951,7 @@ test('a disconnected history read cannot overwrite a replacement connection turn
   const rejected = assert.rejects(c.call('thread/turns/list', { threadId: thread.id }), /connection changed/);
   await entered.promise;
   c.disconnect();
-  const replacement = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory });
+  const replacement = new ClaudeCodeConnection(c.spawnProcess, { directory: f.directory, retryDelays: [] });
   try {
     await replacement.connect(f.options);
     const next = (await replacement.call('turn/start', { threadId: thread.id, model, input: [{ type: 'text', text: 'New failed message' }] })).turn;

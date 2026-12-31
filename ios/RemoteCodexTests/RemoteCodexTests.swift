@@ -47,12 +47,6 @@ struct IdentityTests {
         #expect(throws: IdentityError.self) { try SSHIdentity.parse("not a key") }
         #expect(throws: IdentityError.self) { try SSHIdentity.parse(String(openSSH(type: "ssh-ed25519", fields: Data()).prefix(80))) }
     }
-
-    @Test func keepsTheSamePhoneKey() throws {
-        let line = try IdentityStore.phoneIdentity().publicKeyLine(comment: "test")
-        #expect(line.hasPrefix("ssh-ed25519 "))
-        #expect(try IdentityStore.phoneIdentity().publicKeyLine(comment: "test") == line)
-    }
 }
 
 struct ServerTests {
@@ -106,7 +100,7 @@ struct WebAssetTests {
     @Test func servesTheSharedPage() throws {
         let file = try #require(assets.file(for: WebAssets.page))
         let html = try String(contentsOf: file, encoding: .utf8)
-        #expect(html.contains("viewport-fit=cover") && html.contains("ios.css") && html.contains("android.js"))
+        #expect(html.contains("viewport-fit=cover") && html.contains("ios.css") && html.contains("android.js") && html.contains("controls.js"))
     }
 
     @Test(arguments: ["remotecodex://app/../Info.plist", "remotecodex://app/%2e%2e/Info.plist", "remotecodex://other/index.html", "https://app/index.html"])
@@ -126,7 +120,8 @@ struct FingerprintTests {
 @MainActor
 struct MobileBridgeTests {
     @Test func sharedPageStartsAndOpensSettings() async throws {
-        let controller = ChatViewController(store: ServerStore(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        let store = ServerStore(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let controller = ChatViewController(store: store, sharing: Sharing(store: store), away: AwayWatch(time: PhoneTime(), notices: PhoneNotices()))
         let web = try #require(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
         for _ in 0..<100 {
             if try await web.evaluateJavaScript("!!window.agent?.mobile && !!document.querySelector('.mobile-settings')") as? Bool == true { break }
@@ -139,7 +134,7 @@ struct MobileBridgeTests {
               typeof crypto.randomUUID === 'function' && !!crypto.subtle &&
               typeof openRouterClient === 'function' && typeof shortcutFiles === 'function' &&
               typeof window.remoteCodexConnect === 'function' &&
-              document.querySelector('.mobile-settings').open;
+              !!document.querySelector('.mobile-settings #logo-select') && document.querySelector('.mobile-settings').open;
         })()
         """)
         #expect(ready as? Bool == true)

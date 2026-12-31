@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <application android:allowBackup="false" android:label="Remote" android:icon="@drawable/remote_codex_launcher"
         android:theme="@style/AppTheme" android:usesCleartextTraffic="false">
         <service android:name=".WorkflowService" android:exported="false" android:stopWithTask="true"
@@ -10,11 +12,21 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keep an interactive SSH session alive for user-started coding workflows until their queued steps finish or stop." />
         </service>
-        <activity android:name=".MainActivity" android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode" android:exported="true" android:windowSoftInputMode="adjustResize">
+        <activity android:name=".MainActivity" android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode" android:exported="true" android:windowSoftInputMode="adjustResize" />
+        <!-- One entry on the home screen for each logo. Settings switches one on and the others off. -->
+        <activity-alias android:name=".LogoClassic" android:targetActivity=".MainActivity" android:exported="true"
+            android:enabled="true" android:icon="@drawable/remote_codex_launcher">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+        <activity-alias android:name=".LogoClover" android:targetActivity=".MainActivity" android:exported="true"
+            android:enabled="false" android:icon="@drawable/remote_codex_launcher_clover">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

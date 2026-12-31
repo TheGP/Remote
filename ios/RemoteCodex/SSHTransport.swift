@@ -13,6 +13,11 @@ private let companionCommand = #"""
 exec /bin/sh -c 'base="$HOME/.local/share/remote-codex-android"; if [ -x "$base/relay" ]; then exec "$base/relay"; fi; export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"; if command -v remote-codex-android >/dev/null 2>&1; then exec remote-codex-android; fi; exec node "$base/app/android/companion/relay.cjs" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/remote-codex-android/control.sock"'
 """#
 
+/// The screen helper is a Mac app of its own, because macOS gives screen access to apps and not to SSH.
+private let screenCommand = #"""
+exec /bin/sh -c 'helper="$HOME/.local/share/remote-codex-screen/Remote Codex Screen.app/Contents/MacOS/RemoteCodexScreen"; if [ -x "$helper" ]; then exec "$helper" --connect; fi; if [ "$(uname -s)" != Darwin ]; then echo "The live screen works with Macs only." >&2; else echo "The screen helper is not installed on this Mac." >&2; fi; exit 127'
+"""#
+
 enum SSHFailure: LocalizedError, Equatable {
     case untrusted(fingerprint: String)
     case rejected(user: String)
@@ -40,24 +45,31 @@ func hostFingerprint(_ key: NIOSSHPublicKey) -> String {
 /// One SSH connection running the companion relay. Requests and responses are lines of JSON.
 final class SSHTransport: @unchecked Sendable {
     private let profile: ServerProfile
-    private let key: NIOSSHPrivateKey
+    private let identities: [SSHIdentity]
+    private let keys: [NIOSSHPrivateKey]
     private let group = MultiThreadedEventLoopGroup.singleton
     private let lock = NSLock()
     private var connection: Channel?
     private var exec: Channel?
     private var isClosed = false
+    private var opened: SSHIdentity?
 
-    init(profile: ServerProfile, key: NIOSSHPrivateKey) throws {
+    /// Offers the keys one after the other.
+    init(profile: ServerProfile, identities: [SSHIdentity]) throws {
         try profile.validate()
         self.profile = profile
-        self.key = key
+        self.identities = identities
+        keys = try identities.map { try $0.privateKey() }
     }
+
+    /// The key that the server accepted.
+    var accepted: SSHIdentity? { lock.withLock { opened } }
 
     /// Checks the server's identity and signs in.
     func authenticate() async throws {
         let loop = group.next()
         let signedIn = loop.makePromise(of: Void.self)
-        let login = LoginState(user: profile.user, key: key, trusted: profile.fingerprint)
+        let login = LoginState(user: profile.user, keys: keys, trusted: profile.fingerprint)
         let channel: Channel
         do {
             channel = try await ClientBootstrap(group: loop)
@@ -80,7 +92,8 @@ final class SSHTransport: @unchecked Sendable {
             signedIn.fail(error)
             throw SSHFailure.unreachable("Could not reach \(profile.host) on port \(profile.port). Check that the server is on and this iPhone can reach its network.")
         }
-        let timeout = loop.scheduleTask(in: .seconds(15)) {
+        // A weak phone signal can take this long. Starting over would only take longer.
+        let timeout = loop.scheduleTask(in: .seconds(35)) {
             signedIn.fail(SSHFailure.unreachable("The SSH server did not finish signing in."))
             channel.close(promise: nil)
         }
@@ -88,9 +101,19 @@ final class SSHTransport: @unchecked Sendable {
         guard adopt(channel) else { channel.close(promise: nil); throw SSHFailure.closed }
         do { try await signedIn.futureResult.get() }
         catch { channel.close(promise: nil); throw error }
+        if let index = try? await loop.submit({ login.offered - 1 }).get(), identities.indices.contains(index) { lock.withLock { opened = identities[index] } }
     }
 
     func open(onLine: @escaping @Sendable (String) -> Void, onClosed: @escaping @Sendable (String) -> Void) async throws {
+        try await run(companionCommand, failure: "SSH connected, but the companion command could not start.") { CompanionHandler(onLine: onLine, onClosed: onClosed) }
+    }
+
+    /// Runs the screen helper on this connection instead of the companion.
+    func openScreen(onData: @escaping @Sendable (Data) -> Void, onClosed: @escaping @Sendable (String?) -> Void) async throws {
+        try await run(screenCommand, failure: "SSH connected, but the screen helper could not start.") { ScreenHandler(onData: onData, onClosed: onClosed) }
+    }
+
+    private func run(_ command: String, failure: String, _ handler: @escaping @Sendable () -> any ChannelHandler) async throws {
         try await authenticate()
         guard let connection = lock.withLock({ connection }) else { throw SSHFailure.closed }
         let child = connection.eventLoop.makePromise(of: Channel.self)
@@ -99,7 +122,7 @@ final class SSHTransport: @unchecked Sendable {
                 let ssh = try connection.pipeline.syncOperations.handler(type: NIOSSHHandler.self)
                 ssh.createChannel(child) { channel, _ in
                     channel.eventLoop.makeCompletedFuture {
-                        try channel.pipeline.syncOperations.addHandler(CompanionHandler(onLine: onLine, onClosed: onClosed))
+                        try channel.pipeline.syncOperations.addHandler(handler())
                     }
                 }
             } catch { child.fail(error) }
@@ -107,10 +130,10 @@ final class SSHTransport: @unchecked Sendable {
         do {
             let channel = try await child.futureResult.get()
             guard lock.withLock({ if isClosed { return false }; exec = channel; return true }) else { throw SSHFailure.closed }
-            try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExecRequest(command: companionCommand, wantReply: false)).get()
+            try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExecRequest(command: command, wantReply: false)).get()
         } catch {
             close()
-            throw SSHFailure.unreachable("SSH connected, but the companion command could not start.")
+            throw SSHFailure.unreachable(failure)
         }
     }
 
@@ -126,6 +149,12 @@ final class SSHTransport: @unchecked Sendable {
         }
     }
 
+    /// Bytes for the screen helper. A closed connection reports itself, so nothing is thrown here.
+    func send(_ data: Data) {
+        guard let channel = lock.withLock({ exec }), channel.isActive else { return }
+        channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(channel.allocator.buffer(bytes: data))), promise: nil)
+    }
+
     func close() {
         let channel = lock.withLock { isClosed = true; defer { connection = nil; exec = nil }; return connection }
         channel?.close(promise: nil)
@@ -136,17 +165,19 @@ final class SSHTransport: @unchecked Sendable {
     }
 }
 
-/// Offers one key to a server whose host key matches the confirmed fingerprint. Used only on its event loop.
+/// Offers the keys to a server whose host key matches the confirmed fingerprint. Used only on its event loop.
+extension SSHTransport: ScreenLink, LineLink {}
+
 private final class LoginState: NIOSSHClientUserAuthenticationDelegate, NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     private let user: String
-    private let key: NIOSSHPrivateKey
+    private let keys: [NIOSSHPrivateKey]
     private let trusted: String
-    private var offered = false
+    private(set) var offered = 0
     private(set) var failure: SSHFailure?
 
-    init(user: String, key: NIOSSHPrivateKey, trusted: String) {
+    init(user: String, keys: [NIOSSHPrivateKey], trusted: String) {
         self.user = user
-        self.key = key
+        self.keys = keys
         self.trusted = trusted
     }
 
@@ -160,14 +191,14 @@ private final class LoginState: NIOSSHClientUserAuthenticationDelegate, NIOSSHCl
 
     func nextAuthenticationType(availableMethods: NIOSSHAvailableUserAuthenticationMethods,
                                 nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>) {
-        guard !offered, availableMethods.contains(.publicKey) else {
+        guard offered < keys.count, availableMethods.contains(.publicKey) else {
             let error = SSHFailure.rejected(user: user)
             failure = error
             nextChallengePromise.fail(error)
             return
         }
-        offered = true
-        nextChallengePromise.succeed(.init(username: user, serviceName: "", offer: .privateKey(.init(privateKey: key))))
+        nextChallengePromise.succeed(.init(username: user, serviceName: "", offer: .privateKey(.init(privateKey: keys[offered]))))
+        offered += 1
     }
 }
 
@@ -191,8 +222,36 @@ private final class LoginHandler: ChannelInboundHandler {
         context.close(promise: nil)
     }
 
-    func channelInactive(context: ChannelHandlerContext) {
+    /// swift-nio-ssh keeps to itself that the connection ended. This is called every time, and does nothing after signing in.
+    func handlerRemoved(context: ChannelHandlerContext) {
         signedIn.fail(login.failure ?? .unreachable("The server closed the SSH connection while signing in."))
+    }
+}
+
+private final class ScreenHandler: ChannelInboundHandler {
+    typealias InboundIn = SSHChannelData
+    private let onData: @Sendable (Data) -> Void
+    private var onClosed: (@Sendable (String?) -> Void)?
+    private var errors = Data()
+
+    init(onData: @escaping @Sendable (Data) -> Void, onClosed: @escaping @Sendable (String?) -> Void) {
+        self.onData = onData
+        self.onClosed = onClosed
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let message = unwrapInboundIn(data)
+        guard case .byteBuffer(let buffer) = message.data else { return }
+        if message.type == .stdErr { errors.append(contentsOf: buffer.readableBytesView.prefix(maxCompanionErrorBytes - errors.count)) }
+        else { onData(Data(buffer.readableBytesView)) }
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        let line = String(decoding: errors, as: UTF8.self).split(whereSeparator: \.isNewline).last.map(String.init)
+        onClosed?(line)
+        onClosed = nil
         context.fireChannelInactive()
     }
 }

@@ -62,7 +62,7 @@ const bundles = new Map();
 function bundleFor(provider) {
   if (!bundles.has(provider)) {
     const names = ['agent-launch.cjs', 'thread-list.cjs', 'title-icons.js', 'token-usage.cjs',
-      ...(provider === 'claude' ? ['claude-code.cjs'] : ['zcode.cjs', 'zcode-usage.mjs', 'zcode-host.mjs'])];
+      ...(provider === 'claude' ? ['claude-code.cjs', 'mac-tools.cjs', 'model-relay.cjs'] : ['zcode.cjs', 'zcode-usage.mjs', 'zcode-host.mjs'])];
     const files = Object.fromEntries(names.map(name => [name, fs.readFileSync(path.join(__dirname, name), 'utf8')]));
     bundles.set(provider, gzipSync(JSON.stringify(files)).toString('base64'));
   }

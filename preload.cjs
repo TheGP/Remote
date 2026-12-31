@@ -34,6 +34,7 @@ function machineBridge(prefix = '') {
     openLink: (href, context) => ipcRenderer.invoke('open-link', href, context),
     linkMenu: (href, context) => ipcRenderer.invoke('link-menu', href, context),
     preferences: () => ipcRenderer.invoke('preferences'),
+    logo: name => transport.invoke('logo', name),
     exportShortcuts: shortcuts => ipcRenderer.invoke('export-shortcuts', shortcuts),
     importShortcuts: existing => ipcRenderer.invoke('import-shortcuts', existing),
     savePreferences: (patch, expectedShortcuts) => ipcRenderer.invoke('save-preferences', patch, expectedShortcuts),

@@ -4,7 +4,7 @@ const { defaultFolder, spawnSsh } = require('./shared-schedules.cjs');
 
 const companionFiles = [
   'android/companion/server.cjs', 'android/companion/shared-agent.cjs', 'android/companion/relay.cjs', 'android/companion/remote-codex-android.service',
-  'agent-launch.cjs', 'agent-pool.cjs', 'claude-code.cjs', 'diagnostics.cjs', 'package.json', 'preferences.cjs', 'shortcut-files.js', 'providers.cjs', 'queues.cjs',
+  'agent-launch.cjs', 'agent-pool.cjs', 'claude-code.cjs', 'diagnostics.cjs', 'mac-tools.cjs', 'model-relay.cjs', 'package.json', 'preferences.cjs', 'shortcut-files.js', 'providers.cjs', 'queues.cjs',
   'remote-agent.cjs', 'scheduler.cjs', 'shared-schedules-host.cjs', 'shared-schedules.cjs', 'sync-state.cjs', 'thread-list.cjs', 'title-icons.js', 'token-usage.cjs', 'transport.cjs', 'workflow-rules.js', 'zcode.cjs', 'zcode-host.mjs', 'zcode-usage.mjs'
 ];
 const command = `/bin/sh -c 'set -eu; umask 077;

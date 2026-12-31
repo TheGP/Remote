@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "com.thegp.remotecodex"
     compileSdk = 36
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         applicationId = "com.thegp.remotecodex"
@@ -13,7 +14,12 @@ android {
         targetSdk = 36
         versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1
         versionName = providers.gradleProperty("releaseVersion").orNull ?: "0.1.0-dev"
+        externalNativeBuild.cmake.arguments += "-DANDROID_STL=c++_shared"
     }
+
+    externalNativeBuild.cmake.path = file("src/main/cpp/CMakeLists.txt")
+    // The engine picks its processor module from the installed files, so they cannot stay packed.
+    packaging.jniLibs.useLegacyPackaging = true
 
     val keyPath = System.getenv("REMOTE_CODEX_ANDROID_KEYSTORE")
     if (!keyPath.isNullOrBlank()) {
@@ -51,7 +57,7 @@ val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
             filter { line: String ->
                 if (line.contains("machine-settings.") || line.contains("src=\"machines.js\"")) ""
                 else if (line.contains("src=\"renderer.js\"")) {
-                    "  <link rel=\"stylesheet\" href=\"android.css\">\n  <script src=\"openrouter.js\" defer></script>\n  <script src=\"shortcut-files.js\" defer></script>\n  <script src=\"android.js\" defer></script>\n" + line
+                    "  <link rel=\"stylesheet\" href=\"android.css\">\n  <script src=\"openrouter.js\" defer></script>\n  <script src=\"shortcut-files.js\" defer></script>\n  <script src=\"android.js\" defer></script>\n  <script src=\"dictation.js\" defer></script>\n" + line
                 } else line
             }
         }

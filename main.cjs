@@ -9,6 +9,7 @@ const { AgentPool, agentId, agentTarget, poolOptions: connectionOptions } = requ
 const { PinStore } = require('./pins.cjs');
 const { QueueStore } = require('./queues.cjs');
 const { PreferencesStore, shortcutFile, parseShortcutFile } = require('./preferences.cjs');
+const { AppLogo } = require('./app-logo.cjs');
 const { readImage } = require('./images.cjs');
 const { openWebLink, openFileLink, parseFileLink } = require('./links.cjs');
 const { mapProjectPath } = require('./path-mapping.js');
@@ -1171,9 +1172,16 @@ app.whenReady().then(async () => {
     for (const session of sessions.values()) if (session.pause(event, true)) pending = true;
     if (!pending) sessions.forEach(session => session.dispose());
   });
-  if (process.platform === 'darwin') app.dock.setIcon(path.join(__dirname, 'assets/icon.png'));
+  const logo = new AppLogo(profile);
+  const showLogo = () => { if (process.platform === 'darwin') app.dock.setIcon(logo.image); else window?.setIcon(logo.image); };
+  showLogo();
+  ipcMain.handle('logo', (event, name) => {
+    checkSender(event);
+    if (name !== undefined) { logo.choose(name); showLogo(); }
+    return logo.name;
+  });
   const createWindow = () => {
-    window = new BrowserWindow({ width: 1180, height: 800, minWidth: 800, minHeight: 580, show: !smoke, title: 'Remote', icon: path.join(__dirname, 'assets/icon.png'), backgroundColor: '#f9f9f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    window = new BrowserWindow({ width: 1180, height: 800, minWidth: 800, minHeight: 580, show: !smoke, title: 'Remote', icon: logo.image, backgroundColor: '#f9f9f6', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

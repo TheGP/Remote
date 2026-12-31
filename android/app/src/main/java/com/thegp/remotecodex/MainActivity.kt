@@ -1,10 +1,13 @@
 package com.thegp.remotecodex
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -38,6 +41,7 @@ private const val assetHost = "appassets.androidplatform.net"
 private const val assetOrigin = "https://" + assetHost
 private const val appPage = assetOrigin + "/assets/index.html"
 private const val selectKeyRequest = 1
+private const val microphoneRequest = 2
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
@@ -45,6 +49,8 @@ class MainActivity : Activity() {
     private val profileStore by lazy { getSharedPreferences("server-profile", MODE_PRIVATE) }
     private val tools by lazy { MobileTools(this) }
     private val pairingKey by lazy { PairingKey(this) }
+    private val dictation by lazy { Dictation.of(this) }
+    private var microphoneAllowed: ((Boolean) -> Unit)? = null
     private var transport: SshTransport? = null
     private var transportError: String? = null
     private var runningWorkflow = false
@@ -200,6 +206,8 @@ class MainActivity : Activity() {
             "app/cancelRouter" -> tools.cancelRouter(data.optLong("id"))
             "app/router", "app/import", "app/export", "app/image" ->
                 tools.handle(id, request.getString("method"), data) { result, error -> answer(reply, id, result, error) }
+            "app/logo" -> runCatching { chooseLogo(data.optString("name")) }
+                .fold({ answer(reply, id, it) }, { answer(reply, id, error = "Android could not change the logo.") })
             "app/pair" -> { showPairing(); answer(reply, id, JSONObject.NULL) }
             "app/copy" -> {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Remote", data.optString("text")))
@@ -213,6 +221,15 @@ class MainActivity : Activity() {
                 }
                 try { startActivity(Intent(Intent.ACTION_VIEW, target)); answer(reply, id, JSONObject.NULL) }
                 catch (_: Exception) { answer(reply, id, error = "Could not open the link.") }
+            }
+            "app/dictation" -> {
+                dictation.onChange = { status ->
+                    web.keepScreenOn = dictation.listening
+                    post(reply, JSONObject().put("notification", JSONObject().put("method", "dictation/changed").put("params", status)).toString())
+                }
+                dictation.act(data.optString("action"), ::askForMicrophone)
+                web.keepScreenOn = dictation.listening
+                answer(reply, id, dictation.status())
             }
             "app/connect" -> {
                 val options = loadProfile()
@@ -258,6 +275,33 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Each logo is an entry of its own for the home screen, and only the chosen one is switched on. */
+    private fun chooseLogo(name: String): String {
+        val classic = ComponentName(this, "com.thegp.remotecodex.LogoClassic")
+        val clover = ComponentName(this, "com.thegp.remotecodex.LogoClover")
+        if (name.isNotEmpty()) {
+            require(name == "classic" || name == "clover")
+            val (shown, hidden) = if (name == "clover") clover to classic else classic to clover
+            packageManager.setComponentEnabledSetting(shown, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
+            packageManager.setComponentEnabledSetting(hidden, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+        }
+        return if (packageManager.getComponentEnabledSetting(clover) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) "clover" else "classic"
+    }
+
+    private fun askForMicrophone(answer: (Boolean) -> Unit) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { answer(true); return }
+        microphoneAllowed = answer
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), microphoneRequest)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != microphoneRequest) return
+        // An empty answer means that the question was interrupted, not refused.
+        if (grantResults.isNotEmpty()) microphoneAllowed?.invoke(grantResults[0] == PackageManager.PERMISSION_GRANTED)
+        microphoneAllowed = null
+    }
+
     private fun answer(reply: JavaScriptReplyProxy, id: Long, result: Any = JSONObject.NULL, error: String? = null, deliveryUnknown: Boolean = false) {
         val message = JSONObject().put("id", id)
         if (error == null) message.put("result", result) else message.put("error", error)
@@ -293,6 +337,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         foreground = false
+        // Android gives the microphone to apps on screen only. What was said so far is still written down.
+        dictation.stop()
         if (!runningWorkflow) pauseSession()
         super.onStop()
     }
@@ -309,6 +355,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         if (runningWorkflow) stopService(workflowService)
         trustDialog?.dismiss()
+        if (!isChangingConfigurations) dictation.onChange = null
         if (::web.isInitialized) web.destroy()
         tools.close()
         worker.execute { transport?.close() }
