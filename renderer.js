@@ -692,17 +692,12 @@ $('completion-sound').onchange = async () => {
 };
 $('preview-completion-sound').onclick = () => playCompletionSound(true);
 
-// With conversations from several computers in one list, the open one names its own.
-function renderMachineBadge() {
-  const server = state.thread ? state.thread.server : projects.data.find(project => project.id === projects.selected)?.server;
-  $('machine-badge').textContent = isLocal() ? 'LOCAL' : server || 'REMOTE';
-}
 function connectionLabels() {
   if (!state.options) return;
   const local = isLocal();
   const name = agentName();
   $('server-host').textContent = local ? 'This machine' : state.options.host;
-  renderMachineBadge();
+  $('machine-badge').textContent = local ? 'LOCAL' : 'REMOTE';
   if (api?.mobile) $('prompt').placeholder = `Message ${name}…`;
   $('welcome-eyebrow').textContent = local ? `${name.toUpperCase()} ON YOUR MACHINE` : 'A LOCAL WINDOW TO YOUR SERVER';
   $('welcome-description').textContent = `Talk to ${name} here. Your code and commands run on ${local ? 'this' : 'your remote'} machine.`;
@@ -1499,7 +1494,7 @@ function readSidebarSnapshot() {
   } catch {}
   return null;
 }
-const sidebarThread = thread => ({ id: thread.id, name: titleOf(thread).slice(0, 300), projectId: thread.projectId || null, createdAt: thread.createdAt, ...(thread.server && { server: thread.server }) });
+const sidebarThread = thread => ({ id: thread.id, name: titleOf(thread).slice(0, 300), projectId: thread.projectId || null, createdAt: thread.createdAt });
 function writeSidebarSnapshot(snapshot) {
   const key = sidebarSnapshotKey(), value = JSON.stringify(snapshot);
   if (localStorage.getItem(key) !== value) localStorage.setItem(key, value);
@@ -1550,7 +1545,7 @@ function saveSidebar(preview, listed) {
     writeSidebarSnapshot({
       threads: merge(state.threads.slice(0, 500).map(sidebarThread), preview?.threads, 500),
       pinned: sidebarPins(preview),
-      projects: merge(projects.data.slice(0, 100).map(({ id, name, pinned, server }) => ({ id, name: name.slice(0, 300), ...(pinned && { pinned }), ...(server && { server }) })), preview?.projects, 100)
+      projects: merge(projects.data.slice(0, 100).map(({ id, name }) => ({ id, name: name.slice(0, 300) })), preview?.projects, 100)
     });
   } catch (error) { trace('threads.cache.failed', { error: error.message }); }
 }
@@ -1717,10 +1712,9 @@ function reconcileChildren(parent, children) {
   }
   return true;
 }
-const sidebarRecentHeading = Symbol(), sidebarEmpty = Symbol(), sidebarPinnedProjects = Symbol(), sidebarOtherProjects = Symbol();
+const sidebarRecentHeading = Symbol(), sidebarEmpty = Symbol();
 let sidebarRows = new Map(), sidebarGroups = new Map();
 function renderThreads() {
-  renderMachineBadge();
   if (threadDrag.source || threadPress && threadPress.options === state.options) { threadDrag.renderPending = true; return; }
   threadDrag.renderPending = false;
   const list = $('threads');
@@ -1767,18 +1761,12 @@ function renderThreads() {
     const projectId = thread.projectId || null;
     const cached = Boolean(cachedRows?.has(thread.id));
     const titleMatch = Boolean(search) && titleMatches(thread);
-    const server = !projectId && thread.server || null;
-    const signature = JSON.stringify([projectId, cached, titleMatch, server]);
+    const signature = JSON.stringify([projectId, cached, titleMatch]);
     let entry = sidebarRows.get(thread.id);
     if (entry?.signature !== signature) {
       const container = document.createElement('div'); container.className = 'thread-row';
       const button = document.createElement('button'); button.className = 'thread'; button.dataset.threadId = thread.id;
       const name = document.createElement('strong'); button.append(name);
-      if (server) {
-        const globe = document.createElement('span'); globe.className = 'thread-server'; globe.title = server; globe.setAttribute('role', 'img'); globe.setAttribute('aria-label', `On ${server}`);
-        globe.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>';
-        button.append(globe);
-      }
       const pin = document.createElement('button'); pin.className = 'pin-thread'; pin.innerHTML = pinIcon;
       entry = { signature, container, button, name, pin };
       if (!cached) button.oncontextmenu = event => { event.preventDefault(); showThreadMenu(entry.thread, event.clientX, event.clientY); };
@@ -1828,19 +1816,6 @@ function renderThreads() {
     if (pin.disabled !== pinDisabled) pin.disabled = pinDisabled;
     return container;
   };
-  const heading = text => {
-    const label = document.createElement('div'); label.className = 'list-heading thread-group'; label.textContent = text;
-    return label;
-  };
-  // Only a companion that follows the Codex app reports pinned projects, and lists them first.
-  const hasPinnedProjects = visibleProjects.some(project => project.pinned);
-  let projectHeading = null;
-  const startProjects = key => {
-    if (!hasPinnedProjects || key === projectHeading) return;
-    projectHeading = key;
-    section(key, '', () => ({ element: heading(key === sidebarPinnedProjects ? 'PINNED' : 'PROJECTS') }));
-  };
-  if (pinned.length) startProjects(sidebarPinnedProjects);
   children.push(...pinned.map(row));
   const projectMembers = new Map();
   for (const thread of available) if (projectIds.has(thread.projectId) && matchesSearch(thread)) {
@@ -1856,7 +1831,6 @@ function renderThreads() {
     const hiddenBySearch = Boolean(search && !members.length);
     const collapsed = !search && projects.collapsed.has(project.id);
     if (!hiddenBySearch) hasProjectGroups = true;
-    if (!hiddenBySearch) startProjects(project.pinned ? sidebarPinnedProjects : sidebarOtherProjects);
     const { element, conversations, toggle, arrow, create, map, empty, more } = section(project.id, JSON.stringify([project, cached]), () => {
       const group = document.createElement('section'); group.className = 'project-group'; group.dataset.projectId = project.id;
       if (!cached && !project.needsFolder) bindThreadDrop(group, project.id);
@@ -1867,12 +1841,6 @@ function renderThreads() {
       const arrow = document.createElement('span'); arrow.className = 'project-arrow'; arrow.setAttribute('aria-hidden', 'true');
       arrow.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>';
       const name = document.createElement('strong'); name.textContent = project.name; toggle.append(arrow, name);
-      if (project.server) {
-        const server = document.createElement('span'); server.className = `project-server ${project.serverStatus || ''}`;
-        const label = document.createElement('span'); label.textContent = project.server; server.append(label);
-        toggle.append(server);
-        toggle.title = [`${project.server}: ${project.serverError || project.serverStatus || 'saved list'}`, toggle.title].join('\n');
-      }
       toggle.onclick = () => {
         if (projects.collapsed.has(project.id)) projects.collapsed.delete(project.id); else projects.collapsed.add(project.id);
         localStorage.setItem(accessKey() + ':collapsed-projects', JSON.stringify([...projects.collapsed])); renderThreads();
@@ -1892,8 +1860,7 @@ function renderThreads() {
         map = document.createElement('button'); map.className = 'project-more'; map.textContent = 'Choose folder on this computer…';
         map.onclick = () => chooseSharedProjectFolder(project).catch(showError);
       }
-      const empty = document.createElement('p'); empty.className = 'project-empty';
-      empty.textContent = project.serverError || (project.serverStatus === 'connecting' ? `Connecting to ${project.server}…` : 'No conversations yet');
+      const empty = document.createElement('p'); empty.className = 'project-empty'; empty.textContent = 'No conversations yet';
       const more = document.createElement('button'); more.className = 'project-more'; more.textContent = 'Load more conversations';
       more.onclick = () => loadMoreConversations(more, project.id);
       group.append(conversations);
@@ -1918,12 +1885,16 @@ function renderThreads() {
     }
     reconcileChildren(conversations, projectRows);
   }
+  const heading = text => {
+    const label = document.createElement('div'); label.className = 'list-heading thread-group'; label.textContent = text;
+    return label;
+  };
   if (visibleProjects.length) {
-    const { element, label, hint } = section(null, JSON.stringify([Boolean(initialPreview), hasPinnedProjects]), () => {
+    const { element, label, hint } = section(null, Boolean(initialPreview), () => {
       const element = document.createElement('section'); element.className = 'other-conversations'; element.setAttribute('aria-label', 'Other conversations');
       if (!initialPreview) bindThreadDrop(element, null);
       const hint = document.createElement('p'); hint.className = 'project-empty'; hint.textContent = 'Drop conversations here';
-      return { element, label: heading(hasPinnedProjects ? 'RECENT' : 'OTHER CONVERSATIONS'), hint };
+      return { element, label: heading('OTHER CONVERSATIONS'), hint };
     });
     element.hidden = Boolean(search && !recent.length);
     element.toggleAttribute('data-search-hidden', element.hidden);
@@ -1972,22 +1943,10 @@ async function loadProjects() {
   for (const project of projects.data) if (failed.has(identityProvider(project.id)) && !data.some(entry => entry.id === project.id)) data.push(project);
   reportProviderErrors(errors, 'project/list', providers);
   projects.data = data;
-  applyFoldedProjects(data);
   projects.catalogFresh = !errors.length;
   if (!data.some(project => project.id === projects.selected)) projects.selected = null;
   for (const id of projects.expanded) if (!data.some(project => project.id === id)) projects.expanded.delete(id);
   return true;
-}
-// A project folded in the Codex app starts folded here. After that, each device keeps its own choice.
-function applyFoldedProjects(data) {
-  const key = accessKey() + ':folded-projects';
-  let known = [];
-  try { known = JSON.parse(localStorage.getItem(key)) || []; } catch {}
-  const added = data.filter(project => typeof project.collapsed === 'boolean' && !known.includes(project.id));
-  if (!added.length) return;
-  for (const project of added) if (project.collapsed) projects.collapsed.add(project.id);
-  localStorage.setItem(key, JSON.stringify([...known, ...added.map(project => project.id)]));
-  localStorage.setItem(accessKey() + ':collapsed-projects', JSON.stringify([...projects.collapsed]));
 }
 async function refreshProjects() { if (state.connected && await loadProjects()) await loadThreads(); }
 async function expandProject(project, load = true) {
@@ -2731,7 +2690,7 @@ function setThread(thread, reuseSidebar = false) {
   projects.selected = thread.projectId || null;
   if (state.pinnedIds.has(thread.id)) state.pinnedThreads.set(thread.id, thread);
   $('thread-title').textContent = displayedTitle(thread);
-  $('thread-path').textContent = thread.cwd; renderMachineBadge();
+  $('thread-path').textContent = thread.cwd;
   renderConversationNote();
   $('welcome').hidden = true;
   const keepDraftSettings = api.draft && drafts.target && ($('prompt').value || state.images.length);

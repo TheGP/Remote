@@ -1,6 +1,6 @@
 # Remote Codex for iPhone
 
-The iPhone app uses the same chat page as the desktop and Android apps and connects over SSH to the Mac or Linux server where Codex or Claude Code runs. It needs iOS 18 or newer. The scope matches the [Android app](../android/README.md): shared pins, shortcuts and schedules work, while file editing, image attachments, ZCode and Claude Code are outside this build.
+The iPhone app uses the same chat page as the desktop and Android apps and connects over SSH to the Mac or Linux server where Codex or Claude Code runs. It needs iOS 18 or newer. The scope matches the [Android app](../android/README.md): shared pins, shortcuts and schedules work, while file editing, image attachments and ZCode are outside this build.
 
 On iPhone Duo the layout follows the screen:
 
@@ -42,21 +42,11 @@ The phone can also chat with the Claude Code command-line tool, with or without 
 npm run companion:mac -- --on me@other-mac --claude
 ```
 
-This needs Node.js 24 or newer on the other Mac. It installs Claude Code there if it is missing, using the official installer, then starts the companion and asks for one short test reply. Leave out `--on` to set up the Mac you are on. Folders given with `--workspace` are folders on the other Mac.
-
-Without further options, Claude Code uses the login of that account. To use another Anthropic-compatible service, add its address and model:
-
-```bash
-npm run companion:mac -- --on me@other-mac --claude-url https://gateway.example/api --claude-model some-model
-```
-
-The command asks for the token without showing it and stores it only on the other Mac, in `~/.config/remote-codex/claude-code.json`, readable by that account alone. Settings that get no reply are not kept. Use `--claude-token` to enter a new token. The settings apply to chats from the phone and the desktop app; `claude` in a terminal keeps its own.
+Install Node.js 24 or newer and sign in to Claude Code on the target Mac first. The companion uses the same login or existing `~/.config/remote-codex/claude-code.json` settings as Remote on that Mac. Omit `--on` for a local install. The `--workspace` folder is on the target Mac.
 
 A reply keeps running when the phone locks or loses its connection, and an open question is shown again when you return. Archiving and Codex projects are not available for Claude Code chats on the phone: choose a folder with **Browse** instead.
 
 A sleeping Mac cannot be reached. Away from its network, the phone needs a route to it, such as a VPN. Do not expose SSH to the internet for this.
-
-If the Codex app is installed on that computer, the phone shows its projects, their order and pins, and the projects it keeps on other servers. The companion only reads the app’s files. It reaches those servers with the computer’s own SSH keys and uses the Codex server already running there; it never installs or starts one. Renaming, pinning and reordering projects stay in the Codex app. To show only this computer’s conversations instead, add `"codexApp": false` to `~/.config/remote-codex-android/config.json` and run the installer again.
 
 Linux servers use the [Android companion setup](../android/README.md#companion-on-the-shared-server).
 

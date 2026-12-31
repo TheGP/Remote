@@ -15,7 +15,7 @@ class SharedClaude {
     });
     this.agent.on('diagnostic', entry => { for (const phone of this.phones) phone.emit('diagnostic', entry); });
   }
-  get busy() { return this.agent.runs.size > 0 || this.agent.starting.size > 0; }
+  get busy() { return this.agent.runs.size > 0 || (this.agent.locks ?? this.agent.starting).size > 0; }
   async attach(phone) {
     // The first phone to return loads a changed model, address or token, unless a reply is still running.
     const reload = !this.agent.ready || !this.phones.size && !this.busy;

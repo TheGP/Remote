@@ -1,5 +1,4 @@
 const fs = require('node:fs');
-const os = require('node:os');
 const net = require('node:net');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -12,7 +11,6 @@ const { SharedSchedules, sharingOptions, serverKey, writePrivate } = require('..
 const { ScheduleStore, scheduleDraftSource } = require('../../scheduler.cjs');
 const { normalizeShortcuts, reorderShortcuts, validateMessagePin } = require('../../preferences.cjs');
 const { stateKey } = require('../../sync-state.cjs');
-const { CodexApp, CodexAppPool } = require('./codex-app.cjs');
 const { SharedClaude, ClaudePhone } = require('./claude.cjs');
 
 const rpcMethods = Object.freeze([
@@ -28,19 +26,17 @@ const maxPendingRequests = 24;
 const editingTtl = 20000;
 const shortcutKey = stateKey('shortcuts', 'access:local', 'shortcuts');
 
-function localConnection(config) {
-  const connection = new CodexConnection();
-  const open = connection.connectLocalProxy.bind(connection);
-  connection.connect = () => open({ localCwd: config.workspace, executablePath: config.codexPath });
-  return connection;
-}
-
-function createAgentPool(config, { create = () => localConnection(config), claude } = {}) {
+function createAgentPool(config, claude) {
   const registry = {
     codex: {
       id: 'codex', name: 'Codex', methods: [...new Set([...rpcMethods, 'thread/search'])], defaultEnabled: config.codex !== false,
       options: value => ({ ...connectionOptions(value), executablePath: config.codexPath || '' }),
-      create
+      create: () => {
+        const connection = new CodexConnection();
+        const open = connection.connectLocalProxy.bind(connection);
+        connection.connect = () => open({ localCwd: config.workspace, executablePath: config.codexPath });
+        return connection;
+      }
     },
     ...(claude && { claude: { ...providers.claude, methods: providers.claude.methods.filter(method => rpcMethods.includes(method)), defaultEnabled: true, create: () => new ClaudePhone(claude) } })
   };
@@ -48,13 +44,7 @@ function createAgentPool(config, { create = () => localConnection(config), claud
 }
 
 function connectionFactory(config, claude = config.claude ? new SharedClaude({ workspace: config.workspace, executablePath: config.claudePath }) : null) {
-  let make = () => createAgentPool(config, { claude });
-  if (config.codex !== false && config.codexApp !== false) {
-    const app = new CodexApp({ home: process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), file: path.join(path.dirname(config.runnerFile), 'projects.json') });
-    // The Codex app's other servers run only Codex.
-    make = () => new CodexAppPool(app, create => createAgentPool(config, create ? { create } : { claude }));
-  }
-  return Object.assign(() => make(), { close: () => claude?.close() });
+  return Object.assign(() => createAgentPool(config, claude), { close: () => claude?.close() });
 }
 
 function readConfig(file, socket) {
@@ -62,7 +52,7 @@ function readConfig(file, socket) {
   const options = connectionOptions({ mode: 'ssh', host: saved.desktopHost, port: saved.desktopPort, cwd: saved.workspace, sharedServer: true });
   if (!saved.desktopHost || !saved.workspace || !path.isAbsolute(saved.database || '') || !path.isAbsolute(socket || '') ||
       [saved.codexPath, saved.claudePath].some(value => value && !path.isAbsolute(value)) ||
-      [saved.dispatchSchedules, saved.codexApp, saved.codex, saved.claude].some(value => value !== undefined && typeof value !== 'boolean')) throw new Error('Invalid companion configuration.');
+      [saved.dispatchSchedules, saved.codex, saved.claude].some(value => value !== undefined && typeof value !== 'boolean')) throw new Error('Invalid companion configuration.');
   if (saved.codex === false && !saved.claude) throw new Error('Turn on Codex or Claude Code in the companion configuration.');
   const runnerFile = path.join(path.dirname(path.resolve(file)), 'runner.json');
   return { ...saved, socket, runnerFile, options, workspace: options.cwd, machine: connectionKey(options) };

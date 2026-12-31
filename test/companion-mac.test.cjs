@@ -5,8 +5,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { EventEmitter, once } = require('node:events');
-const { PassThrough } = require('node:stream');
-const { prepare, check, findCodex, stableNode, askHidden, setUpClaude, installOn } = require('../scripts/companion-mac.cjs');
+const { prepare, check, findCodex, stableNode, installOn } = require('../scripts/companion-mac.cjs');
 
 const posix = { skip: process.platform === 'win32' && 'needs POSIX sockets' };
 
@@ -95,7 +94,12 @@ test('Mac setup can use Claude Code without Codex and add it later', posix, t =>
   const first = prepare({ home: dir, codex, host: 'me@studio.local', workspace: dir });
   const edited = { ...JSON.parse(fs.readFileSync(first.files.config, 'utf8')), workspace: '/changed' };
   fs.writeFileSync(first.files.config, JSON.stringify(edited));
+  const gateway = path.join(dir, '.config/remote-codex/claude-code.json');
+  fs.mkdirSync(path.dirname(gateway), { recursive: true });
+  const settings = JSON.stringify({ ANTHROPIC_MODEL: 'custom' });
+  fs.writeFileSync(gateway, settings);
   prepare({ home: dir, codex, claude: true });
+  assert.equal(fs.readFileSync(gateway, 'utf8'), settings);
   assert.deepEqual(JSON.parse(fs.readFileSync(first.files.config, 'utf8')), { ...edited, claude: true });
   assert.equal(fs.statSync(first.files.config).mode & 0o077, 0);
 
@@ -116,55 +120,6 @@ test('Mac setup survives a Homebrew update of Node', posix, t => {
   assert.equal(stableNode('/Users/me/.nvm/versions/node/v24/bin/node'), '/Users/me/.nvm/versions/node/v24/bin/node');
 });
 
-test('Claude Code setup keeps the token private and only when it works', posix, async t => {
-  const { dir } = home(t), file = path.join(dir, '.config/remote-codex/claude-code.json');
-  const claude = path.join(dir, '.local/bin/claude'), runs = [], questions = [];
-  let working = true, answer = 'first-token';
-  const run = (command, args, options) => {
-    runs.push({ command, args, options });
-    if (command === '/bin/bash') { fs.mkdirSync(path.dirname(claude), { recursive: true }); fs.writeFileSync(claude, '', { mode: 0o755 }); return { status: 0 }; }
-    return working ? { status: 0, stdout: '{"is_error":false,"result":"OK"}' } : { status: 1, stdout: JSON.stringify({ is_error: true, result: `401 for ${options.env.ANTHROPIC_AUTH_TOKEN}` }) };
-  };
-  const ask = async question => { questions.push(question); return answer; };
-  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
-  const previousPath = process.env.PATH, previousLog = console.log;
-  process.env.PATH = '/usr/bin:/bin'; console.log = () => {};
-  t.after(() => { process.env.PATH = previousPath; console.log = previousLog; });
-  if (['/opt/homebrew/bin/claude', '/usr/local/bin/claude'].some(name => fs.existsSync(name))) return t.skip('Claude Code is installed for every account');
-
-  await assert.rejects(setUpClaude({ url: 'http://gateway.test' }, { home: dir, run, ask }), /https/);
-  await setUpClaude({ url: 'https://gateway.test/api', model: 'big' }, { home: dir, run, ask });
-  assert.match(runs[0].args[1], /claude\.ai\/install\.sh/);
-  assert.match(questions[0], /gateway\.test/);
-  assert.deepEqual(saved(), { ANTHROPIC_BASE_URL: 'https://gateway.test/api', ANTHROPIC_MODEL: 'big', ANTHROPIC_AUTH_TOKEN: 'first-token' });
-  assert.equal(fs.statSync(file).mode & 0o077, 0);
-  assert.equal(runs[1].options.env.ANTHROPIC_AUTH_TOKEN, 'first-token');
-  assert.ok(!JSON.stringify(runs[1].args).includes('first-token'));
-
-  await setUpClaude({ url: 'https://gateway.test/api', model: 'small' }, { home: dir, run, ask });
-  assert.equal(questions.length, 1, 'A saved token is not asked for again');
-  assert.equal(saved().ANTHROPIC_MODEL, 'small');
-
-  working = false; answer = 'wrong-token';
-  await assert.rejects(setUpClaude({ newToken: true }, { home: dir, run, ask }), error => /401 for \[token\]/.test(error.message));
-  await assert.rejects(setUpClaude({ url: 'https://other.test' }, { home: dir, run, ask }), /could not get a reply/);
-  assert.deepEqual([saved().ANTHROPIC_BASE_URL, saved().ANTHROPIC_AUTH_TOKEN], ['https://gateway.test/api', 'first-token'], 'A failed change keeps the working settings');
-});
-
-test('the token prompt shows nothing and accepts a paste', async () => {
-  const terminal = () => Object.assign(new PassThrough(), { isTTY: true, raw: [], setRawMode(value) { this.raw.push(value); } });
-  const input = terminal(), output = new PassThrough();
-  const answer = askHidden('Token: ', input, output);
-  input.write('\x1b[200~sk-secrex\x1b[201~'); input.write('\x7ft\r');
-  assert.equal(await answer, 'sk-secret');
-  assert.deepEqual(input.raw, [true, false]);
-  assert.equal(String(output.read()), 'Token: \n');
-  const cancelled = terminal(), pending = askHidden('Token: ', cancelled, new PassThrough());
-  cancelled.write('abc\x03');
-  await assert.rejects(pending, /Cancelled/);
-  assert.throws(() => askHidden('Token: ', new PassThrough()), /terminal/);
-});
-
 test('setup for another Mac copies the installer and runs it there', posix, t => {
   const { dir } = home(t), calls = [];
   const run = (command, args, options) => {
@@ -172,7 +127,7 @@ test('setup for another Mac copies the installer and runs it there', posix, t =>
     calls.push({ args, options });
     return calls.length === 1 ? { status: 0, stdout: Buffer.from(`Welcome\n${dir}/remote-codex.abc123\n`) } : { status: 0 };
   };
-  assert.equal(installOn('me@studio.test', { port: '2200', claude: true, 'claude-model': "a'b" }, run), 0);
+  assert.equal(installOn('me@studio.test', { port: '2200', claude: true, workspace: "a'b" }, run), 0);
   const [upload, install] = calls;
   assert.deepEqual(upload.args.slice(0, 3), ['-T', '-p', '2200']);
   const listed = spawnSync('/usr/bin/tar', ['-tf', '-'], { input: upload.options.input, encoding: 'utf8' }).stdout;
@@ -182,7 +137,7 @@ test('setup for another Mac copies the installer and runs it there', posix, t =>
   fs.mkdirSync(path.join(folder, 'scripts'), { recursive: true });
   fs.writeFileSync(path.join(folder, 'scripts/companion-mac.cjs'), 'console.log(JSON.stringify(process.argv.slice(2))); process.exit(3);');
   const result = spawnSync('/bin/sh', ['-c', install.args.at(-1)], { encoding: 'utf8', env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, SHELL: '/bin/sh', HOME: dir } });
-  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), ['--host', 'me@studio.test', '--port', '2200', '--claude-model', "a'b", '--claude']);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), ['--host', 'me@studio.test', '--port', '2200', '--workspace', "a'b", '--claude']);
   assert.equal(result.status, 3);
   assert.equal(fs.existsSync(folder), false);
   assert.throws(() => installOn('-oProxyCommand=x', {}, run), /SSH host/);
