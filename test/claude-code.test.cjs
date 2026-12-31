@@ -658,7 +658,11 @@ const tasks = (...types) => ({ type: 'system', subtype: 'background_tasks_change
 const says = (child, text) => child.send({ type: 'assistant', uuid: randomUUID(), message: { content: [{ type: 'text', text }] } });
 const result = (text, more) => ({ type: 'result', subtype: 'success', is_error: false, result: text, ...more });
 const report = { origin: { kind: 'task-notification' } };
-const until = async check => { for (let i = 0; i < 400 && !check(); i++) await new Promise(resolve => setImmediate(resolve)); assert.ok(check()); };
+const until = async check => {
+  const deadline = Date.now() + 3000;
+  while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
+  assert.ok(check());
+};
 const last = async (f, thread) => (await f.connection.call('thread/turns/list', { threadId: thread.id })).data[0];
 
 test('Claude Code keeps running after an answer until its helpers are done, and the message ends with their report', async t => {
