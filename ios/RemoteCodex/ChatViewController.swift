@@ -152,7 +152,7 @@ final class ChatViewController: UIViewController {
     private func connect(_ id: Int) {
         guard let profile = store.current else { answer(id, false); return }
         let page = page
-        Task {
+        Task { [self] in
             closeTransport()
             transportError = nil
             var session: SSHTransport?
