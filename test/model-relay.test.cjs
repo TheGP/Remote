@@ -76,6 +76,44 @@ test('the relay passes a stream on, adds the real token and refuses everyone els
   assert.equal((await ask('/v1/broken', '{}')).status, 502);
 });
 
+test('a model that just answered and is suddenly unknown is asked again, for the main agent and its helpers alike', async t => {
+  const seen = [], plan = [];
+  const gateway = http.createServer((request, response) => {
+    request.resume().on('end', () => {
+      const [status, text] = plan.shift(); seen.push(status);
+      response.writeHead(status, { 'content-type': status === 200 ? 'text/event-stream' : 'application/json' }); response.end(text);
+    });
+  });
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  const start = retryDelays => startRelay({ base: `http://127.0.0.1:${gateway.address().port}`, token: 'real', retryDelays, request: ({ agent, ...options }) => http.request(options) });
+  const relay = await start([5, 5]), patient = await start([60000]);
+  t.after(() => { relay.close(); patient.close(); gateway.close(); gateway.closeAllConnections(); });
+  const ask = async (model, ...answers) => {
+    plan.splice(0, plan.length, ...answers); seen.length = 0;
+    const answer = await fetch(relay.url + '/v1/messages?beta=true', { method: 'POST', headers: { authorization: `Bearer ${relay.key}` }, body: JSON.stringify({ model, messages: [] }) });
+    return [answer.status, await answer.text(), seen.length];
+  };
+  const gone = [404, '{"type":"error"}'], fine = [200, 'data: hello\n\n'], empty = [200, ''];
+  // Nobody knows yet whether this name is right.
+  assert.deepEqual(await ask('one', gone), [404, gone[1], 1]);
+  assert.deepEqual(await ask('one', fine), [200, fine[1], 1]);
+  assert.deepEqual(await ask('one', gone, empty, fine), [200, fine[1], 3]);
+  assert.deepEqual(await ask('one', gone, gone, gone), [404, gone[1], 3]);
+  assert.deepEqual(await ask('two', gone), [404, gone[1], 1]);
+  assert.deepEqual(await ask('two', empty, fine), [200, fine[1], 2]);
+  // Claude Code repeats these by itself, and other errors would stay.
+  for (const status of [400, 401, 429, 500, 529]) assert.deepEqual(await ask('one', [status, 'no']), [status, 'no', 1]);
+  // Someone who stops the chat does not leave a request behind.
+  const leave = new AbortController(), options = { method: 'POST', headers: { authorization: `Bearer ${patient.key}` }, body: '{"model":"one"}' };
+  plan.splice(0, plan.length, empty, fine); seen.length = 0;
+  const left = fetch(patient.url + '/v1/messages', { ...options, signal: leave.signal });
+  while (!seen.length) await new Promise(resolve => setTimeout(resolve, 5));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  leave.abort(); await assert.rejects(left);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(seen.length, 1);
+});
+
 test('only a private gateway without a proxy gets a relay', () => {
   const env = { ANTHROPIC_BASE_URL: 'https://gateway', ANTHROPIC_AUTH_TOKEN: 'x' };
   assert.equal(canRelay(env), true);

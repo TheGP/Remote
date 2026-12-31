@@ -54,34 +54,54 @@ function replace(picture) {
   Object.assign(picture, { type: 'text', text: '(older picture)' }, cache && { cache_control: cache });
 }
 
+// Claude Code itself repeats requests that a busy gateway refuses. It gives up at once when the gateway says for a moment that it does not know
+// the model or sends an empty answer, and an agent that works in the background is lost then. So those are asked again here.
+const retryDelaysMs = [1000, 3000, 8000, 20000];
+
 /** Passes Claude Code's requests on to the gateway. It only listens on this computer, and only for the key that this Claude Code got. */
-async function startRelay({ base, token, apiKey, request = https.request }) {
+async function startRelay({ base, token, apiKey, request = https.request, retryDelays = retryDelaysMs }) {
   const key = randomBytes(32).toString('hex'), target = new URL(base), folder = target.pathname.replace(/\/$/, '');
   // Every order starts a new Claude Code. The open connection saves it the greeting with the gateway.
   const agent = new https.Agent({ keepAlive: true });
+  // Models that answered before. A wrong name fails at once.
+  const known = new Set();
   const isKey = value => { const given = Buffer.from(String(value || '').replace(/^Bearer /i, '')), wanted = Buffer.from(key); return given.length === wanted.length && timingSafeEqual(given, wanted); };
   const server = http.createServer(async (incoming, outgoing) => {
     if (!isKey(incoming.headers.authorization) && !isKey(incoming.headers['x-api-key'])) { outgoing.writeHead(401).end(); return; }
-    let sent = null;
-    outgoing.on('close', () => { if (!outgoing.writableFinished) sent?.destroy(); });
+    let sent = null, stopWaiting = () => {};
+    outgoing.on('close', () => { if (!outgoing.writableFinished) sent?.destroy(); stopWaiting(); });
     try {
       const parts = [];
       for await (const part of incoming) parts.push(part);
-      let data = Buffer.concat(parts);
+      let data = Buffer.concat(parts), model;
       if (incoming.method === 'POST' && /^\/v1\/messages(?:[/?]|$)/.test(incoming.url)) {
-        try { data = Buffer.from(JSON.stringify(slim(JSON.parse(data)))); } catch { /* An unknown request goes on as it came. */ }
+        try { const body = JSON.parse(data); model = body?.model; data = Buffer.from(JSON.stringify(slim(body))); } catch { /* An unknown request goes on as it came. */ }
       }
       const { host, connection, authorization, 'x-api-key': given, 'content-length': length, 'transfer-encoding': encoding, ...headers } = incoming.headers;
-      sent = request({ agent, protocol: target.protocol, hostname: target.hostname, port: target.port || undefined, method: incoming.method, path: folder + incoming.url,
-        headers: { ...headers, 'content-length': data.length, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(apiKey ? { 'x-api-key': apiKey } : {}) } });
-      sent.on('response', answer => {
-        const { connection: one, 'keep-alive': two, 'transfer-encoding': three, ...rest } = answer.headers;
-        outgoing.writeHead(answer.statusCode, rest);
-        answer.on('error', () => outgoing.destroy());
-        answer.pipe(outgoing);
+      const asksModel = incoming.method === 'POST' && /^\/v1\/messages(?:\?|$)/.test(incoming.url) && typeof model === 'string';
+      // The gateway's answer, as soon as its first part is there or it ended without one.
+      const ask = () => new Promise((resolve, reject) => {
+        sent = request({ agent, protocol: target.protocol, hostname: target.hostname, port: target.port || undefined, method: incoming.method, path: folder + incoming.url,
+          headers: { ...headers, 'content-length': data.length, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(apiKey ? { 'x-api-key': apiKey } : {}) } });
+        sent.on('error', reject);
+        sent.on('response', answer => { answer.once('error', reject); if (asksModel) answer.once('readable', () => resolve(answer)); else resolve(answer); });
+        sent.end(data);
       });
-      sent.on('error', () => { if (outgoing.headersSent) outgoing.destroy(); else outgoing.writeHead(502, { 'content-type': 'application/json' }).end('{"type":"error","error":{"type":"api_error","message":"The gateway could not be reached."}}'); });
-      sent.end(data);
+      let answer;
+      for (let tries = 0; ; tries++) {
+        try { answer = await ask(); }
+        catch { outgoing.writeHead(502, { 'content-type': 'application/json' }).end('{"type":"error","error":{"type":"api_error","message":"The gateway could not be reached."}}'); return; }
+        const isEmpty = answer.statusCode === 200 && !answer.readableLength;
+        if (!asksModel || tries >= retryDelays.length || !isEmpty && !(answer.statusCode === 404 && known.has(model))) break;
+        answer.resume();
+        await new Promise(resolve => { const timer = setTimeout(resolve, retryDelays[tries]); stopWaiting = () => { clearTimeout(timer); resolve(); }; });
+        if (outgoing.destroyed) return;
+      }
+      if (asksModel && answer.statusCode === 200 && answer.readableLength) known.add(model);
+      const { connection: one, 'keep-alive': two, 'transfer-encoding': three, ...rest } = answer.headers;
+      outgoing.writeHead(answer.statusCode, rest);
+      answer.on('error', () => outgoing.destroy());
+      answer.pipe(outgoing);
     } catch { outgoing.destroy(); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
