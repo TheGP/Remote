@@ -372,7 +372,7 @@ final class ChatViewController: UIViewController {
         guard let profile = store.current else { answer(id, false); return }
         guard foreground else { waitingToConnect = id; return }
         let page = page
-        Task {
+        Task { [self] in
             closeTransport()
             transportError = nil
             hasAnswered = false

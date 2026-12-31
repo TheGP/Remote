@@ -15,7 +15,9 @@ The microphone button dictates into the composer. The text appears while you tal
 
 ## Build
 
-Use Xcode 27 or newer. From the repository root:
+Use Xcode 27 or newer. The fold-aware layout requires the iOS 27.1 SDK or newer. Builds with the iOS 27.0 SDK use the standard layout.
+
+From the repository root:
 
 ```sh
 ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
@@ -24,7 +26,7 @@ open ios/RemoteCodex.xcodeproj
 
 Create `ios/Local.xcconfig` with your team and an app identifier of your own, as shown in `ios/Signing.xcconfig`. Git ignores that file. Then select the iPhone and run. The phone needs **Developer Mode** (Settings > Privacy & Security). The build copies the shared page into the app with `ios/scripts/stage-web.sh`.
 
-Run the unit tests with `xcodebuild test -project ios/RemoteCodex.xcodeproj -scheme RemoteCodex -destination 'platform=iOS Simulator,name=iPhone Duo'`.
+Run the unit tests with `xcodebuild test -project ios/RemoteCodex.xcodeproj -scheme RemoteCodex -destination 'platform=iOS Simulator,name=iPhone 17'`. Use the name of an installed simulator.
 
 ## Set up a Mac to chat with
 

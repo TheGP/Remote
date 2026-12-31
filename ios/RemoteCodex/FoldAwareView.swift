@@ -39,6 +39,7 @@ final class FoldAwareView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        #if !IOS_27_0_SDK
         var next: Fold?
         if #available(iOS 27.1, *) {
             next = reservedRegions(kind: .division).lazy.filter(\.isActive).compactMap { Fold(region: $0.frame, in: self.bounds) }.first
@@ -46,5 +47,6 @@ final class FoldAwareView: UIView {
         guard next != fold else { return }
         fold = next
         onFold?(next)
+        #endif
     }
 }
