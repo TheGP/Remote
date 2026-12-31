@@ -1654,13 +1654,13 @@ function timelineAtBottom() {
   const timeline = $('timeline');
   // A message box that just grew hides the end of the chat for a moment. Nobody has scrolled then.
   // The same goes for a phone that is folded or turned, which breaks all lines anew.
-  if (timelineView.width && timelineView.width !== timeline.clientWidth) return timelineView.following;
+  if (timelineView.width && timelineView.width !== timeline.offsetWidth) return timelineView.following;
   const covered = Math.max(0, timelineView.height - timeline.clientHeight);
   return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight - covered < 24;
 }
 // A long message, the phone's keyboard and the rows above the message box take space from the chat. Its end stays in view.
 new ResizeObserver(() => {
-  const { clientHeight: height, clientWidth: width } = $('timeline'), moved = height < timelineView.height || width !== timelineView.width;
+  const { clientHeight: height, offsetWidth: width } = $('timeline'), moved = height < timelineView.height || width !== timelineView.width;
   timelineView.width = width;
   if (moved && timelineView.following && !timelineView.reading && !state.messageEdit) scrollToBottom();
   timelineView.height = height;

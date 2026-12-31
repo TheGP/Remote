@@ -2252,7 +2252,10 @@ async function checks(makeAndroidBridge) {
     check(!indicator(statusA.id), 'Showing the conversation did not acknowledge its reply');
     const spacer = document.createElement('div'); spacer.style.height = '4000px'; $('messages').append(spacer);
     $('timeline').scrollTop = 0;
-    completeReadingTurn(statusA.id, 'reading-scrolled-up'); await settle();
+    // Simulate a non-overlay scrollbar appearing before the next resize callback.
+    Object.defineProperty($('timeline'), 'clientWidth', { configurable: true, value: $('timeline').offsetWidth - 8 });
+    try { completeReadingTurn(statusA.id, 'reading-scrolled-up'); await settle(); }
+    finally { delete $('timeline').clientWidth; }
     check(indicator(statusA.id)?.classList.contains('completed'), 'Scrolling through older messages acknowledged an unseen reply');
     scrollToBottom(true); $('timeline').dispatchEvent(new Event('scroll'));
     check(!indicator(statusA.id), 'Reaching the latest reply did not clear its marker');
