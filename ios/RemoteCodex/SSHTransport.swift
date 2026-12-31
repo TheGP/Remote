@@ -222,9 +222,9 @@ private final class LoginHandler: ChannelInboundHandler {
         context.close(promise: nil)
     }
 
-    func channelInactive(context: ChannelHandlerContext) {
+    /// swift-nio-ssh keeps to itself that the connection ended. This is called every time, and does nothing after signing in.
+    func handlerRemoved(context: ChannelHandlerContext) {
         signedIn.fail(login.failure ?? .unreachable("The server closed the SSH connection while signing in."))
-        context.fireChannelInactive()
     }
 }
 
