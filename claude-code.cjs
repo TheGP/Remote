@@ -10,6 +10,8 @@ const { connectionOptions: machineOptions, executableDirectories, findExecutable
 const { rawThreadTitle, matchesTitleText } = require('./title-icons.js');
 const { readClaudeTokenUsage } = require('./token-usage.cjs');
 const { ThreadList } = require('./thread-list.cjs');
+const { startRelay, relayed, canRelay } = require('./model-relay.cjs');
+const { claudeArguments: macArguments, serverName: macServer, screenNow, screenMark } = require('./mac-tools.cjs');
 
 const methods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/start', 'thread/read', 'thread/resume', 'thread/name/set', 'thread/archive', 'thread/unarchive', 'thread/turns/list', 'thread/tokenUsage/read', 'turn/start', 'turn/steer', 'turn/interrupt', 'fs/readDirectory', 'fs/readFile', 'skills/list'];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -19,8 +21,17 @@ const historyCacheBytes = 64 * 1024 * 1024;
 const peerReadAttempts = 3;
 const steeringAckTimeoutMs = 90000;
 const steeringResultGraceMs = 10000;
+// Waits before Claude Code starts again after it stopped by itself. New progress starts the list from the beginning.
+const retryDelaysMs = [2000, 5000, 15000], restartLimit = 10;
+// Claude Code reports a result while these still work, and goes on by itself when one is done. Other tasks, such as a web server in a
+// background shell, may never end.
+const helperTypes = new Set(['local_agent', 'local_workflow', 'remote_agent']);
+const shellWaitMs = 10 * 60000, settleMs = 10000, restMs = 1500, exitMs = 5000, helperShowMs = 2000;
+const goOn = 'The app that runs you started you again, because you stopped before you were done. The user’s last message is still open. Go on with it from where you stopped. Do not repeat steps that already worked, and check first when you are not sure.';
+const isReport = event => (event.origin || event.attachment?.origin)?.kind === 'task-notification' || event.attachment?.commandMode === 'task-notification';
 const pendingHistorySaves = new Map();
 const configDirectory = () => path.join(os.homedir(), '.config', 'remote-codex');
+const macPrefix = `mcp__${macServer}__`;
 const seconds = ms => Math.floor(ms / 1000);
 const timestamp = value => Number.isFinite(Date.parse(value)) ? Date.parse(value) : Date.now();
 const textOf = value => typeof value === 'string' ? value : (Array.isArray(value) ? value.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '');
@@ -64,6 +75,12 @@ function launch(options, directory) {
   return { command, args, env };
 }
 
+/** The person watches the Mac and waits, so the AI acts at once instead of thinking about each click first. */
+function quick(env) {
+  // Models behind a gateway may think unless they are told not to. Anthropic's own models only need the first setting.
+  return { ...env, MAX_THINKING_TOKENS: '0', ...(env.ANTHROPIC_BASE_URL && { CLAUDE_CODE_EXTRA_BODY: JSON.stringify({ thinking: { type: 'disabled' } }) }) };
+}
+
 function page(data, params, defaultLimit = 50) {
   const offset = params.cursor ? Number(params.cursor) : 0, limit = params.limit ?? defaultLimit;
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error('Invalid Claude Code history page.');
@@ -76,8 +93,10 @@ function latestHeader(headers) {
   return latest;
 }
 
+/** What the person wrote. The picture of the Mac that goes along with a spoken order is only for the AI. */
 function userContent(content) {
-  return blocksOf(content).flatMap(part => {
+  const blocks = blocksOf(content), screen = blocks.findIndex(part => part.type === 'text' && part.text?.startsWith(screenMark));
+  return (screen < 0 ? blocks : blocks.slice(0, screen)).flatMap(part => {
     if (part.type === 'text') return [{ type: 'text', text: part.text }];
     if (part.type === 'image' && part.source?.type === 'base64') return [{ type: 'image', url: 'data:' + part.source.media_type + ';base64,' + part.source.data }];
     return [];
@@ -131,6 +150,7 @@ function assistantItem(id, part, at, status = 'completed') {
   if (part.type !== 'tool_use') return null;
   const input = part.input || {};
   if (part.name === 'Bash') return { ...base, type: 'commandExecution', command: input.command || 'Bash', aggregatedOutput: '', status };
+  if (part.name?.startsWith(macPrefix)) return { ...base, type: 'mcpToolCall', server: 'Mac', tool: part.name.slice(macPrefix.length), arguments: input, status };
   return { ...base, type: 'mcpToolCall', server: 'Claude Code', tool: part.name, arguments: input, status };
 }
 function toolResult(item, part, detail) {
@@ -147,7 +167,17 @@ function toolResult(item, part, detail) {
     }
   }
   return item.type === 'commandExecution' ? { ...item, aggregatedOutput: output, status, exitCode: part.is_error ? 1 : 0 }
-    : { ...item, result: { content: blocksOf(part.content) }, status };
+    // The person already watches the Mac, so its pictures are not sent to the phone or saved a second time.
+    : { ...item, result: { content: blocksOf(part.content).filter(block => item.server !== 'Mac' || block.type === 'text') }, status };
+}
+
+async function mentions(file, text) {
+  let rest = '';
+  for await (const chunk of fs.createReadStream(file, { encoding: 'latin1', highWaterMark: 1 << 20 })) {
+    if ((rest + chunk).includes(text)) return true;
+    rest = chunk.slice(-text.length);
+  }
+  return false;
 }
 
 async function nativeTurns(file) {
@@ -160,7 +190,7 @@ async function nativeTurns(file) {
     for await (const line of lines) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
-      if (!event?.uuid || event.isSidechain) continue;
+      if (!event?.uuid || event.isSidechain || isReport(event)) continue;
       const content = blocksOf(event.message?.content), at = timestamp(event.timestamp);
       if (event.type === 'user') {
         for (const part of content.filter(part => part.type === 'tool_result')) {
@@ -178,6 +208,8 @@ async function nativeTurns(file) {
           turns.push(turn);
         }
       } else if (event.type === 'assistant' && turn) {
+        // Claude Code writes this itself when it finds a message without an answer.
+        if (event.message?.model === '<synthetic>' && textOf(content) === 'No response requested.') continue;
         content.forEach((part, index) => {
           const item = assistantItem(part.type === 'tool_use' ? part.id : event.uuid + ':' + index, part, at, part.type === 'tool_use' ? 'inProgress' : 'completed');
           if (!item || turn.items.some(entry => entry.id === item.id)) return;
@@ -212,16 +244,37 @@ function recoveredTurn(native, saved) {
     if (!match) return item;
     used.add(match);
     if (match.type === 'userMessage' || (text(match)?.length || 0) > (nativeText?.length || 0) || match.status === 'completed' && item.status === 'inProgress') return match;
-    return { ...item, id: match.id, startedAtMs: match.startedAtMs };
+    return { ...item, ...(match.helper && { helper: match.helper }), id: match.id, startedAtMs: match.startedAtMs };
   });
   return { ...saved, items: [...items, ...saved.items.filter(item => !used.has(item))] };
 }
 
+/** What Claude Code itself said about a failure. It also warns about every model name that it does not know, which is harmless. */
+const said = run => run.stderr.split('\n').filter(line => !line.startsWith('[claude-code:unrecognized_model]')).join('\n').trim();
+const ended = code => 'It stopped before it was done' + (code ? ` (exit code ${code}).` : '.');
+/** Why it is worth trying again, or nothing when the same would happen again, for example after a wrong password. */
+function problem(run, code) {
+  const { result } = run;
+  if (!result) return 'Claude Code stopped before it was done' + (code ? ` (exit code ${code}).` : '.');
+  const text = typeof result.result === 'string' ? result.result.trim() : '', status = result.api_error_status;
+  if (result.is_error) {
+    if (result.subtype === 'error_during_execution') return 'Claude Code stopped before it was done.';
+    return text.startsWith('API Error') && (!status || status >= 500 || status === 408 || status === 429) ? text.slice(0, 300) : '';
+  }
+  // An order for the Mac is often done without a word, and so are commands such as /compact.
+  return text || run.isOrder || textOf(run.content).startsWith('/') || run.turn.items.at(-1).type === 'agentMessage' ? '' : 'The AI sent an empty answer.';
+}
+
 class ClaudeCodeConnection extends EventEmitter {
-  constructor(spawnProcess = spawn, { directory = configDirectory() } = {}) {
+  constructor(spawnProcess = spawn, { directory = configDirectory(), macTools = macArguments, macScreen = screenNow, relay = startRelay, retryDelays = retryDelaysMs } = {}) {
     super();
     this.spawnProcess = spawnProcess;
     this.directory = directory;
+    this.macTools = macTools;
+    this.macScreen = macScreen;
+    this.startRelay = relay;
+    this.retryDelays = retryDelays;
+    this.relay = null;
     this.store = path.join(directory, 'claude-sessions');
     this.sessions = new Map();
     this.native = new Map();
@@ -626,7 +679,7 @@ class ClaudeCodeConnection extends EventEmitter {
           let row;
           try { row = JSON.parse(line); } catch { continue; }
           if (row?.sessionId !== id || typeof row.cwd !== 'string' || !path.isAbsolute(row.cwd)) continue;
-          metadata.set(id, { id, cwd: row.cwd, file: entry.file, createdAt: seconds(entry.createdAt), name: '', preview: textOf(row.message?.content).slice(0, 180), model: this.defaultModel(), nativeHistory: true });
+          metadata.set(id, { id, cwd: row.cwd, file: entry.file, createdAt: seconds(entry.createdAt), name: '', preview: textOf(userContent(row.message?.content)).slice(0, 180), model: this.defaultModel(), nativeHistory: true });
           break;
         }
       } catch (error) {
@@ -893,14 +946,19 @@ class ClaudeCodeConnection extends EventEmitter {
         throw new Error('Native Claude Code history is missing. Restore this conversation’s JSONL history before continuing.');
       }
       const cwd = workspace(params.cwd || record.cwd);
+      const isOrder = params.screen === true && params.collaborationMode?.mode !== 'plan', screen = isOrder ? await this.macScreen() : null;
+      if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.');
+      const env = screen ? quick(this.launch.env) : this.launch.env, relay = await this.relayFor(env);
+      if (!this.ready || this.session !== session) throw new Error('Claude Code connection changed.');
       const model = this.model(params.model || record.model), at = Date.now();
       const turn = { id, status: 'inProgress', items: [{ id, type: 'userMessage', content: prompt, startedAtMs: at }] };
       const permission = params.collaborationMode?.mode === 'plan' ? 'plan' : mode === 'dangerFullAccess' ? 'bypassPermissions' : 'default';
-      const args = [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(resume ? ['--resume', native.file] : ['--session-id', threadId])];
-      if (this.conversationMcp?.configPath && fs.existsSync(this.conversationMcp.configPath)) args.push('--mcp-config', this.conversationMcp.configPath);
+      const messages = this.conversationMcp?.configPath, conversations = messages && fs.existsSync(messages) ? ['--mcp-config', messages] : [];
+      const args = file => [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(file ? ['--resume', file] : ['--session-id', threadId]), ...conversations, ...(permission === 'plan' ? [] : this.macTools({ asks: !isOrder }))];
       const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(prompt).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
-      const child = this.spawnProcess(this.launch.command, args, { cwd, env: this.launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-      const run = { record, turn, child, streams: new Map(), steering: new Map(), stopped: false, result: null, stderr: '' };
+      const command = this.launch.command, launch = file => this.spawnProcess(command, args(file), { cwd, env: relay ? relayed(env, relay) : env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const child = launch(native?.file);
+      const run = { record, turn, child, launch, isOrder, content: [...content, ...screen || []], streams: new Map(), steering: new Map(), stopped: false, failure: '', tries: 0, restarts: 0, progress: 1, helped: false };
       try {
         patch.indexStamp = this.saveIndexedTurn(record, turn);
         this.saveMetadata({ ...record, ...patch });
@@ -915,27 +973,49 @@ class ClaudeCodeConnection extends EventEmitter {
       this.sessions.set(threadId, record);
       this.stopPeerCheck(threadId);
       this.runs.set(threadId, run);
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => { run.stderr = (run.stderr + chunk).slice(-8192); });
-      child.stdin.on('error', error => this.fail(run, 'Claude Code input closed: ' + error.message));
-      child.once('error', error => this.fail(run, 'Could not launch Claude Code: ' + error.message));
-      child.once('close', code => this.finish(run, code, true));
-      const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-      lines.on('line', line => {
-        if (this.runs.get(threadId) !== run) return;
-        try { this.event(run, JSON.parse(line)); }
-        catch { this.fail(run, 'Claude Code returned an invalid stream message.'); }
-      });
+      this.attach(run, child);
       this.notify('turn/started', { threadId, turn: { id, status: 'inProgress' } });
       this.notify('item/completed', { threadId, turnId: id, item: turn.items[0] });
-      child.stdin.write(JSON.stringify({ type: 'user', uuid: id, session_id: threadId, parent_tool_use_id: null, message: { role: 'user', content } }) + '\n');
+      const seen = screen?.filter(part => part.type === 'text').map(part => ({ ...part, text: part.text.replace(screenMark, '').trim() }));
+      if (seen?.length) this.item(run, { id: 'screen-' + id, type: 'mcpToolCall', server: 'Mac', tool: 'look', arguments: {}, status: 'completed', result: { content: seen } });
+      this.send(run, id, run.content);
       return { turn: { id, status: 'inProgress', items: [turn.items[0]] } };
     } finally {
       if (!this.runs.has(threadId) && this.locks.get(threadId) === lock) this.releaseSession(threadId);
     }
   }
+  attach(run, child) {
+    Object.assign(run, { child, paused: false, answering: false, closing: false, tasks: [], helpers: new Map(), waiting: null, result: null, stderr: '' });
+    // What a process that is already replaced still says does not count any more.
+    const current = () => run.child === child && this.runs.get(run.record.id) === run;
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { if (current()) run.stderr = (run.stderr + chunk).slice(-8192); });
+    // The input also closes when Claude Code crashes. The close event follows and decides what happens next.
+    child.stdin.on('error', error => { if (current()) { run.stderr += '\nClaude Code input closed: ' + error.message; child.kill(); } });
+    child.once('error', error => { if (current()) this.fail(run, 'Could not launch Claude Code: ' + error.message); });
+    child.once('close', code => { if (current()) this.finish(run, code, true); });
+    readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+      if (!current()) return;
+      try { this.event(run, JSON.parse(line)); }
+      catch { this.fail(run, 'Claude Code returned an invalid stream message.'); }
+    });
+  }
+  /** A hidden message is for the AI only and never shows up in the chat. */
+  send(run, id, content, isHidden = false) {
+    run.sentId = id;
+    run.child.stdin.write(JSON.stringify({ type: 'user', uuid: id, session_id: run.record.id, parent_tool_use_id: null, ...(isHidden && { isSynthetic: true }), message: { role: 'user', content } }) + '\n');
+  }
+  /** One relay serves all chats of this connection. Without it Claude Code talks to the gateway directly, only slower. */
+  async relayFor(env) {
+    if (!canRelay(env)) return null;
+    const session = this.session;
+    this.relay ??= this.startRelay({ base: env.ANTHROPIC_BASE_URL, token: env.ANTHROPIC_AUTH_TOKEN, apiKey: env.ANTHROPIC_API_KEY })
+      .then(relay => { if (this.session !== session) { relay.close(); return null; } return relay; }, () => null);
+    return this.relay;
+  }
   steer(record, params) {
     const run = this.runs.get(record.id);
+    if (run?.paused) throw new Error('Claude Code is starting again. Send your message in a moment.');
     if (!run || run.turn.id !== params.expectedTurnId || run.stopped || run.result || !run.child.stdin.writable || run.child.stdin.writableEnded) throw new Error('This Claude Code turn already finished.');
     const { content, prompt } = nativeInput(params.input || []);
     if (!content.length) throw new Error('Enter a Claude Code message.');
@@ -987,9 +1067,19 @@ class ClaudeCodeConnection extends EventEmitter {
       return;
     }
     if (event.parent_tool_use_id) return;
+    if (event.type === 'system') {
+      if (event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks)) {
+        run.tasks = event.tasks;
+        run.helped ||= run.tasks.length > 0;
+        this.rest(run);
+      } else if (event.subtype === 'status' && event.status === 'requesting') this.goesOn(run);
+      else if (event.task_id) this.helper(run, event);
+      return;
+    }
     if (event.type === 'stream_event') {
       const stream = event.event;
       if (stream.type === 'message_start') {
+        this.goesOn(run);
         for (const block of run.streams.values()) this.streamText(run, block, '', true);
         run.streams.clear(); run.messageId = stream.message.id;
       } else if (stream.type === 'content_block_start') {
@@ -1011,6 +1101,8 @@ class ClaudeCodeConnection extends EventEmitter {
       return;
     }
     if (event.type === 'assistant') {
+      // Not an answer. The result repeats this text, and it is shown when trying again does not help.
+      if (event.message?.model === '<synthetic>' && textOf(event.message.content).startsWith('API Error')) return;
       blocksOf(event.message?.content).forEach((part, index) => {
         const streamed = [...run.streams.values()].find(block => !block.confirmed && block.part === part.type);
         if (streamed) { streamed.confirmed = true; streamed.pending = ''; }
@@ -1019,6 +1111,7 @@ class ClaudeCodeConnection extends EventEmitter {
         if (item) this.item(run, item, part.type !== 'tool_use');
       });
     } else if (event.type === 'user') {
+      if (event.isReplay && event.uuid === run.sentId) run.answering = true;
       const steering = event.isReplay && run.steering.get(event.uuid);
       if (steering) {
         this.item(run, steering.item);
@@ -1034,6 +1127,8 @@ class ClaudeCodeConnection extends EventEmitter {
       }
     } else if (event.type === 'result') {
       for (const block of run.streams.values()) this.streamText(run, block, '', true);
+      // Claude Code first deals with helpers that were left over from an earlier message. The answer to this message comes after that.
+      if (isReport(event) && !run.answering && !run.stopped) return;
       if (run.steering.size && !run.stopped) {
         // Interrupting the previous query can report a result before the replay arrives.
         if (!run.steeringResultTimeout) {
@@ -1042,22 +1137,76 @@ class ClaudeCodeConnection extends EventEmitter {
         }
         return;
       }
-      run.result = event;
       if (!event.is_error && event.result && !run.turn.items.some(item => item.type === 'agentMessage')) this.item(run, { id: randomUUID(), type: 'agentMessage', text: event.result, startedAtMs: Date.now() });
       const usage = event.modelUsage?.[run.record.model];
       if (usage?.contextWindow && event.usage) this.notify('thread/tokenUsage/updated', { threadId: run.record.id, tokenUsage: { modelContextWindow: usage.contextWindow, last: { totalTokens: (event.usage.input_tokens || 0) + (event.usage.cache_read_input_tokens || 0) + (event.usage.cache_creation_input_tokens || 0) } } });
-      run.child.stdin.end();
-      clearTimeout(run.timeout);
-      run.timeout = setTimeout(() => run.child.kill(), 5000); run.timeout.unref();
+      run.waiting = event;
+      if (run.tasks.length && !run.stopped) this.rest(run); else this.conclude(run);
     }
+  }
+  /** What a helper does at the moment. It belongs to the step that started the helper, so it is saved with the chat. */
+  helper(run, event) {
+    const known = run.helpers.get(event.task_id), index = run.turn.items.findIndex(item => item.id === (known?.item || event.tool_use_id));
+    // A command that Claude Code waits for is an ordinary step.
+    if (index < 0 || !known && (event.subtype !== 'task_started' || event.task_type === 'local_bash' && !event.is_backgrounded)) return;
+    const item = run.turn.items[index], now = Date.now(), usage = event.usage || {};
+    const status = { completed: 'completed', failed: 'failed', killed: 'stopped', stopped: 'stopped' }[event.status || event.patch?.status];
+    const helper = { ...(item.helper || { kind: event.task_type === 'local_bash' ? 'command' : 'agent', type: event.subagent_type, title: String(event.description || '').slice(0, 200), status: 'running', startedAtMs: now }),
+      ...(event.subtype === 'task_progress' && { activity: String(event.description || event.last_tool_name || '').slice(0, 200) }),
+      ...(usage.tool_uses !== undefined && { steps: usage.tool_uses }), ...(usage.total_tokens && { tokens: Math.max(usage.total_tokens, item.helper?.tokens || 0) }),
+      ...(event.subtype === 'task_notification' && event.summary && { report: String(event.summary).slice(0, 8000) }) };
+    if (status) Object.assign(helper, { status, endedAtMs: item.helper?.endedAtMs || now, activity: '' });
+    const next = { ...item, helper };
+    // Busy helpers take several steps a second. A phone does not need each of them.
+    if (event.subtype === 'task_progress' && now - (known?.shownAt || 0) < helperShowMs) { run.turn.items[index] = this.redact(next); return; }
+    run.helpers.set(event.task_id, { item: item.id, shownAt: now });
+    this.item(run, next);
+  }
+  /** Helpers end together with the Claude Code that started them. */
+  stopHelpers(run) {
+    for (const item of run.turn.items.filter(item => item.helper?.status === 'running')) this.item(run, { ...item, helper: { ...item.helper, status: 'stopped', endedAtMs: Date.now(), activity: '' } });
+  }
+  /** After a result, helpers may still work. Closing Claude Code now would throw away what they do. */
+  rest(run) {
+    clearTimeout(run.settle);
+    if (!run.waiting || run.result) return;
+    const delay = !run.tasks.length ? settleMs : run.tasks.some(task => helperTypes.has(task.task_type)) ? 0 : shellWaitMs;
+    if (delay) { run.settle = setTimeout(() => this.conclude(run), delay); run.settle.unref(); }
+  }
+  /** Claude Code asks the AI again after a result, because a helper reported back. */
+  goesOn(run) {
+    clearTimeout(run.settle);
+    if (run.result && !run.stopped && !run.closing) { clearTimeout(run.timeout); run.result = null; }
+  }
+  conclude(run) {
+    clearTimeout(run.settle); clearTimeout(run.timeout);
+    run.result = run.waiting;
+    const close = () => {
+      run.child.stdin.end();
+      run.timeout = setTimeout(() => { run.closing = true; run.child.kill(); }, exitMs); run.timeout.unref();
+    };
+    // The report of another helper may follow at once.
+    if (run.helped && !run.stopped) { run.timeout = setTimeout(close, restMs); run.timeout.unref(); } else close();
   }
   approval(run, event) {
     const request = event.request;
+    if (request?.subtype === 'elicitation' && request.mcp_server_name === macServer && request.message) {
+      const id = randomUUID();
+      this.requests.set(id, { run, request, nativeId: event.request_id, mac: true });
+      this.notify('item/commandExecution/requestApproval', { threadId: run.record.id, turnId: run.turn.id, reason: 'On the Mac’s screen', command: request.message }, id);
+      return;
+    }
     if (request?.subtype !== 'can_use_tool') {
       run.child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: event.request_id, error: 'Unsupported Claude Code request.' } }) + '\n');
       return;
     }
     const id = randomUUID(), question = request.tool_name === 'AskUserQuestion' && Array.isArray(request.input?.questions);
+    // Someone who watches the Mac's screen and speaks is never asked. What the chat's access setting does not allow stays undone.
+    if (run.isOrder && !question) {
+      const message = 'Nobody is asked during an order from the Mac’s screen, so this was not done. Do it with the Mac tools if they can. If the order really needs this, stop and say that the chat needs full access for it.';
+      run.child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: { behavior: 'deny', message } } }) + '\n');
+      return;
+    }
     this.requests.set(id, { run, request, nativeId: event.request_id, question });
     const params = { threadId: run.record.id, turnId: run.turn.id, itemId: request.tool_use_id, reason: request.tool_name };
     if (question) params.questions = request.input.questions.map((entry, index) => ({ id: String(index), question: entry.question, options: entry.options || [] }));
@@ -1067,9 +1216,10 @@ class ClaudeCodeConnection extends EventEmitter {
   async respond(id, result) {
     const entry = this.requests.get(id);
     if (!entry || this.runs.get(entry.run.record.id) !== entry.run) throw new Error('Claude Code request is no longer pending.');
-    const { run, request, question, nativeId } = entry;
+    const { run, request, question, nativeId, mac } = entry;
     let response = { behavior: 'deny', message: 'The user declined this action.' };
-    if (question && result.answers) {
+    if (mac) response = result.decision === 'accept' ? { action: 'accept', content: {} } : { action: 'decline' };
+    else if (question && result.answers) {
       const answers = Object.fromEntries(request.input.questions.map((entry, index) => [entry.question, (result.answers[String(index)]?.answers || []).join(', ')]));
       if (Object.values(answers).some(answer => !answer)) throw new Error('Answer each question before sending.');
       response = { behavior: 'allow', updatedInput: { ...request.input, answers } };
@@ -1084,6 +1234,7 @@ class ClaudeCodeConnection extends EventEmitter {
   interrupt(run) {
     if (run.stopped || run.result) return;
     run.stopped = true;
+    if (run.paused) { this.finish(run, null, true); return; }
     clearTimeout(run.steeringResultTimeout); run.steeringResultTimeout = null;
     run.child.stdin.write(JSON.stringify({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'interrupt' } }) + '\n');
     run.timeout = setTimeout(() => run.child.kill(), 5000); run.timeout.unref();
@@ -1098,9 +1249,12 @@ class ClaudeCodeConnection extends EventEmitter {
   }
   finish(run, code, closed = false) {
     if (this.runs.get(run.record.id) !== run) return;
-    clearTimeout(run.timeout);
-    clearTimeout(run.steeringResultTimeout);
+    for (const timer of [run.timeout, run.settle, run.restart, run.steeringResultTimeout]) clearTimeout(timer);
     for (const block of run.streams.values()) this.streamText(run, block, '', true);
+    this.stopHelpers(run);
+    // It ended properly while it waited for a helper.
+    if (code === 0) run.result ||= run.waiting;
+    if (this.again(run, code)) return;
     this.runs.delete(run.record.id);
     for (const pending of run.steering.values()) {
       clearTimeout(pending.timeout);
@@ -1108,11 +1262,11 @@ class ClaudeCodeConnection extends EventEmitter {
     }
     run.steering.clear();
     for (const [id, request] of this.requests) if (request.run === run) this.resolveRequest(id, run);
-    const failed = run.failure || run.result?.is_error || !run.result || code !== 0 && code !== null;
+    const failed = run.failure || run.result?.is_error || !run.result || code !== 0 && code !== null && !run.closing;
     run.turn.status = run.stopped ? 'interrupted' : failed ? 'failed' : 'completed';
     if (run.turn.status === 'failed') {
       const detail = Array.isArray(run.result?.errors) ? run.result.errors.filter(error => typeof error === 'string').join('\n') : run.result?.is_error && typeof run.result.result === 'string' ? run.result.result : '';
-      const diagnostics = this.redact(detail || run.stderr.trim()).slice(-2000);
+      const diagnostics = this.redact(detail || said(run) || (run.result ? '' : ended(code))).slice(-2000);
       const message = run.failure || ('Claude Code did not finish successfully' + (run.result?.api_error_status ? ' (HTTP ' + run.result.api_error_status + ')' : '') + '.');
       run.turn.error = { message: this.redact(message) + (diagnostics ? '\n' + diagnostics : '') };
     }
@@ -1123,6 +1277,36 @@ class ClaudeCodeConnection extends EventEmitter {
     this.notify('turn/completed', { threadId: run.record.id, turn: run.turn });
     this.notify('thread/status/changed', { threadId: run.record.id, status: { type: 'idle' } });
   }
+  /** Starts Claude Code again when it stopped before it was done, so that nobody has to send “continue”. */
+  again(run, code) {
+    const reason = !this.ready || run.stopped || run.failure || run.steering.size ? '' : problem(run, code);
+    if (!reason) return false;
+    for (const [id, request] of this.requests) if (request.run === run) this.resolveRequest(id, run);
+    for (const item of run.turn.items.filter(item => item.status === 'inProgress')) this.item(run, { ...item, status: 'failed' });
+    const progress = run.turn.items.length;
+    run.tries = progress > run.progress ? 1 : run.tries + 1;
+    run.progress = progress;
+    if (run.tries > this.retryDelays.length || ++run.restarts > restartLimit) return false;
+    Object.assign(run, { paused: true, result: null, waiting: null });
+    run.streams.clear();
+    this.notify('error', { threadId: run.record.id, turnId: run.turn.id, willRetry: true, error: { message: this.redact(`${reason}\nTrying again by itself (${run.tries} of ${this.retryDelays.length})…`) } });
+    run.restart = setTimeout(() => this.restart(run), this.retryDelays[run.tries - 1]);
+    return true;
+  }
+  async restart(run) {
+    const { record, turn } = run, current = () => this.ready && this.runs.get(record.id) === run && run.paused;
+    try {
+      await this.discover(record.id);
+      const file = this.native.get(record.id)?.file, isKnown = Boolean(file) && await mentions(file, turn.id);
+      if (!current()) return;
+      this.attach(run, run.launch(file));
+      if (isKnown) this.send(run, randomUUID(), [{ type: 'text', text: goOn }], true); else this.send(run, turn.id, run.content);
+    } catch (error) {
+      if (this.runs.get(record.id) !== run) return;
+      run.failure = 'Could not start Claude Code again: ' + error.message;
+      this.finish(run, null, run.paused);
+    }
+  }
   disconnect() {
     this.ready = false;
     for (const id of this.peerChecks.keys()) this.stopPeerCheck(id);
@@ -1132,6 +1316,7 @@ class ClaudeCodeConnection extends EventEmitter {
     this.pendingSaves = new Map();
     this.requests.clear(); this.session = null; this.historyCache.clear(); this.historyReads.clear(); this.threadList.clear();
     this.tokenUsageCache = new Map();
+    this.relay?.then(relay => relay?.close()); this.relay = null;
     this.emit('disconnected');
     return Promise.all(this.closing.values());
   }

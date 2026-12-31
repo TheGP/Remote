@@ -84,7 +84,7 @@ test('a Mac without Codex offers only Claude Code to phones', async t => {
   const { thread } = await phone.rpc('thread/start', { provider: 'claude', cwd: path.join(f.dir, 'site') });
   assert.match(thread.id, /^agent:claude:thread:/);
   await send(phone, thread);
-  assert.equal(f.children[0].options.env.ANTHROPIC_BASE_URL, 'https://example.invalid/api');
+  assert.match(f.children[0].options.env.ANTHROPIC_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
   finish(f.children[0], 'Hi there');
   await until(() => phone.notifications.some(message => message.method === 'turn/completed'), 'The reply did not finish');
   const list = await phone.rpc('thread/list', { sortKey: 'updated_at' });
@@ -130,6 +130,33 @@ test('two phones share one Claude Code conversation', async t => {
   await until(() => [first, second].every(phone => phone.notifications.some(message => message.method === 'turn/completed')), 'Both phones must see the reply');
   await first.leave();
   assert.equal((await second.rpc('thread/list')).data.length, 1);
+});
+
+test('an iPhone that lost its connection can find out how the answer went', async t => {
+  const f = await fixture(t), phone = await f.phone();
+  const { thread } = await phone.rpc('thread/start', { cwd: f.dir }, 'claude');
+  const { turn } = await send(phone, thread);
+  await phone.leave();
+  const watch = await f.phone(), latest = itemsView => watch.rpc('thread/turns/list', { threadId: thread.id, limit: 1, sortDirection: 'desc', itemsView }, 'claude');
+  await watch.rpc('thread/read', { threadId: thread.id, includeTurns: false }, 'claude');
+  const running = await latest('notLoaded');
+  assert.deepEqual(running.data.map(({ id, status, items }) => [id, status, items]), [[turn.id, 'inProgress', []]]);
+  finish(f.children[0], 'All done.');
+  await until(() => watch.notifications.some(message => message.method === 'turn/completed'), 'The end of the answer did not arrive');
+  const { params } = watch.notifications.find(message => message.method === 'turn/completed');
+  assert.deepEqual([params.threadId, params.turn.id, params.turn.status, params.turn.items.findLast(item => item.type === 'agentMessage').text], [thread.id, turn.id, 'completed', 'All done.']);
+  const [done] = (await latest('full')).data;
+  assert.deepEqual([done.id, done.status, done.items.at(-1).text], [turn.id, 'completed', 'All done.']);
+});
+
+test('answers the sign of life that the iPhone asks for', async t => {
+  const f = await fixture(t), socket = net.createConnection(path.join(f.dir, 'm.sock'));
+  t.after(() => socket.destroy());
+  const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+  const ask = async line => { socket.write(line + '\n'); return JSON.parse((await lines.next()).value); };
+  await ask('{"id":1,"method":"initialize","params":{"protocol":1}}');
+  assert.deepEqual(await ask('{"id":9007199254740991,"method":"ping"}'), { id: Number.MAX_SAFE_INTEGER, error: 'Unsupported mobile operation.' });
+  assert.equal((await ask('{"id":2,"method":"metadata"}')).error, undefined);
 });
 
 test('stopping the companion ends its Claude Code process', async t => {
