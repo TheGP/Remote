@@ -22,12 +22,15 @@ const peerReadAttempts = 3;
 const steeringAckTimeoutMs = 90000;
 const steeringResultGraceMs = 10000;
 // Waits before Claude Code starts again after it stopped by itself. New progress starts the list from the beginning.
-const retryDelaysMs = [2000, 5000, 15000], restartLimit = 10;
+const retryDelaysMs = [2000, 5000, 15000, 60000], restartLimit = 10;
 // Claude Code reports a result while these still work, and goes on by itself when one is done. Other tasks, such as a web server in a
 // background shell, may never end.
 const helperTypes = new Set(['local_agent', 'local_workflow', 'remote_agent']);
 const shellWaitMs = 10 * 60000, settleMs = 10000, restMs = 1500, exitMs = 5000, helperShowMs = 2000;
 const goOn = 'The app that runs you started you again, because you stopped before you were done. The user’s last message is still open. Go on with it from where you stopped. Do not repeat steps that already worked, and check first when you are not sure.';
+const stillOpen = 'The server of the AI failed for a moment, so your last step got no answer. The user’s last message is still open. Go on with it from where you stopped, and do not repeat steps that already worked. Helpers that you started still work and report back by themselves.';
+// A busy server sometimes says this for a moment about a model that just answered.
+const modelGone = /^There['’]s an issue with the selected model/;
 const isReport = event => (event.origin || event.attachment?.origin)?.kind === 'task-notification' || event.attachment?.commandMode === 'task-notification';
 const pendingHistorySaves = new Map();
 const configDirectory = () => path.join(os.homedir(), '.config', 'remote-codex');
@@ -259,7 +262,8 @@ function problem(run, code) {
   const text = typeof result.result === 'string' ? result.result.trim() : '', status = result.api_error_status;
   if (result.is_error) {
     if (result.subtype === 'error_during_execution') return 'Claude Code stopped before it was done.';
-    return text.startsWith('API Error') && (!status || status >= 500 || status === 408 || status === 429) ? text.slice(0, 300) : '';
+    const passes = text.startsWith('API Error') && (!status || status >= 500 || status === 408 || status === 429) || run.hasAnswered && modelGone.test(text);
+    return passes ? text.slice(0, 300) : '';
   }
   // An order for the Mac is often done without a word, and so are commands such as /compact.
   return text || run.isOrder || textOf(run.content).startsWith('/') || run.turn.items.at(-1).type === 'agentMessage' ? '' : 'The AI sent an empty answer.';
@@ -955,10 +959,11 @@ class ClaudeCodeConnection extends EventEmitter {
       const permission = params.collaborationMode?.mode === 'plan' ? 'plan' : mode === 'dangerFullAccess' ? 'bypassPermissions' : 'default';
       const messages = this.conversationMcp?.configPath, conversations = messages && fs.existsSync(messages) ? ['--mcp-config', messages] : [];
       const args = file => [...this.launch.args, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permission, '--model', model, ...(file ? ['--resume', file] : ['--session-id', threadId]), ...conversations, ...(permission === 'plan' ? [] : this.macTools({ asks: !isOrder }))];
+      const hasAnswered = record.model === model && [...record.index.values()].some(turn => turn.status === 'completed' || turn.hasReply);
       const patch = { cwd, index: new Map(record.index).set(id, this.header(turn)), preview: record.preview || textOf(prompt).slice(0, 180), updatedAt: seconds(at), model, nativeHistory: resume };
       const command = this.launch.command, launch = file => this.spawnProcess(command, args(file), { cwd, env: relay ? relayed(env, relay) : env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       const child = launch(native?.file);
-      const run = { record, turn, child, launch, isOrder, content: [...content, ...screen || []], streams: new Map(), steering: new Map(), stopped: false, failure: '', tries: 0, restarts: 0, progress: 1, helped: false };
+      const run = { record, turn, child, launch, isOrder, content: [...content, ...screen || []], streams: new Map(), steering: new Map(), stopped: false, failure: '', tries: 0, restarts: 0, progress: 1, helped: false, hasAnswered };
       try {
         patch.indexStamp = this.saveIndexedTurn(record, turn);
         this.saveMetadata({ ...record, ...patch });
@@ -1102,7 +1107,10 @@ class ClaudeCodeConnection extends EventEmitter {
     }
     if (event.type === 'assistant') {
       // Not an answer. The result repeats this text, and it is shown when trying again does not help.
-      if (event.message?.model === '<synthetic>' && textOf(event.message.content).startsWith('API Error')) return;
+      if (event.message?.model === '<synthetic>') {
+        const text = textOf(event.message.content);
+        if (text.startsWith('API Error') || modelGone.test(text)) return;
+      } else run.hasAnswered = true;
       blocksOf(event.message?.content).forEach((part, index) => {
         const streamed = [...run.streams.values()].find(block => !block.confirmed && block.part === part.type);
         if (streamed) { streamed.confirmed = true; streamed.pending = ''; }
@@ -1140,6 +1148,7 @@ class ClaudeCodeConnection extends EventEmitter {
       if (!event.is_error && event.result && !run.turn.items.some(item => item.type === 'agentMessage')) this.item(run, { id: randomUUID(), type: 'agentMessage', text: event.result, startedAtMs: Date.now() });
       const usage = event.modelUsage?.[run.record.model];
       if (usage?.contextWindow && event.usage) this.notify('thread/tokenUsage/updated', { threadId: run.record.id, tokenUsage: { modelContextWindow: usage.contextWindow, last: { totalTokens: (event.usage.input_tokens || 0) + (event.usage.cache_read_input_tokens || 0) + (event.usage.cache_creation_input_tokens || 0) } } });
+      if (run.tasks.length && !run.stopped && this.wake(run, event)) return;
       run.waiting = event;
       if (run.tasks.length && !run.stopped) this.rest(run); else this.conclude(run);
     }
@@ -1175,8 +1184,18 @@ class ClaudeCodeConnection extends EventEmitter {
   }
   /** Claude Code asks the AI again after a result, because a helper reported back. */
   goesOn(run) {
-    clearTimeout(run.settle);
+    clearTimeout(run.settle); clearTimeout(run.wake);
     if (run.result && !run.stopped && !run.closing) { clearTimeout(run.timeout); run.result = null; }
+  }
+  /** The AI's server failed for a moment while helpers still work. Starting Claude Code again would end them, so it only hears that it can go on. */
+  wake(run, result) {
+    const reason = result.is_error && result.subtype !== 'error_during_execution' && problem({ ...run, result }, null);
+    const delay = reason ? this.nextTry(run, reason) : undefined;
+    if (delay === undefined) return false;
+    clearTimeout(run.settle); clearTimeout(run.wake);
+    run.waiting = null;
+    run.wake = setTimeout(() => this.send(run, randomUUID(), [{ type: 'text', text: stillOpen }], true), delay);
+    return true;
   }
   conclude(run) {
     clearTimeout(run.settle); clearTimeout(run.timeout);
@@ -1236,6 +1255,7 @@ class ClaudeCodeConnection extends EventEmitter {
   interrupt(run) {
     if (run.stopped || run.result) return;
     run.stopped = true;
+    clearTimeout(run.wake);
     if (run.paused) { this.finish(run, null, true); return; }
     clearTimeout(run.steeringResultTimeout); run.steeringResultTimeout = null;
     run.child.stdin.write(JSON.stringify({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'interrupt' } }) + '\n');
@@ -1251,7 +1271,7 @@ class ClaudeCodeConnection extends EventEmitter {
   }
   finish(run, code, closed = false) {
     if (this.runs.get(run.record.id) !== run) return;
-    for (const timer of [run.timeout, run.settle, run.restart, run.steeringResultTimeout]) clearTimeout(timer);
+    for (const timer of [run.timeout, run.settle, run.wake, run.restart, run.steeringResultTimeout]) clearTimeout(timer);
     for (const block of run.streams.values()) this.streamText(run, block, '', true);
     this.stopHelpers(run);
     // It ended properly while it waited for a helper.
@@ -1279,20 +1299,26 @@ class ClaudeCodeConnection extends EventEmitter {
     this.notify('turn/completed', { threadId: run.record.id, turn: run.turn });
     this.notify('thread/status/changed', { threadId: run.record.id, status: { type: 'idle' } });
   }
+  /** Says that it tries again. Returns how long to wait first, or nothing after too many tries. */
+  nextTry(run, reason) {
+    const progress = run.turn.items.length;
+    run.tries = progress > run.progress ? 1 : run.tries + 1;
+    run.progress = progress;
+    if (run.tries > this.retryDelays.length || ++run.restarts > restartLimit) return undefined;
+    this.notify('error', { threadId: run.record.id, turnId: run.turn.id, willRetry: true, error: { message: this.redact(`${reason}\nTrying again by itself (${run.tries} of ${this.retryDelays.length})…`) } });
+    return this.retryDelays[run.tries - 1];
+  }
   /** Starts Claude Code again when it stopped before it was done, so that nobody has to send “continue”. */
   again(run, code) {
     const reason = !this.ready || run.stopped || run.failure || run.steering.size ? '' : problem(run, code);
     if (!reason) return false;
     for (const [id, request] of this.requests) if (request.run === run) this.resolveRequest(id, run);
     for (const item of run.turn.items.filter(item => item.status === 'inProgress')) this.item(run, { ...item, status: 'failed' });
-    const progress = run.turn.items.length;
-    run.tries = progress > run.progress ? 1 : run.tries + 1;
-    run.progress = progress;
-    if (run.tries > this.retryDelays.length || ++run.restarts > restartLimit) return false;
+    const delay = this.nextTry(run, reason);
+    if (delay === undefined) return false;
     Object.assign(run, { paused: true, result: null, waiting: null });
     run.streams.clear();
-    this.notify('error', { threadId: run.record.id, turnId: run.turn.id, willRetry: true, error: { message: this.redact(`${reason}\nTrying again by itself (${run.tries} of ${this.retryDelays.length})…`) } });
-    run.restart = setTimeout(() => this.restart(run), this.retryDelays[run.tries - 1]);
+    run.restart = setTimeout(() => this.restart(run), delay);
     return true;
   }
   async restart(run) {

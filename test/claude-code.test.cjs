@@ -798,6 +798,64 @@ test('Claude Code tries again after passing API errors and empty answers, but no
   }
 });
 
+const gone = `There's an issue with the selected model (${model}). It may not exist or you may not have access to it.`;
+const fails = (child, text, status) => {
+  child.send({ type: 'assistant', uuid: randomUUID(), message: { model: '<synthetic>', content: [{ type: 'text', text }] } });
+  child.send({ type: 'result', subtype: 'success', is_error: true, result: text, api_error_status: status });
+};
+
+test('a model that just answered and is suddenly unknown is asked again, but a wrong model name fails at once', async t => {
+  const f = await fixture(t, [1]), wrong = await f.thread(); await f.start(wrong);
+  fails(f.children[0], gone, 404); f.children[0].close(1);
+  const failed = await last(f, wrong);
+  assert.deepEqual([failed.status, failed.items.length], ['failed', 1]);
+  assert.match(failed.error.message, /HTTP 404[^]*issue with the selected model/);
+  // It worked a moment ago in the same message.
+  const thread = await f.thread(), { id } = await f.start(thread); says(f.children[1], 'Step one.');
+  nativePrompt(f, thread, id, 'Hello', 'Step one.');
+  fails(f.children[1], gone, 404); f.children[1].close(1);
+  await until(() => f.children[2]?.messages.length);
+  says(f.children[2], 'Step two.'); f.children[2].send(result('Step two.')); f.children[2].close(0);
+  const turn = await last(f, thread);
+  assert.deepEqual([turn.status, turn.items.slice(1).map(item => item.text)], ['completed', ['Step one.', 'Step two.']]);
+  // And here in the message before.
+  await f.start(thread, 'Next');
+  fails(f.children[3], gone, 404); f.children[3].close(1);
+  await until(() => f.children[4]?.messages.length);
+});
+
+test('the main agent goes on after a passing error while its helpers keep working', async t => {
+  const f = await fixture(t, [1000, 5000]), thread = await f.thread(), turn = await f.start(thread), child = f.children[0];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const kills = []; child.kill = () => { kills.push(true); child.close(143); };
+  const notices = () => f.notifications.filter(event => event.method === 'error').map(event => event.params);
+  child.send({ ...child.messages[0], isReplay: true });
+  child.send(tasks('local_agent', 'local_agent')); says(child, 'Two helpers are on it.');
+  fails(child, gone, 404);
+  assert.deepEqual([notices().length, notices()[0].willRetry, notices()[0].turnId], [1, true, turn.id]);
+  t.mock.timers.tick(999); assert.equal(child.messages.length, 1);
+  t.mock.timers.tick(1); assert.equal(child.messages.length, 2);
+  const [, hidden] = child.messages;
+  assert.equal(hidden.isSynthetic, true);
+  assert.match(hidden.message.content[0].text, /Helpers that you started still work/);
+  // It fails once more, and before the next try a helper reports back, which wakes the main agent as well.
+  child.send({ ...hidden, isReplay: true }); fails(child, 'API Error: 529 Overloaded', 529);
+  assert.equal(notices().length, 2);
+  child.send(tasks('local_agent')); child.send({ type: 'system', subtype: 'status', status: 'requesting' });
+  t.mock.timers.tick(60000);
+  assert.equal(child.messages.length, 2);
+  says(child, 'The first is done.'); child.send(result('The first is done.', report));
+  t.mock.timers.tick(3600000);
+  assert.deepEqual([f.children.length, kills.length, child.stdin.writableEnded], [1, 0, false]);
+  // The person can stop it while it waits for the next try.
+  fails(child, gone, 404);
+  await f.connection.call('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+  t.mock.timers.tick(5000);
+  assert.deepEqual([child.messages.filter(message => message.type === 'user').length, kills.length], [2, 1]);
+  const saved = await last(f, thread);
+  assert.deepEqual([saved.status, saved.items.slice(1).map(item => item.text)], ['interrupted', ['Two helpers are on it.', 'The first is done.']]);
+});
+
 test('Claude Code gives up after its tries, says why, and can be stopped while it waits', async t => {
   const f = await fixture(t, [1, 60000]), stopped = await f.thread(), turn = await f.start(stopped);
   const warning = '[claude-code:unrecognized_model] {"model":"' + model + '","query_source":"sdk"}\n';
