@@ -408,10 +408,10 @@
 		};
 		A10000000000000000000015 /* XCRemoteSwiftPackageReference "swift-nio-ssh" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/apple/swift-nio-ssh.git";
+			repositoryURL = "https://github.com/lograker/swift-nio-ssh.git";
 			requirement = {
-				kind = upToNextMinorVersion;
-				minimumVersion = 0.15.5;
+				kind = revision;
+				revision = 594f6996be422940b5556de0ce935da87fbbfc68;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

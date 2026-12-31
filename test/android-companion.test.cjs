@@ -873,6 +873,55 @@ test('Android keeps pending sends separate from follow-ups across restarts', () 
   assert.equal(reopened.composerDraft(target).turns.length, 0);
 });
 
+test('the phone app connects again by itself while it is open, and waits longer each time', async () => {
+  const sent = [], timers = [], settle = () => new Promise(resolve => setImmediate(resolve));
+  let now = 0, attempts = 0;
+  const { bridge, window } = mobileBridge(sent, new Map(), { Date: { now: () => now }, state: { options: {} },
+    setTimeout: (run, delay) => { const timer = { run, delay }; timers.push(timer); return timer; },
+    clearTimeout: timer => { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); } });
+  const receive = value => bridge.onmessage({ data: JSON.stringify(value) });
+  const retry = () => timers.find(timer => timer.delay <= 20000 && timer.delay >= 3000);
+  const settings = window.agent.settings();
+  receive({ id: sent.at(-1).id, result: { configured: true } });
+  await settings;
+  window.remoteCodexConnect = () => { attempts++; return window.agent.connect().catch(() => {}); };
+  const fail = async extra => { receive({ id: sent.at(-1).id, error: 'No signal.', ...extra }); await settle(); };
+  const fire = async () => { const timer = retry(); timers.splice(timers.indexOf(timer), 1); timer.run(); await settle(); };
+
+  window.pauseRemoteAndroid();
+  await window.agent.connect();
+  assert.equal(sent.at(-1).method, 'app/settings', 'Startup waits while backgrounded');
+  window.resumeRemoteAndroid();
+  assert.equal(sent.at(-1).method, 'app/connect', 'Resuming starts the deferred first connection');
+  const waits = [];
+  for (let i = 0; i < 5; i++) { await fail({ retry: true }); waits.push(retry().delay); await fire(); }
+  assert.deepEqual(waits, [3000, 6000, 12000, 20000, 20000]);
+  assert.equal(attempts, 6);
+
+  receive({ id: sent.at(-1).id, result: true }); await settle();
+  receive({ id: sent.at(-1).id, result: { machine: 'access:m1' } }); await settle();
+  now = 60000;
+  receive({ notification: { method: 'connection/closed', params: { message: 'Lost.', retry: true } } }); await settle();
+  assert.equal(retry().delay, 3000, 'A connection that worked for a while starts over');
+  window.pauseRemoteAndroid();
+  assert.equal(retry(), undefined, 'A closed app does not connect');
+
+  window.resumeRemoteAndroid(); await settle();
+  assert.equal(attempts, 7);
+  for (const method of ['app/connect', 'initialize']) {
+    if (method === 'initialize') { receive({ id: sent.at(-1).id, result: true }); await settle(); }
+    assert.equal(sent.at(-1).method, method);
+    const timeout = timers.find(timer => timer.delay === 95000);
+    timers.splice(timers.indexOf(timeout), 1);
+    timeout.run(); await settle();
+    assert.ok(retry(), method + ' timed out without scheduling a reconnect');
+    await fire();
+    assert.equal(sent.at(-1).method, 'app/connect');
+  }
+  await fail({ error: 'Auth fail' });
+  assert.equal(retry(), undefined, 'A rejected key is not tried again');
+});
+
 test('Android preserves the companion startup failure across SSH channel closure', async () => {
   const sent = [], notices = [];
   const { bridge, window } = mobileBridge(sent);
@@ -943,40 +992,6 @@ test('leaving the phone app is no error, and a request that slept waits for its 
 
   window.pauseRemoteAndroid();
   assert.deepEqual(JSON.parse(JSON.stringify(notices.at(-1))), { method: 'connection/closed', params: { message: 'Paused. Reconnect to check for new messages.', paused: true } });
-});
-
-test('the phone app connects again by itself while it is open, and waits longer each time', async () => {
-  const sent = [], timers = [], settle = () => new Promise(resolve => setImmediate(resolve));
-  let now = 0, attempts = 0;
-  const { bridge, window } = mobileBridge(sent, new Map(), { Date: { now: () => now }, state: { options: {} },
-    setTimeout: (run, delay) => { const timer = { run, delay }; timers.push(timer); return timer; },
-    clearTimeout: timer => { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); } });
-  const receive = value => bridge.onmessage({ data: JSON.stringify(value) });
-  const retry = () => timers.find(timer => timer.delay <= 20000 && timer.delay >= 3000);
-  const settings = window.agent.settings();
-  receive({ id: sent.at(-1).id, result: { configured: true } });
-  await settings;
-  window.remoteCodexConnect = () => { attempts++; return window.agent.connect().catch(() => {}); };
-  const fail = async extra => { receive({ id: sent.at(-1).id, error: 'No signal.', ...extra }); await settle(); };
-  const fire = async () => { const timer = retry(); timers.splice(timers.indexOf(timer), 1); timer.run(); await settle(); };
-
-  window.remoteCodexConnect();
-  const waits = [];
-  for (let i = 0; i < 5; i++) { await fail({ retry: true }); waits.push(retry().delay); await fire(); }
-  assert.deepEqual(waits, [3000, 6000, 12000, 20000, 20000]);
-  assert.equal(attempts, 6);
-
-  receive({ id: sent.at(-1).id, result: true }); await settle();
-  receive({ id: sent.at(-1).id, result: { machine: 'access:m1' } }); await settle();
-  now = 60000;
-  receive({ notification: { method: 'connection/closed', params: { message: 'Lost.', retry: true } } }); await settle();
-  assert.equal(retry().delay, 3000, 'A connection that worked for a while starts over');
-  window.pauseRemoteAndroid();
-  assert.equal(retry(), undefined, 'A closed app does not connect');
-
-  window.resumeRemoteAndroid(); await settle();
-  await fail({});
-  assert.equal(retry(), undefined, 'A rejected key is not tried again');
 });
 
 test('the phone app sends the first questions of last time together, and drops answers that news has made old', async () => {

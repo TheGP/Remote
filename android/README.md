@@ -4,7 +4,9 @@ The Android app reuses the desktop chat renderer and connects to a shared Codex 
 
 ## Using the phone app
 
-- Tap the server card in the sidebar to open Settings. **Add OpenRouter key** stores the key encrypted with Android Keystore. The phone calls OpenRouter directly. Naming unnamed chats sends up to 4,000 characters of the first prompt. Workflow checks send the configured rules, condition and agent reply. Charges may apply.
+- Tap the server card in the sidebar and choose **Saved servers**. Add a server, tap one to switch, or choose **Edit** to update or remove it. The app connects to the last selected server on startup and retries dropped connections while open. A changed SSH fingerprint still requires confirmation. Switching during a workflow asks for confirmation.
+- Your existing server and drafts carry over. Each new account gets its own drafts and queue. Changing a profile’s SSH address, port or username starts a separate set, so use **Add server** to keep the old account accessible.
+- In Settings, **Add OpenRouter key** stores the key encrypted with Android Keystore. The phone calls OpenRouter directly. Naming unnamed chats sends up to 4,000 characters of the first prompt. Workflow checks send the configured rules, condition and agent reply. Charges may apply.
 - Choose **Review & fix workflow** in Settings to preview and save a five-iteration template. You can change its steps and limits, or use **+ → Workflow** for a custom workflow. Running and queued workflows keep their SSH session open when you switch apps or lock the screen. They still need a network connection and stop if you force-close Remote or Android terminates it.
 - Long-press a conversation to **Clone** or **Archive** it. Open the archive icon next to Refresh in the sidebar to search and **Restore** conversations. Archive changes also apply on the shared Codex server.
 - In Settings, choose a theme and a logo (R or Clover), preview the completion sound or change its volume. These preferences stay on the phone. Open **Android notifications** to allow workflow status and completion notifications.
@@ -61,7 +63,7 @@ Start with `systemctl --user enable --now remote-codex-android`. Enable systemd 
 
 On the phone, enter the host, port, and SSH username. To use an existing key for that account, tap **Import SSH private key** to choose a file or **Paste SSH private key** to paste its text. Enter its passphrase if it is encrypted. The app saves the encrypted credentials after SSH authentication succeeds. It runs `remote-codex-android` if that launcher is on the server's PATH. Otherwise it uses `node` from the PATH and the default companion paths above.
 
-To use a phone-generated key, tap **Copy public key** and add it to the account's `authorized_keys` using a separate entry. Set the command and paths for that account:
+To use a phone-generated key, tap **Copy phone’s public key** and add it to the account's `authorized_keys` using a separate entry. Set the command and paths for that account:
 
 ```text
 restrict,command="/usr/local/bin/node /home/user/.local/share/remote-codex-android/app/android/companion/relay.cjs /run/user/1000/remote-codex-android/control.sock" ssh-rsa PHONE_PUBLIC_KEY

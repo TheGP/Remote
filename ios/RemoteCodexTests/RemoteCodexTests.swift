@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import NIOSSH
+import Security
 import Testing
 import WebKit
 @testable import RemoteCodex
@@ -39,10 +40,44 @@ struct IdentityTests {
         #expect(try SSHIdentity.parse(key.pemRepresentation) == SSHIdentity(kind: .p384, secret: key.rawRepresentation))
     }
 
+    @Test func importsAndReopensRSA() throws {
+        let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as CFDictionary
+        let key = try #require(SecKeyCreateRandomKey(attributes, nil))
+        let der = try #require(SecKeyCopyExternalRepresentation(key, nil)) as Data
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\n" + der.base64EncodedString() + "\n-----END RSA PRIVATE KEY-----"
+        // Wrap the generated PKCS#1 key in a PKCS#8 PrivateKeyInfo.
+        func encoded(_ tag: UInt8, _ data: Data) -> Data {
+            Data([tag, 0x82, UInt8(data.count >> 8), UInt8(truncatingIfNeeded: data.count)]) + data
+        }
+        let rsa = Data([2, 1, 0, 0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 1, 5, 0])
+        let pkcs8 = encoded(0x30, rsa + encoded(4, der))
+        let generic = "-----BEGIN PRIVATE KEY-----\n" + pkcs8.base64EncodedString() + "\n-----END PRIVATE KEY-----"
+
+        // The 2048-bit PKCS#1 sequence has a four-byte header followed by nine integers.
+        var bytes = der.dropFirst(4)
+        let parts = try (0..<9).map { _ -> Data in
+            let tag = bytes.popFirst(), lengthByte = bytes.popFirst()
+            try #require(tag == 2)
+            let size = Int(try #require(lengthByte))
+            let length = size < 128 ? size : bytes.prefix(size - 128).reduce(0) { $0 * 256 + Int($1) }
+            if size >= 128 { bytes = bytes.dropFirst(size - 128) }
+            defer { bytes = bytes.dropFirst(length) }
+            return Data(bytes.prefix(length))
+        }
+        let ssh = openSSH(type: "ssh-rsa", fields: wire(parts[1], parts[2], parts[3], parts[8], parts[4], parts[5]))
+        let expected = wire(Data("ssh-rsa".utf8), parts[2], parts[1]).base64EncodedString()
+        for text in [pem, generic, ssh] {
+            let identity = try SSHIdentity.parse(text)
+            let decoded = try JSONDecoder().decode(SSHIdentity.self, from: JSONEncoder().encode(identity))
+            #expect(try decoded.publicKeyLine(comment: "test") == "ssh-rsa " + expected + " test")
+        }
+        #expect(throws: IdentityError.self) { try SSHIdentity.parse(pem.replacingOccurrences(of: der.base64EncodedString(), with: "AAAA")) }
+    }
+
     @Test func explainsKeysItCannotUse() {
         let encrypted = openSSH(type: "ssh-ed25519", fields: Data(), cipher: "aes256-ctr", kdf: "bcrypt")
         #expect { try SSHIdentity.parse(encrypted) } throws: { if case IdentityError.encrypted = $0 { true } else { false } }
-        #expect { try SSHIdentity.parse(openSSH(type: "ssh-rsa", fields: Data())) } throws: { if case IdentityError.rsa = $0 { true } else { false } }
+        #expect(throws: IdentityError.self) { try SSHIdentity.parse(openSSH(type: "ssh-rsa", fields: Data())) }
         #expect { try SSHIdentity.parse("  ") } throws: { if case IdentityError.empty = $0 { true } else { false } }
         #expect(throws: IdentityError.self) { try SSHIdentity.parse("not a key") }
         #expect(throws: IdentityError.self) { try SSHIdentity.parse(String(openSSH(type: "ssh-ed25519", fields: Data()).prefix(80))) }
@@ -123,14 +158,38 @@ struct MobileBridgeTests {
         let store = ServerStore(defaults: UserDefaults(suiteName: UUID().uuidString)!)
         let controller = ChatViewController(store: store, sharing: Sharing(store: store), away: AwayWatch(time: PhoneTime(), notices: PhoneNotices()))
         let web = try #require(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 375, height: 812)
+        controller.view.layoutIfNeeded()
         for _ in 0..<100 {
             if try await web.evaluateJavaScript("!!window.agent?.mobile && !!document.querySelector('.mobile-settings')") as? Bool == true { break }
             try await Task.sleep(for: .milliseconds(100))
         }
+        let fits = try await web.evaluateJavaScript("""
+        (function() {
+            for (const id of ['open-find', 'conversation-info', 'mark-finished', 'conversation-note', 'connect'])
+                document.getElementById(id).hidden = false;
+            document.getElementById('conversation-note').dataset.empty = 'true';
+            document.getElementById('connect').textContent = 'Connecting…';
+            const finished = document.getElementById('mark-finished');
+            const idleColor = getComputedStyle(finished, '::before').backgroundColor;
+            finished.setAttribute('aria-pressed', 'true');
+            const changed = getComputedStyle(finished, '::before').backgroundColor !== idleColor;
+            const rect = selector => document.querySelector(selector).getBoundingClientRect();
+            return changed && innerWidth === 375 && rect('#thread-path').width > 0 &&
+                Math.max(rect('#thread-path').right, rect('.remote-badge').right) <= rect('#conversation-note').left &&
+                rect('#conversation-note').right <= rect('#open-find').left && rect('#connect').right <= innerWidth;
+        })()
+        """)
+        #expect(fits as? Bool == true)
         let ready = try await web.evaluateJavaScript("""
         (function() {
+            const title = document.querySelector('#thread-title'), full = document.querySelector('#full-title');
+            title.textContent = 'Long conversation title '.repeat(12);
+            document.querySelector('.show-full-title').click();
+            const readable = full.matches(':popover-open') && full.textContent === title.textContent;
+            full.hidePopover();
             document.querySelector('#open-settings').click();
-            return !!window.agent?.mobile && !!window.remoteCodexIOS &&
+            return readable && !!window.agent?.mobile && !!window.remoteCodexIOS &&
               typeof crypto.randomUUID === 'function' && !!crypto.subtle &&
               typeof openRouterClient === 'function' && typeof shortcutFiles === 'function' &&
               typeof window.remoteCodexConnect === 'function' &&

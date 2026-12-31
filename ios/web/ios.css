@@ -76,7 +76,7 @@ body[data-mobile].composer-compact #prompt { flex:1; min-width:0; field-sizing:f
   body[data-mobile] .sidebar { position:static; display:flex; flex-shrink:0; width:calc(clamp(232px, 36vw, 330px) + var(--inset-left)); box-shadow:none; }
   body[data-mobile] .mobile-drawer-toggle { display:none; }
   body[data-mobile] main { flex:1; width:auto; }
-  body[data-mobile] main > header { grid-template-columns:minmax(0,1fr); padding-left:16px; }
+  body[data-mobile] main > header { grid-template-columns:0 minmax(0,1fr) auto; padding-left:9px; }
   body[data-mobile] #timeline, body[data-mobile] .compose-area { padding-left:16px; }
 
   /* A half-open Duo held like a book: one pane on each side of the fold. */

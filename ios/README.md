@@ -118,7 +118,7 @@ Linux servers use the [Android companion setup](../android/README.md#companion-o
 
 Add as many servers as you like and switch by tapping the server card under the conversations. To limit the phone’s key to the companion, prefix its line in `authorized_keys` with `restrict,command="/Users/me/.local/share/remote-codex-android/relay"`.
 
-The phone creates its own Ed25519 key. Choose **Existing Key** to paste or import an Ed25519 or ECDSA key without a passphrase. Keys stay in the Keychain of that iPhone. RSA keys and RSA-only servers are not supported.
+The phone creates its own Ed25519 key. Choose **Existing Key** to paste or import an Ed25519, ECDSA or RSA private key without a passphrase. RSA imports accept OpenSSH and PEM (PKCS#1 or PKCS#8) keys of at least 2048 bits. The [pinned SSH library](https://github.com/lograker/swift-nio-ssh/tree/594f6996be422940b5556de0ce935da87fbbfc68) uses RSA-SHA2-512 for login. The server still needs an Ed25519 or ECDSA host key. Keys stay in the Keychain of that iPhone.
 
 ## Leave the app and get notified
 

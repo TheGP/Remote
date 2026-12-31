@@ -2007,8 +2007,22 @@ async function checks(makeAndroidBridge) {
     let chimes = 0; completionSound.audio = { pause() {}, currentTime: 0, play: async () => { chimes++; } };
     const calls = []; api.rpc = async method => { calls.push(method); return { data: [a, b], nextCursor: null }; };
     const event = (method, threadId, turnId, itemId) => handleNotification({ method, params: { threadId, turnId, item: { id: itemId, type: 'contextCompaction' } } });
-    handleNotification({ method: 'turn/started', params: { threadId: a.id, turn: { id: 'compact-turn-a' } } });
-    handleNotification({ method: 'turn/started', params: { threadId: b.id, turn: { id: 'compact-turn-b' } } });
+    const realNow = Date.now;
+    try {
+      let now = realNow();
+      Date.now = () => now;
+      const startedAtMs = now - 65000;
+      handleNotification({ method: 'turn/started', params: { threadId: a.id, turn: { id: 'compact-turn-a', startedAtMs } } });
+      handleNotification({ method: 'turn/started', params: { threadId: b.id, turn: { id: 'compact-turn-b' } } });
+      check($('activity').textContent.endsWith(' · 1:05'), 'The active timer ignored the turn start or switched to a background turn');
+      setThread(b);
+      check($('activity').textContent.endsWith(' · 0:00'), 'An undated turn inherited another conversation’s elapsed time');
+      setThread(a);
+      setActiveTurn(a.id, { id: 'compact-turn-a' });
+      now += 1000;
+      refreshTurnTimer();
+      check($('activity').textContent.endsWith(' · 1:06'), 'The timer reset after switching back or receiving a duplicate start');
+    } finally { Date.now = realNow; }
     event('item/started', a.id, 'compact-turn-a', 'compact-item-a');
     check($('activity').textContent === 'Compacting context…' && $('activity').classList.contains('busy') && $('threads').querySelector(`[data-thread-id="${a.id}"] .thread-state`).title === 'Compacting context…', 'Compaction did not replace the working status and sidebar description');
     check(state.items.get('compact-item-a').label.textContent === 'Context compaction', 'Compaction was missing from the expandable activity log');
@@ -2030,6 +2044,7 @@ async function checks(makeAndroidBridge) {
     handleNotification({ method: 'turn/completed', params: { threadId: a.id, turn: { id: 'compact-turn-a', status: 'interrupted' } } });
     event('item/started', a.id, 'compact-turn-a', 'late-compact-item');
     check(!compacting.has(a.id), 'Interrupted turns or late start events resurrected compaction');
+    check(!turnTimer.isConnected && !activeStarts.has(a.id), 'Interrupted turn left its timer running');
     handleNotification({ method: 'turn/started', params: { threadId: a.id, turn: { id: 'compact-new-turn' } } });
     event('item/started', a.id, 'compact-new-turn', 'compact-new-item');
     event('item/started', 'agent:sample:thread:compaction', 'agent:sample:turn:compact', 'agent:sample:item:compact');
@@ -10147,6 +10162,36 @@ async function checkZCodeReview() {
   state.models = [{ model, provider: 'zcode', displayName: 'Test model' }];
   const thread = { id: 'agent:zcode:thread:skill-selection', provider: 'zcode', cwd: '/tmp', model };
   renderModels(); setThread(thread);
+  {
+    const running = { ...thread, id: 'agent:zcode:thread:timer', status: { type: 'active' } };
+    const id = 'agent:zcode:turn:timer', startedAtMs = Date.now() - 300000;
+    let data = [{ id, status: 'inProgress', historyStartRowId: 20, items: [
+      { type: 'agentMessage', id: 'recent', text: 'Still working', startedAtMs: Date.now() - 30000 }
+    ] }];
+    api.rpc = async method => method === 'thread/read' ? { thread: running } : { data, nextCursor: null };
+    data[0].startedAtMs = startedAtMs;
+    await openThread(running);
+    check(activeStarts.get(running.id)?.at === startedAtMs, 'Reopening a running ZCode chat without a cached timer used the first visible item');
+    delete data[0].startedAtMs;
+    await openThread(running);
+    check(activeStarts.get(running.id)?.at === startedAtMs, 'Partial ZCode history reset the timer to the first visible item');
+    data = [];
+    await openThread(running);
+    check(!state.active.has(running.id) && turnTimer.isConnected && activeStarts.get(running.id)?.at === startedAtMs, 'Refreshing a running ZCode chat without a turn ID reset the timer');
+    handleNotification({ method: 'turn/completed', provider: 'zcode', params: { threadId: running.id, turn: { id, status: 'interrupted' } } });
+    check(!activeStarts.has(running.id) && !turnTimer.isConnected, 'Headerless ZCode completion kept the old timer');
+
+    const live = { id: 'agent:zcode:turn:timer-new', status: 'inProgress', startedAtMs: Date.now() - 2000 };
+    api.rpc = async method => {
+      if (method === 'thread/read') return { thread: running };
+      if (method === 'thread/turns/list') handleNotification({ method: 'turn/started', provider: 'zcode', receivedSequence: 1, params: { threadId: running.id, turn: live } });
+      return { data: [{ id: 'agent:zcode:turn:stale', status: 'inProgress', startedAtMs, items: [] }], nextCursor: null, receivedSequence: 2 };
+    };
+    await openThread(running);
+    check(state.active.get(running.id) === live.id && activeStarts.get(running.id)?.at === live.startedAtMs, 'Stale history replaced a new turn or its start time');
+    handleNotification({ method: 'turn/completed', provider: 'zcode', params: { threadId: running.id, turn: { ...live, status: 'interrupted' } } });
+    setThread(thread);
+  }
   {
     const saved = $('permissions').value, previousAccess = localStorage.getItem(accessKey());
     localStorage.setItem(accessKey(), 'workspace-write');

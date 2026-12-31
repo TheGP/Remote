@@ -491,6 +491,20 @@ test('ZCode limits the first history page and keeps older turns reachable', asyn
   assert.equal(older.nextCursor, null);
 });
 
+test('ZCode returns the running task start when the latest page lacks its header', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const runtime = await f.connection.runtime(f.directory);
+  const { state } = runtime.topics.get('conversation/history-session');
+  const startedAt = Date.now() - 300000;
+  state.control.phase = 'running';
+  state.control.activeWorks = [{ kind: 'primaryTurn', startedAt }];
+  state.rows.window = [{ rowId: 201, turnId: 'running', kind: 'assistantText', text: 'Working', createdAt: startedAt + 270000 }];
+  runtime.request = async () => ({ rows: state.rows.window, hasMore: true });
+  const { data: [turn] } = await f.connection.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(turn.status, 'inProgress');
+  assert.equal(turn.startedAtMs, startedAt);
+});
+
 test('ZCode identifies when the raw rows end partway through the oldest turn', async t => {
   const f = await fixture(t), thread = await history(f);
   const runtime = f.connection.runtimes.get(fs.realpathSync(f.directory)).runtime;

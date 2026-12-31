@@ -80,6 +80,7 @@
             return;
           }
           callbacks.delete(id);
+          if (method === 'app/connect' || method === 'initialize') tryAgain();
           reject(requestFailure('The shared server did not respond.', sending));
         };
         // A person may take their time with these.
@@ -216,8 +217,8 @@
     if (!callback) return;
     callbacks.delete(message.id);
     clearTimeout(callback.timer);
-    if (message.retry) tryAgain();
     if (message.error) {
+      if (message.retry) tryAgain();
       const error = requestFailure(message.error, callback.sending && (message.deliveryUnknown || /timed out|disconnected|connection changed/i.test(message.error)));
       if (message.deliveryUnknown) error.deliveryUnknown = true;
       if (message.requestNotSent) error.requestNotSent = true;
@@ -280,11 +281,12 @@
     }
   };
   const connect = () => {
+    attempted = true;
     if (!configured || !active) return Promise.resolve({ connected: false, options: profile });
     if (connectTask) return connectTask;
+    clearTimeout(retryTimer);
     disconnectReason = null;
     connectTask = (async () => {
-      attempted = true;
       await request('app/connect');
       if (disconnectReason !== null) throw new Error(disconnectReason);
       const server = await request('initialize', { protocol: 1 });
@@ -605,10 +607,11 @@
   window.resumeRemoteAndroid = () => {
     active = true;
     if (connected && typeof updateWorkflowActivity === 'function') updateWorkflowActivity();
-    if (!configured || !attempted || connected || connectTask || typeof state === 'undefined') return;
-    // An attempt that the pause interrupted needs a moment to end.
-    if (state.connecting) setTimeout(() => { if (active) window.resumeRemoteAndroid(); }, 100);
-    else void window.connectAndroid();
+    if (!configured || !attempted || connected || typeof state === 'undefined') return;
+    clearTimeout(retryTimer);
+    if (state.connecting || connectTask) {
+      if (disconnectReason !== null || !connectTask) retryTimer = setTimeout(() => window.resumeRemoteAndroid(), 100);
+    } else void window.connectAndroid();
   };
   window.connectAndroid = () => {
     if (!configured) return request('app/pair');
@@ -630,6 +633,23 @@
     button.setAttribute('aria-expanded', 'false');
     button.textContent = '☰';
     header.prepend(button);
+    const heading = header.querySelector('h1');
+    const title = document.createElement('button');
+    title.type = 'button';
+    title.className = 'show-full-title';
+    title.setAttribute('aria-label', 'Show full conversation title');
+    heading.after(title);
+    const fullTitle = document.createElement('div');
+    fullTitle.id = 'full-title';
+    fullTitle.popover = 'auto';
+    title.popoverTargetElement = fullTitle;
+    fullTitle.addEventListener('beforetoggle', () => { fullTitle.textContent = heading.textContent; });
+    document.body.append(fullTitle);
+
+    const models = document.createElement('div');
+    models.className = 'mobile-models';
+    document.querySelector('.composer-bottom .controls').prepend(models);
+    models.append(...['attach-images', 'model', 'effort', 'speed'].map(id => document.getElementById(id)));
     const drawer = open => {
       document.body.classList.toggle('drawer-open', open);
       button.setAttribute('aria-expanded', String(open));
@@ -655,7 +675,7 @@
       settings.append(button);
       return button;
     };
-    option(window.remoteCodexIOS ? 'Macs and servers' : 'Shared server', () => request('app/pair'));
+    option(window.remoteCodexIOS ? 'Macs and servers' : 'Saved servers', () => request('app/pair'));
     const key = option('OpenRouter', async () => {
       routerEnabled = await request('app/routerKey');
       if (routerEnabled && connected) renderThreads();

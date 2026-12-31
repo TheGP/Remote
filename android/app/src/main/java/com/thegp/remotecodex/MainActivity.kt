@@ -12,8 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputFilter
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
+import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
@@ -27,6 +29,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
@@ -37,9 +40,6 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.concurrent.Executors
 
-private const val assetHost = "appassets.androidplatform.net"
-private const val assetOrigin = "https://" + assetHost
-private const val appPage = assetOrigin + "/assets/index.html"
 private const val selectKeyRequest = 1
 private const val microphoneRequest = 2
 
@@ -47,6 +47,10 @@ class MainActivity : Activity() {
     private lateinit var web: WebView
     private val worker = Executors.newSingleThreadExecutor()
     private val profileStore by lazy { getSharedPreferences("server-profile", MODE_PRIVATE) }
+    private lateinit var servers: ServerProfiles
+    private var switching = false
+    private var serverDialog: AlertDialog? = null
+    private var pairingDialog: AlertDialog? = null
     private val tools by lazy { MobileTools(this) }
     private val pairingKey by lazy { PairingKey(this) }
     private val dictation by lazy { Dictation.of(this) }
@@ -55,7 +59,6 @@ class MainActivity : Activity() {
     private var transportError: String? = null
     private var runningWorkflow = false
     private val workflowService by lazy { Intent(this, WorkflowService::class.java) }
-    private var pairing = false
     private var keySelected: ((Uri) -> Unit)? = null
     private var trustDialog: AlertDialog? = null
     @Volatile private var foreground = false
@@ -67,6 +70,10 @@ class MainActivity : Activity() {
             setContentView(TextView(this).apply { text = "Update Android System WebView to open Remote." })
             return
         }
+        servers = ServerProfiles.read(profileStore.all)
+        val assetHost = servers.assetHost
+        val assetOrigin = "https://$assetHost"
+        val appPage = "$assetOrigin/assets/index.html"
         web = WebView(this)
         val root = FrameLayout(this)
         root.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -79,6 +86,7 @@ class MainActivity : Activity() {
             }
         }
         val loader = WebViewAssetLoader.Builder()
+            .setDomain(assetHost)
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
         web.settings.apply {
@@ -104,29 +112,35 @@ class MainActivity : Activity() {
         }
         WebViewCompat.addDocumentStartJavaScript(web, "window.remoteCodexMobile = true;", setOf(assetOrigin))
         web.loadUrl(appPage)
-        if (loadProfile() == null) showPairing()
+        if (servers.selected == null) showServers()
     }
 
-    private fun reloadSession() {
-        if (runningWorkflow) stopService(workflowService)
-        runningWorkflow = false
-        web.reload()
+    private fun persist(next: ServerProfiles) {
+        profileStore.edit().clear().putString("servers", next.encode()).apply()
+        servers = next
     }
 
-    private fun loadProfile(): Profile? {
-        val host = profileStore.getString("host", null) ?: return null
-        val importedKey = profileStore.getString("imported-key", null)?.let {
-            ImportedKey(it, profileStore.getString("key-passphrase", null))
+    private fun changeServer(next: ServerProfiles, cancelled: () -> Unit = {}) {
+        if (switching || isDestroyed) return
+        fun switch() {
+            web.evaluateJavascript("typeof saveOpenDrafts !== 'function' || saveOpenDrafts()") { saved ->
+                if (switching || isDestroyed) return@evaluateJavascript
+                if (saved != "true") {
+                    Toast.makeText(this, "Could not save your draft. Try again before switching servers.", Toast.LENGTH_LONG).show()
+                    cancelled()
+                    return@evaluateJavascript
+                }
+                // Retire the old bridge before changing accounts. In-flight RPCs keep their original transport.
+                switching = true
+                persist(next)
+                recreate()
+            }
         }
-        val fingerprint = profileStore.getString("fingerprint", "").orEmpty()
-        return Profile(host, profileStore.getString("user", "")!!, profileStore.getInt("port", 22),
-            fingerprint, importedKey, fingerprint.isNotEmpty() && profileStore.getBoolean("legacy-fingerprint", true))
-    }
-
-    private fun saveProfile(profile: Profile) {
-        profileStore.edit().putString("host", profile.host).putString("user", profile.user).putInt("port", profile.port)
-            .putString("fingerprint", profile.fingerprint).putString("imported-key", profile.importedKey?.privateKey)
-            .putString("key-passphrase", profile.importedKey?.passphrase).putBoolean("legacy-fingerprint", profile.legacyFingerprint).apply()
+        if (!runningWorkflow) return switch()
+        AlertDialog.Builder(this).setTitle("Leave the running workflow?")
+            .setMessage("Changing servers stops the workflow on this phone. A reply already running on the server will continue.")
+            .setNegativeButton("Cancel") { _, _ -> cancelled() }.setOnCancelListener { cancelled() }
+            .setPositiveButton("Leave workflow") { _, _ -> switch() }.show()
     }
 
     private fun sshTransport(profile: Profile) = SshTransport(profile) { pairingKey.configure(it, profile.importedKey) }
@@ -169,12 +183,13 @@ class MainActivity : Activity() {
     }
 
     private fun onMessage(value: String, reply: JavaScriptReplyProxy) {
+        if (switching || isDestroyed) return
         val request = try { JSONObject(value) } catch (_: Exception) { return }
         val id = request.optLong("id", 0)
         if (id <= 0) return
         val data = request.optJSONObject("params") ?: JSONObject()
         when (request.optString("method")) {
-            "app/settings" -> answer(reply, id, JSONObject().put("configured", loadProfile() != null).put("router", tools.configured))
+            "app/settings" -> answer(reply, id, JSONObject().put("configured", servers.selected != null).put("router", tools.configured))
             "app/notifications" -> {
                 startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
                 answer(reply, id)
@@ -208,7 +223,7 @@ class MainActivity : Activity() {
                 tools.handle(id, request.getString("method"), data) { result, error -> answer(reply, id, result, error) }
             "app/logo" -> runCatching { chooseLogo(data.optString("name")) }
                 .fold({ answer(reply, id, it) }, { answer(reply, id, error = "Android could not change the logo.") })
-            "app/pair" -> { showPairing(); answer(reply, id, JSONObject.NULL) }
+            "app/pair" -> { showServers(); answer(reply, id, JSONObject.NULL) }
             "app/copy" -> {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Remote", data.optString("text")))
                 answer(reply, id, JSONObject.NULL)
@@ -232,7 +247,8 @@ class MainActivity : Activity() {
                 answer(reply, id, dictation.status())
             }
             "app/connect" -> {
-                val options = loadProfile()
+                val selected = servers.selected
+                val options = selected?.profile
                 if (options == null) { answer(reply, id, false); return }
                 worker.execute {
                     var next: SshTransport? = null
@@ -245,20 +261,17 @@ class MainActivity : Activity() {
                         transport = session
                         session.open({ line ->
                             if (!worker.isShutdown) worker.execute { if (transport === session) post(reply, line) }
-                        }, { message ->
-                            if (!worker.isShutdown) worker.execute { if (transport === session) disconnect(reply, message) }
+                        }, { message, retry ->
+                            if (!worker.isShutdown) worker.execute { if (transport === session) disconnect(reply, message, retry) }
                         })
                         answer(reply, id, true)
                     } catch (failure: Exception) {
                         next?.close()
                         transport = null
-                        answer(reply, id, error = failure.message ?: "Could not connect to the SSH server.")
+                        answer(reply, id, error = failure.message ?: "Could not connect to the SSH server.", retry = failure.isNetworkFailure())
                         if (failure is UntrustedServer) runOnUiThread {
-                            if (!pairing && loadProfile() == options) confirmHost(options, failure) { trusted ->
-                                if (loadProfile() == options) {
-                                    saveProfile(trusted)
-                                    reloadSession()
-                                }
+                            if (!switching && serverDialog == null && pairingDialog == null && servers.selected == selected) confirmHost(options, failure) { trusted ->
+                                if (servers.selected == selected) changeServer(servers.save(selected, selected.name, trusted))
                             }
                         }
                     }
@@ -302,24 +315,25 @@ class MainActivity : Activity() {
         microphoneAllowed = null
     }
 
-    private fun answer(reply: JavaScriptReplyProxy, id: Long, result: Any = JSONObject.NULL, error: String? = null, deliveryUnknown: Boolean = false) {
+    private fun answer(reply: JavaScriptReplyProxy, id: Long, result: Any = JSONObject.NULL, error: String? = null, deliveryUnknown: Boolean = false, retry: Boolean = false) {
         val message = JSONObject().put("id", id)
         if (error == null) message.put("result", result) else message.put("error", error)
+        if (retry) message.put("retry", true)
         if (deliveryUnknown) message.put("deliveryUnknown", true)
         post(reply, message.toString())
     }
 
     private fun post(reply: JavaScriptReplyProxy, text: String) {
-        runOnUiThread { if (!isDestroyed) reply.postMessage(text) }
+        runOnUiThread { if (!switching && !isDestroyed) reply.postMessage(text) }
     }
 
-    private fun disconnect(reply: JavaScriptReplyProxy, message: String) {
+    private fun disconnect(reply: JavaScriptReplyProxy, message: String, retry: Boolean) {
         val previous = transport
         transport = null
         transportError = message
         previous?.close()
         post(reply, JSONObject().put("notification", JSONObject().put("method", "connection/closed")
-            .put("params", JSONObject().put("message", message))).toString())
+            .put("params", JSONObject().put("message", message).put("retry", retry))).toString())
     }
 
     override fun onStart() {
@@ -356,6 +370,8 @@ class MainActivity : Activity() {
         if (runningWorkflow) stopService(workflowService)
         trustDialog?.dismiss()
         if (!isChangingConfigurations) dictation.onChange = null
+        pairingDialog?.dismiss()
+        serverDialog?.dismiss()
         if (::web.isInitialized) web.destroy()
         tools.close()
         worker.execute { transport?.close() }
@@ -370,10 +386,45 @@ class MainActivity : Activity() {
         if (requestCode == selectKeyRequest && resultCode == RESULT_OK) data?.data?.let { keySelected?.invoke(it) }
     }
 
-    private fun showPairing() {
-        if (pairing) return
-        pairing = true
-        val profile = loadProfile()
+    private fun showServers() {
+        if (serverDialog != null || pairingDialog != null || trustDialog != null) return
+        if (servers.entries.isEmpty()) return showPairing(null)
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val inset = (12 * resources.displayMetrics.density).toInt()
+            setPadding(inset, 0, inset, 0)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Saved servers")
+            .setView(ScrollView(this).apply { addView(list) })
+            .setNegativeButton("Close", null)
+            .setPositiveButton("Add server") { _, _ -> showPairing(null) }.create()
+        serverDialog = dialog
+        dialog.setOnDismissListener { serverDialog = null }
+        for (server in servers.entries) {
+            val active = server.id == servers.current
+            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            val select = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                isSelected = active
+                text = server.title + (if (active) "  ✓" else "") + (if (server.name.isBlank()) "" else "\n" + server.address)
+                setOnClickListener {
+                    if (active) dialog.dismiss() else changeServer(servers.copy(current = server.id))
+                }
+            }
+            row.addView(select, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+                text = "Edit"
+                contentDescription = "Edit " + server.title
+                setOnClickListener { dialog.dismiss(); showPairing(server) }
+            })
+            list.addView(row)
+        }
+        dialog.show()
+    }
+
+    private fun showPairing(original: SavedServer?) {
+        val profile = original?.profile
         val fields = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = (20 * resources.displayMetrics.density).toInt()
@@ -390,6 +441,8 @@ class MainActivity : Activity() {
             }
         }
         val text = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        val name = field("Name (optional)", original?.name.orEmpty(), InputType.TYPE_CLASS_TEXT)
+        name.filters = arrayOf(InputFilter.LengthFilter(80))
         val host = field("Server host or IP", profile?.host.orEmpty(), text)
         val user = field("SSH username", profile?.user.orEmpty(), text)
         val port = field("SSH port", (profile?.port ?: 22).toString(), InputType.TYPE_CLASS_NUMBER)
@@ -403,6 +456,8 @@ class MainActivity : Activity() {
         fields.addView(pasteKey)
         val phoneKey = Button(this).apply { this.text = "Use phone’s generated key" }
         fields.addView(phoneKey)
+        val copyKey = Button(this).apply { this.text = "Copy phone’s public key" }
+        fields.addView(copyKey)
         val pastedKey = EditText(this).apply {
             hint = "SSH private key"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -456,24 +511,34 @@ class MainActivity : Activity() {
             passphrase.text.clear()
             passphrase.visibility = ViewGroup.GONE
         }
-        val dialog = AlertDialog.Builder(this).setTitle("Shared Codex server")
+        val remove = Button(this).apply { this.text = "Remove server" }
+        if (original != null) fields.addView(remove)
+        val dialog = AlertDialog.Builder(this).setTitle(if (original == null) "Add server" else "Edit server")
             .setView(ScrollView(this).apply { addView(fields) })
-            .setNegativeButton("Cancel", null).setNeutralButton("Copy public key", null).setPositiveButton("Connect", null).create()
+            .setNegativeButton("Cancel", null).setPositiveButton("Save & connect", null).create()
+        pairingDialog = dialog
+        if (original != null) remove.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("Remove ${original.title}?")
+                .setMessage("This removes the saved connection and its imported key from this phone. Conversations stay on the server.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Remove") { _, _ ->
+                    val next = servers.remove(original)
+                    if (original.id == servers.current) changeServer(next) else {
+                        persist(next)
+                        dialog.dismiss()
+                    }
+                }.show()
+        }
         dialog.setOnDismissListener {
             pastedKey.text.clear()
             passphrase.text.clear()
             keySelected = null
-            pairing = false
+            pairingDialog = null
         }
         dialog.show()
         val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         fun enablePairingFields(enabled: Boolean) {
             connect.isEnabled = enabled
-            chooseKey.isEnabled = enabled
-            pasteKey.isEnabled = enabled
-            pastedKey.isEnabled = enabled
-            passphrase.isEnabled = enabled
-            phoneKey.isEnabled = enabled
+            for (i in 0 until fields.childCount) fields.getChildAt(i).isEnabled = enabled
         }
         fun checkConnection(profile: Profile, file: Uri? = null, pasted: ByteArray? = null, password: ByteArray = byteArrayOf()) {
             worker.execute {
@@ -496,10 +561,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (!dialog.isShowing || isDestroyed) return@runOnUiThread
                     result.onSuccess { saved ->
-                        saveProfile(saved)
-                        worker.execute { val previous = transport; transport = null; previous?.close() }
-                        dialog.dismiss()
-                        reloadSession()
+                        changeServer(servers.save(original, name.text.toString().trim(), saved)) { enablePairingFields(true) }
                     }.onFailure { failure ->
                         if (failure is UntrustedServer) {
                             confirmHost(candidate, failure, { enablePairingFields(true) }) { trusted ->
@@ -513,7 +575,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+        copyKey.setOnClickListener {
             worker.execute {
                 val key = runCatching { pairingKey.publicKey() }
                 runOnUiThread {
@@ -527,14 +589,15 @@ class MainActivity : Activity() {
             val nextHost = host.text.toString().trim()
             val nextUser = user.text.toString().trim()
             val nextPort = port.text.toString().toIntOrNull() ?: 0
-            val previousServer = profile?.takeIf { it.host == nextHost && it.port == nextPort }
             val file = importedFile
             val usePastedKey = pastedKey.visibility == ViewGroup.VISIBLE
-            val storedKey = previousServer?.takeIf { keepKey && it.user == nextUser }?.importedKey
-            val next = Profile(nextHost, nextUser, nextPort, previousServer?.fingerprint.orEmpty(), storedKey,
-                previousServer?.legacyFingerprint == true)
+            val next = SavedServer.candidate(original, nextHost, nextUser, nextPort, keepKey)
+            if (servers.entries.any { it.id != original?.id && it.matchesAccount(next) }) {
+                keyStatus.text = "This SSH account is already saved. Edit its existing entry instead."
+                return@setOnClickListener
+            }
             try { next.validate() } catch (error: Exception) { keyStatus.text = error.message; return@setOnClickListener }
-            if (file == null && !usePastedKey && keepKey && storedKey == null) {
+            if (file == null && !usePastedKey && keepKey && next.importedKey == null) {
                 keyStatus.text = "Import a key for this SSH account or use the phone’s generated key."
                 return@setOnClickListener
             }

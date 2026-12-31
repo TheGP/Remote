@@ -1111,7 +1111,28 @@ function status(text) {
   updateBusy();
 }
 const peerTurns = new Map();
+const activeStarts = new Map();
+const turnTimer = document.createElement('span');
+turnTimer.setAttribute('aria-hidden', 'true');
+turnTimer.style.fontVariantNumeric = 'tabular-nums';
+let turnTick;
+function refreshTurnTimer() {
+  clearTimeout(turnTick);
+  if (!turnTimer.isConnected) return;
+  const start = activeStarts.get(state.thread?.id);
+  if (!start) return;
+  const elapsed = Math.max(0, Date.now() - start.at);
+  const seconds = Math.floor(elapsed / 1000);
+  turnTimer.textContent = ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  if (!document.hidden && machineView?.current() !== false) turnTick = setTimeout(refreshTurnTimer, 1000 - elapsed % 1000);
+}
+document.addEventListener('visibilitychange', refreshTurnTimer);
 function setActiveTurn(threadId, turn) {
+  const previous = activeStarts.get(threadId);
+  const fallback = previous && (!previous.id || previous.id === turn.id) ? previous.at : Date.now();
+  const reported = turn.startedAtMs ?? (Number.isFinite(turn.startedAt) ? turn.startedAt * 1000 : turn.items?.[0]?.startedAtMs);
+  const at = Number.isFinite(reported) && reported > 0 ? Math.min(reported, fallback) : fallback;
+  activeStarts.set(threadId, { id: turn.id, at });
   state.active.set(threadId, turn.id);
   if (turn.fromPeer) peerTurns.set(threadId, turn.id);
   else peerTurns.delete(threadId);
@@ -1314,7 +1335,14 @@ function updateBusy(threadId = null) {
   $('timeline').classList.toggle('fetching', Boolean(fetching && state.thread));
   $('activity').classList.toggle('busy', (busy || fetching) && !waiting);
   $('activity').classList.toggle('waiting', Boolean(waiting));
-  $('activity').textContent = opening ? 'Opening conversation…' : sending ? 'Sending…' : linking && !state.connected ? 'Connecting…' : historyStatus && state.connected ? historyStatus : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (linking ? 'Loading…' : compact ? 'Compacting context…' : busy ? `${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…` : offline ? offlineStatus : '');
+  const activity = opening ? 'Opening conversation…' : sending ? 'Sending…' : linking && !state.connected ? 'Connecting…' : historyStatus && state.connected ? historyStatus
+    : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (linking ? 'Loading…' : compact ? 'Compacting context…' : '');
+  if (!activity && busy) {
+    const id = state.thread.id;
+    if (!activeStarts.has(id)) activeStarts.set(id, { id: state.active.get(id), at: Date.now() });
+    $('activity').replaceChildren(`${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…`, turnTimer);
+  } else $('activity').textContent = activity || (offline ? offlineStatus : '');
+  refreshTurnTimer();
   $('model').disabled = state.loading || busy || composerSending() || Boolean(state.messageEdit);
   $('workspace').readOnly = state.sending;
   $('effort').disabled = state.loading || busy;
@@ -4039,20 +4067,23 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, { p
     if (awaitingTurn && newest?.id === awaitingTurn && newest.id === activeDuringRead && isTerminalTurn(newest)) {
       handleNotification({ method: 'turn/completed', params: { threadId: thread.id, turn: newest } });
     }
-    clearActiveForHistory(thread.id);
-    compacting.delete(thread.id);
-    for (const turn of [...history.data].reverse()) {
-      if (turn.historic) continue;
-      const running = turn.status === 'inProgress' && !state.finished.has(turn.id);
-      if (running) setActiveTurn(thread.id, turn);
-      const last = turn.items?.at(-1);
-      if (last?.type !== 'contextCompaction') continue;
-      if (last.status ? last.status === 'inProgress' && (running || last.origin === 'manual' && result.thread.compacting) : running && Number.isFinite(last.startedAtMs) && last.completedAtMs == null) {
-        compacting.set(thread.id, { itemId: last.id, turnId: turn.id });
+    const keepLiveTurn = activeDuringRead && activeDuringRead !== activeBeforeRead && !state.finished.has(activeDuringRead)
+      && !history.data.some(turn => turn.id === activeDuringRead);
+    if (!keepLiveTurn) {
+      clearActiveForHistory(thread.id);
+      compacting.delete(thread.id);
+      for (const turn of [...history.data].reverse()) {
+        if (turn.historic) continue;
+        const running = turn.status === 'inProgress' && !state.finished.has(turn.id);
+        if (running) setActiveTurn(thread.id, turn);
+        const last = turn.items?.at(-1);
+        if (last?.type !== 'contextCompaction') continue;
+        if (last.status ? last.status === 'inProgress' && (running || last.origin === 'manual' && result.thread.compacting) : running && Number.isFinite(last.startedAtMs) && last.completedAtMs == null) {
+          compacting.set(thread.id, { itemId: last.id, turnId: turn.id });
+        }
       }
     }
-    if (activeDuringRead && activeDuringRead !== activeBeforeRead && !state.finished.has(activeDuringRead)
-        && !history.data.some(turn => turn.id === activeDuringRead)) state.active.set(thread.id, activeDuringRead);
+    if (!state.active.has(thread.id) && !composerTurnRunning()) activeStarts.delete(thread.id);
     const deferred = draftRefreshAfterLoad?.selection === selection && draftRefreshAfterLoad.completedTurn;
     let previous = !history.resetEpoch && completedTurn && view?.turns.get(completedTurn.id);
     // ZCode can reuse row IDs after a log reset. Only merge events from the current log.
@@ -6025,7 +6056,7 @@ async function ensureWritable(threadId) {
       const result = await rpc('thread/resume', { threadId, excludeTurns: true });
       if (state.options !== options || !state.connected) throw new Error('Connection changed before the conversation was ready.');
       state.owned.add(threadId); state.writerConflicts.delete(key);
-      if (result.thread.status?.type !== 'active') clearActiveForHistory(threadId);
+      if (result.thread.status?.type !== 'active') { clearActiveForHistory(threadId); activeStarts.delete(threadId); }
       else if (!state.active.has(threadId)) {
         const history = await rpc('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' });
         if (state.options === options) {
@@ -8029,7 +8060,7 @@ async function connect(options) {
   resetThreadListRequests();
   state.folderGeneration++;
   $('folder-dialog').close();
-  state.active.clear(); peerTurns.clear(); mobileTurnsAwaitingId.clear(); compacting.clear(); interruptions.clear();
+  state.active.clear(); activeStarts.clear(); peerTurns.clear(); mobileTurnsAwaitingId.clear(); compacting.clear(); interruptions.clear();
   state.finished.clear();
   state.requests.clear();
   connectionLabels();
@@ -8266,7 +8297,7 @@ function handleNotification(message, reconciledRetry) {
     for (const threadId of activeChecks.keys()) if (identityProvider(threadId) === provider) activeChecks.delete(threadId);
     for (const threadId of state.nativeQueues.keys()) if (identityProvider(threadId) === provider) state.nativeQueues.delete(threadId);
     const agent = agentMetadata(provider); if (agent) agent.connected = false;
-    for (const map of [state.active, peerTurns, state.resuming, mobileTurnsAwaitingId, interruptions]) for (const threadId of map.keys()) if (identityProvider(threadId) === provider) map.delete(threadId);
+    for (const map of [state.active, activeStarts, peerTurns, state.resuming, mobileTurnsAwaitingId, interruptions]) for (const threadId of map.keys()) if (identityProvider(threadId) === provider) map.delete(threadId);
     for (const threadId of state.owned) if (identityProvider(threadId) === provider) state.owned.delete(threadId);
     for (const threadId of compacting.keys()) if (identityProvider(threadId) === provider) compacting.delete(threadId);
     for (const thread of [...state.threads, ...state.pinnedThreads.values(), ...(state.thread ? [state.thread] : [])]) if (threadProvider(thread) === provider) thread.status = { type: 'notLoaded' };
@@ -8306,7 +8337,7 @@ function handleNotification(message, reconciledRetry) {
       mobileTurnsAwaitingId.clear();
     } else pauseQueues('connection-closed');
     state.nativeQueues.clear();
-    state.connected = false; state.owned.clear(); state.resuming.clear(); state.active.clear(); peerTurns.clear(); state.requests.clear(); compacting.clear(); interruptions.clear();
+    state.connected = false; state.owned.clear(); state.resuming.clear(); state.active.clear(); activeStarts.clear(); peerTurns.clear(); state.requests.clear(); compacting.clear(); interruptions.clear();
     resetThreadListRequests(true);
     if (state.loading) state.historyLoadFailed = true;
     state.selection++; state.loading = false; state.historyEvents = null;
@@ -8362,7 +8393,7 @@ function handleNotification(message, reconciledRetry) {
       }
     }
     if (params.status?.type !== 'active') {
-      if (!state.active.has(params.threadId)) interruptions.delete(params.threadId);
+      if (!state.active.has(params.threadId)) { interruptions.delete(params.threadId); activeStarts.delete(params.threadId); }
       finishCompaction(params.threadId);
     }
     setThreadRuntimeStatus(params.threadId, params.status); updateBusy(params.threadId);
@@ -8483,6 +8514,7 @@ function handleNotification(message, reconciledRetry) {
     state.finished.add(params.turn.id);
     if (state.finished.size > 1000) state.finished.delete(state.finished.values().next().value);
     if (state.active.get(params.threadId) === params.turn.id) state.active.delete(params.threadId);
+    if (currentCompletion) activeStarts.delete(params.threadId);
     let requestsChanged = false;
     for (const [key, request] of state.requests) {
       if (request.params.threadId === params.threadId && (request.params.turnId === params.turn.id || !request.params.turnId && currentCompletion)) {
@@ -9639,7 +9671,7 @@ function joinMachines(options) {
     nodes: new Map(['search-progress', 'threads', 'more-threads'].map(key => [key, $(key)])),
     list: $('conversation-list'), search: $('search'), dialog: $('settings-dialog'),
     shortcutDialog: $('shortcut-approval'),
-    focus() { refreshUsage(); window.focus(); },
+    focus() { refreshTurnTimer(); refreshUsage(); window.focus(); },
     currentThread: () => state.thread && { ...sidebarThread(state.thread), cwd: state.thread.cwd },
     threadTitle: displayedTitle,
     canNavigate: () => !state.commandBusy && !state.connecting && (state.connected || canUseOffline()),

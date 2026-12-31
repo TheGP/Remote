@@ -724,6 +724,7 @@ class ZCodeConnection extends EventEmitter {
       const work = slot.state.control.activeWorks?.find(work => ['primaryTurn', 'goalContinuation'].includes(work.kind));
       if (!params.cursor && slot.state.control.phase === 'running' && work && newest?.createdAt >= work.startedAt && latest?.id === turnId(params.threadId, newest.turnId ?? newest.productTurnId ?? newest.rowId) && latest.statusKnown === false) {
         latest.status = 'inProgress'; delete latest.statusKnown;
+        latest.startedAtMs = work.startedAt;
       }
       const data = Number.isSafeInteger(params.limit) && params.limit > 0 ? turns.slice(0, params.limit) : turns;
       const truncated = data.length < turns.length;

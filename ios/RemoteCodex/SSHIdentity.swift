@@ -5,7 +5,7 @@ import NIOSSH
 let maxPrivateKeyBytes = 64 * 1024
 
 enum IdentityError: LocalizedError {
-    case empty, tooLarge, invalid, encrypted, rsa, unsupported(String), keychain(OSStatus)
+    case empty, tooLarge, invalid, encrypted, smallRSA, unsupported(String), keychain(OSStatus)
 
     var errorDescription: String? {
         switch self {
@@ -13,7 +13,7 @@ enum IdentityError: LocalizedError {
         case .tooLarge: "The private key is too large."
         case .invalid: "Enter a valid SSH private key."
         case .encrypted: "This key has a passphrase, which the iPhone app cannot open yet. Use this iPhone’s own key instead."
-        case .rsa: "RSA keys are not supported on iPhone. Use an Ed25519 key or this iPhone’s own key."
+        case .smallRSA: "Use an RSA key with at least 2048 bits."
         case .unsupported(let type): "The key type \(type) is not supported. Use an Ed25519 key or this iPhone’s own key."
         case .keychain(let status): "Could not use the iPhone’s Keychain (\(status))."
         }
@@ -22,7 +22,7 @@ enum IdentityError: LocalizedError {
 
 /// A private key in the form it is stored in the Keychain.
 struct SSHIdentity: Codable, Equatable {
-    enum Kind: String, Codable { case ed25519, p256, p384, p521 }
+    enum Kind: String, Codable { case ed25519, p256, p384, p521, rsaPEM, rsaOpenSSH }
 
     let kind: Kind
     let secret: Data
@@ -33,6 +33,8 @@ struct SSHIdentity: Codable, Equatable {
 
     func privateKey() throws -> NIOSSHPrivateKey {
         switch kind {
+        case .rsaPEM: try NIOSSHPrivateKey(rsaPEMRepresentation: String(decoding: secret, as: UTF8.self))
+        case .rsaOpenSSH: try Self.openSSHRSA(secret)
         case .ed25519: NIOSSHPrivateKey(ed25519Key: try Curve25519.Signing.PrivateKey(rawRepresentation: secret))
         case .p256: NIOSSHPrivateKey(p256Key: try P256.Signing.PrivateKey(rawRepresentation: secret))
         case .p384: NIOSSHPrivateKey(p384Key: try P384.Signing.PrivateKey(rawRepresentation: secret))
@@ -48,13 +50,34 @@ struct SSHIdentity: Codable, Equatable {
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
         guard !key.isEmpty else { throw IdentityError.empty }
         guard key.utf8.count < maxPrivateKeyBytes else { throw IdentityError.tooLarge }
-        if key.contains("BEGIN RSA PRIVATE KEY") { throw IdentityError.rsa }
         if key.contains("ENCRYPTED") { throw IdentityError.encrypted }
         if key.contains("BEGIN OPENSSH PRIVATE KEY") { return try parseOpenSSH(key) }
         if let value = try? P256.Signing.PrivateKey(pemRepresentation: key) { return .init(kind: .p256, secret: value.rawRepresentation) }
         if let value = try? P384.Signing.PrivateKey(pemRepresentation: key) { return .init(kind: .p384, secret: value.rawRepresentation) }
         if let value = try? P521.Signing.PrivateKey(pemRepresentation: key) { return .init(kind: .p521, secret: value.rawRepresentation) }
+        if key.hasPrefix("-----BEGIN RSA PRIVATE KEY-----") || key.hasPrefix("-----BEGIN PRIVATE KEY-----") {
+            return try validatedRSA(.rsaPEM, Data(key.utf8))
+        }
         throw IdentityError.invalid
+    }
+
+    private static func validatedRSA(_ kind: Kind, _ data: Data) throws -> SSHIdentity {
+        let identity = SSHIdentity(kind: kind, secret: data)
+        do { _ = try identity.privateKey() }
+        catch NIOSSHRSAKeyError.keyTooSmall { throw IdentityError.smallRSA }
+        catch { throw IdentityError.invalid }
+        return identity
+    }
+
+    private static func openSSHRSA(_ data: Data) throws -> NIOSSHPrivateKey {
+        var fields = WireReader(data)
+        let n = try fields.bytes(), e = try fields.bytes(), d = try fields.bytes()
+        _ = try fields.bytes() // The SSH library derives iqmp from the primes.
+        let p = try fields.bytes(), q = try fields.bytes()
+        guard [n, e, d, p, q].allSatisfy({ !$0.isEmpty && $0.count <= 1025 && $0[0] < 128 }) else {
+            throw IdentityError.invalid
+        }
+        return try NIOSSHPrivateKey(rsaModulus: n, publicExponent: e, privateExponent: d, prime1: p, prime2: q)
     }
 
     private static func parseOpenSSH(_ text: String) throws -> SSHIdentity {
@@ -80,7 +103,7 @@ struct SSHIdentity: Codable, Equatable {
         case "ecdsa-sha2-nistp256": return try ecdsa(&inner, .p256, size: 32)
         case "ecdsa-sha2-nistp384": return try ecdsa(&inner, .p384, size: 48)
         case "ecdsa-sha2-nistp521": return try ecdsa(&inner, .p521, size: 66)
-        case "ssh-rsa": throw IdentityError.rsa
+        case "ssh-rsa": return try validatedRSA(.rsaOpenSSH, inner.data)
         default: throw IdentityError.unsupported(type)
         }
     }
@@ -98,7 +121,7 @@ struct SSHIdentity: Codable, Equatable {
 }
 
 private struct WireReader {
-    private var data: Data
+    private(set) var data: Data
 
     init(_ data: Data) { self.data = Data(data) }
 

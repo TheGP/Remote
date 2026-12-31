@@ -208,7 +208,7 @@ private struct EditServerView: View {
                 Text("SSH Key")
             } footer: {
                 Text(server.usesImportedKey
-                    ? "Ed25519 and ECDSA keys without a passphrase work. The key stays in this iPhone’s Keychain."
+                    ? "Use an Ed25519, ECDSA or RSA (2048+ bits) key without a passphrase. The key stays in this iPhone’s Keychain."
                     : "Add the public key as one line in ~/.ssh/authorized_keys on the server. " + (isShared ? "Your iPhones share the private key through iCloud Keychain." : "The private key never leaves this iPhone."))
             }
             if let problem {

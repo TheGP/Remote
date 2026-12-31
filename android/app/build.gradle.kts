@@ -72,6 +72,8 @@ android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/re
 tasks.named("preBuild").configure { dependsOn(rendererAssets) }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("com.github.mwiede:jsch:2.28.9")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")

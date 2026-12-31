@@ -15,6 +15,9 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.KeyStore
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -35,12 +38,31 @@ private const val companionCommand = "exec /bin/sh -c 'export PATH=\"\$PATH:/usr
 internal data class ImportedKey(val privateKey: String, val passphrase: String?)
 internal class UntrustedServer(val fingerprint: String, val legacyFingerprint: Boolean) : Exception("Confirm the SSH server’s identity.")
 
+internal fun Throwable.isNetworkFailure() = generateSequence(this) { it.cause }.any {
+    it is SocketException || it is SocketTimeoutException || it is UnknownHostException ||
+        (it is JSchException && it.message == "session is down")
+}
+
+internal fun companionStartFailure(failure: JSchException, exitStatus: Int): IOException {
+    val message = "SSH connected, but the Android companion command could not start. ${failure.message.orEmpty()}".trim()
+    // JSch also reports "channel is not opened." for refusals, with a server exit status.
+    if (exitStatus < 0 && (failure.message == "channel request: timeout" || failure.message == "channel is not opened.")) {
+        return SocketException(message).apply { initCause(failure) }
+    }
+    return IOException(message, failure)
+}
+
+internal fun shouldRetryCompanion(receivedLine: Boolean, failure: Exception?, exitStatus: Int, details: List<String>) =
+    (failure == null || failure is IOException) && (receivedLine || exitStatus < 0 && details.isEmpty())
+
 internal fun encodePastedPrivateKey(text: CharSequence): ByteArray {
     val key = text.trim().removePrefix("\uFEFF").trim()
     require(key.isNotEmpty()) { "Paste an SSH private key." }
     require(key.length < maxPrivateKeyBytes) { "The private key is too large." }
     return "$key\n".toByteArray()
 }
+
+internal fun sshHost(host: String) = host.removeSurrounding("[", "]")
 
 internal data class Profile(val host: String, val user: String, val port: Int, val fingerprint: String, val importedKey: ImportedKey? = null, val legacyFingerprint: Boolean = false) {
     fun validate() {
@@ -173,7 +195,7 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
         configureIdentity(client)
     }
 
-    private fun createSession(): Session = client.getSession(profile.user, profile.host.removeSurrounding("[", "]"), profile.port).apply {
+    private fun createSession(): Session = client.getSession(profile.user, sshHost(profile.host), profile.port).apply {
         setConfig("StrictHostKeyChecking", "yes")
         setConfig("PreferredAuthentications", "publickey")
         if (legacyFingerprint) {
@@ -200,7 +222,7 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
         }
     }
 
-    fun open(onLine: (String) -> Unit, onClosed: (String) -> Unit) {
+    fun open(onLine: (String) -> Unit, onClosed: (String, Boolean) -> Unit) {
         authenticate()
         val exec = session.openChannel("exec") as ChannelExec
         channel = exec
@@ -212,7 +234,7 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
         output = exec.outputStream
         try { exec.connect(12000) }
         catch (failure: JSchException) {
-            throw IOException("SSH connected, but the Android companion command could not start. ${failure.message.orEmpty()}".trim(), failure)
+            throw companionStartFailure(failure, exec.exitStatus)
         }
         Thread({
             var receivedLine = false
@@ -247,7 +269,7 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
                     if (explanation.isEmpty()) summary else "$summary\n$explanation"
                 }
             }
-            try { onClosed(message) } finally { input.close() }
+            try { onClosed(message, shouldRetryCompanion(receivedLine, failure, exec.exitStatus, details)) } finally { input.close() }
         }, "remote-codex-ssh-reader").apply { isDaemon = true }.start()
     }
 
