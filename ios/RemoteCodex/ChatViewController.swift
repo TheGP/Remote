@@ -136,9 +136,11 @@ final class ChatViewController: UIViewController {
         more.accessibilityLabel = "More"
         navigationItem.leftBarButtonItem = conversations
         navigationItem.trailingItemGroups = [.fixedGroup(items: [newChat, macScreen, more])]
+        #if !IOS_27_0_SDK
         if #available(iOS 27.1, *) {
             registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) { (self: Self, _) in self.placeControls() }
         }
+        #endif
         // The completion chime respects the silent switch and never stops other audio.
         try? AVAudioSession.sharedInstance().setCategory(.ambient)
         loadPage()
@@ -576,10 +578,12 @@ final class ChatViewController: UIViewController {
 
     /// A closed iPhone Duo has a strip beside the chat for buttons. Everywhere else they are in the page's header.
     private func placeControls() {
+        #if !IOS_27_0_SDK
         guard #available(iOS 27.1, *) else { return }
         let beside = traitCollection.verticalBarEdge != .unspecified
         navigationController?.setNavigationBarHidden(!beside, animated: false)
         web.evaluateJavaScript("document.documentElement.toggleAttribute('data-rail', \(beside))")
+        #endif
     }
 
     // MARK: Fold

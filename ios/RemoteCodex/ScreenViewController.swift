@@ -162,9 +162,11 @@ final class ScreenViewController: UIViewController, PointerTarget {
         for item in [screen, trackpad, zoomPad, notice, keyboard, card, spoken, talk, barBack, bar, reveal] { stage.addSubview(item) }
         view.addSubview(stage)
         makeNavigationItems()
+        #if !IOS_27_0_SDK
         if #available(iOS 27.1, *) {
             registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) { (self: Self, _) in self.view.setNeedsLayout() }
         }
+        #endif
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.count() } }
         assist?(.watch(true))
         start()
@@ -239,8 +241,12 @@ final class ScreenViewController: UIViewController, PointerTarget {
     // MARK: Layout
 
     private var hasStrip: Bool {
+        #if IOS_27_0_SDK
+        return false
+        #else
         guard #available(iOS 27.1, *) else { return false }
         return traitCollection.verticalBarEdge != .unspecified
+        #endif
     }
 
     private var isFloating: Bool { isFull || view.bounds.width > view.bounds.height && (view as? FoldAwareView)?.fold == nil }
