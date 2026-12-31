@@ -42,7 +42,7 @@ function findCommand(name, home, searchPath = process.env.PATH || '') {
 
 function findCodex(home, searchPath) {
   const codex = findCommand('codex', home, searchPath);
-  if (!codex) throw new Error('Install and sign in to Codex on this Mac first, or use Claude Code with --claude.');
+  if (!codex) throw new Error('Install and sign in to Codex on this Mac first, or use --claude or --zcode.');
   return codex;
 }
 
@@ -80,15 +80,16 @@ function launchAgent(files, { node, codex }) {
 }
 
 /** Writes everything the companion needs without starting it. */
-function prepare({ home = os.homedir(), node = stableNode(process.execPath), codex, claude = false, host, port = 22, workspace = home } = {}) {
+function prepare({ home = os.homedir(), node = stableNode(process.execPath), codex, claude = false, zcode = false, host, port = 22, workspace = home } = {}) {
   const files = locations(home);
   if (Buffer.byteLength(files.socket) > 103) throw new Error('This home folder path is too long for a macOS socket.');
   const configured = fs.existsSync(files.config);
   const saved = configured ? JSON.parse(fs.readFileSync(files.config, 'utf8')) : {};
   claude ||= saved.claude === true;
+  zcode ||= saved.zcode === true;
   if (saved.codex === false) codex = '';
-  else codex ||= claude ? findCommand('codex', home) : findCodex(home);
-  const agents = { ...(claude && { claude }), ...(!codex && { codex: false }) };
+  else codex ||= claude || zcode ? findCommand('codex', home) : findCodex(home);
+  const agents = { ...(claude && { claude }), ...(zcode && { zcode }), ...(!codex && { codex: false }) };
   const previousMask = process.umask(0o077);
   try {
     fs.mkdirSync(path.dirname(files.socket), { recursive: true, mode: 0o700 });
@@ -181,7 +182,7 @@ function installOn(target, args, run = spawnSync) {
       { input: archive.stdout, stdio: ['pipe', 'pipe', 'inherit'] });
     const folder = String(upload.stdout || '').trim().split('\n').at(-1);
     if (upload.status !== 0 || !/^\/[\w./+-]+\/remote-codex\.\w+$/.test(folder)) throw new Error(`Could not copy the companion to ${host}.`);
-    const options = ['--host', host, '--port', String(port), ...(args.workspace ? ['--workspace', args.workspace] : []), ...['claude', 'uninstall'].filter(name => args[name]).map(name => '--' + name)];
+    const options = ['--host', host, '--port', String(port), ...(args.workspace ? ['--workspace', args.workspace] : []), ...['claude', 'zcode', 'uninstall'].filter(name => args[name]).map(name => '--' + name)];
     // A login shell finds Node wherever that Mac installed it.
     const command = `cd ${quote(folder)} && { command -v node >/dev/null || { echo "Install Node.js 24 or newer on that Mac first." >&2; exit 1; }; } && node --no-warnings scripts/companion-mac.cjs ${options.map(quote).join(' ')}`;
     const script = `"\${SHELL:-/bin/zsh}" -lc ${quote(command)}; status=$?; rm -rf ${quote(folder)}; exit $status`;
@@ -199,7 +200,7 @@ function uninstall(home = os.homedir()) {
 async function main() {
   if (process.platform !== 'darwin') throw new Error('This installer is for macOS. Linux servers are set up by the desktop app.');
   const text = { type: 'string' }, flag = { type: 'boolean' };
-  const { values } = parseArgs({ options: { on: text, host: text, port: text, workspace: text, claude: flag, uninstall: flag } });
+  const { values } = parseArgs({ options: { on: text, host: text, port: text, workspace: text, claude: flag, zcode: flag, uninstall: flag } });
   if (values.on) { process.exitCode = installOn(values.on, values); return; }
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('The companion needs Node.js 24 or newer.');
   if (values.uninstall) {
@@ -207,7 +208,7 @@ async function main() {
     console.log(`Removed the companion. Its configuration is still in ${files.config}.`);
     return;
   }
-  const { files, configured, server } = await install({ claude: values.claude, host: values.host, port: values.port ? Number(values.port) : undefined, workspace: values.workspace });
+  const { files, configured, server } = await install({ claude: values.claude, zcode: values.zcode, host: values.host, port: values.port ? Number(values.port) : undefined, workspace: values.workspace });
   const problem = server.agents.find(agent => agent.enabled && agent.error);
   if (problem) throw new Error(`The companion is running, but ${problem.name} is not connected: ${problem.error}`);
   console.log(`The companion is running and connected to ${server.agents.filter(agent => agent.connected).map(agent => agent.name).join(' and ')} in ${server.cwd}.`);

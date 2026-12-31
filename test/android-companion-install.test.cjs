@@ -8,7 +8,7 @@ const { ensureAndroidCompanion } = require('../android-companion.cjs');
 
 const service = 'remote-codex-android.service';
 
-async function fixture(t) {
+async function fixture(t, onCheck) {
   const home = fs.mkdtempSync('/tmp/rc-companion-');
   const runtime = path.join(home, 'run');
   const socketFolder = path.join(runtime, 'remote-codex-android');
@@ -47,7 +47,8 @@ for (const method of ['readdirSync', 'readlinkSync', 'statSync']) {
     const request = JSON.parse(data);
     assert.equal(request.method, 'initialize');
     assert.equal(request.params.setupCheck, true);
-    socket.end(JSON.stringify({ id: request.id, result: live }) + '\n');
+    const respond = () => socket.end(JSON.stringify({ id: request.id, result: live }) + '\n');
+    if (onCheck) onCheck(respond); else respond();
   }));
   await new Promise(resolve => server.listen(path.join(socketFolder, 'control.sock'), resolve));
   t.after(async () => {
@@ -89,16 +90,21 @@ case "$1" in
     if [ -f "$HOME/boot-target" ]; then cat "$HOME/boot-target"; else echo default.target; fi
     ;;
   daemon-reload) exit 0 ;;
+  disable) rm -f "$HOME/service-enabled" "$HOME/service-boot-links" ;;
   enable)
     if [ -f "$HOME/fail-enable" ]; then rm "$HOME/fail-enable"; echo "Enable interrupted" >&2; exit 1; fi
     echo enabled > "$HOME/service-enabled"
     printf '  %s\n' "$HOME/.config/systemd/user/default.target.wants/remote-codex-android.service" > "$HOME/service-boot-links"
+    if [ -f "$HOME/fail-after-enable" ]; then echo "Enable partially failed" >&2; exit 1; fi
+    if [ "$2" != "--now" ]; then exit 0; fi
     ;;
-  start) ;;
+  start) if [ -f "$HOME/fail-start" ]; then rm "$HOME/fail-start"; echo "Start interrupted" >&2; exit 1; fi ;;
+  stop) rm -f "$HOME/service-active" ;;
+  restart) if [ -f "$HOME/fail-restart" ]; then rm "$HOME/fail-restart"; echo "Restart interrupted" >&2; exit 1; fi ;;
   *) exit 1 ;;
 esac
 case "$1" in
-  enable|start) echo "$*" >> "$HOME/service-starts"; touch "$HOME/service-active" ;;
+  enable|start|restart) echo "$*" >> "$HOME/service-starts"; touch "$HOME/service-active" ;;
 esac`);
 
   const requests = [];
@@ -253,4 +259,102 @@ test('desktop setup reports boot enablement and the canonical service for a manu
   fs.unlinkSync(path.join(home, 'service-enabled'));
   assert.deepEqual(await setup(), { status: 'ready', service: canonical, bootEnabled: false, linger: true });
   assert.equal(fs.readFileSync(path.join(home, 'service-starts'), 'utf8'), 'enable --now -- remote-codex-android.service\n');
+});
+
+test('v6 upgrades check the profile and live database without starting legacy recovery', { skip: process.platform === 'win32' }, async t => {
+  let legacyChecks = 0;
+  const { home, setup, database, options, sharing, openDatabase, live } = await fixture(t, respond => {
+    if (fs.existsSync(path.join(home, 'service-active')) && !fs.existsSync(path.join(app, '.mobile-v7'))) {
+      legacyChecks++;
+      db.exec('DELETE FROM mobile_archive_pending');
+    }
+    respond();
+  });
+  const app = path.join(home, '.local/share/remote-codex-android/app');
+  await setup();
+  for (const marker of ['.mobile-v7', '.mobile-v8', '.mobile-v9', '.mobile-v10', '.mobile-v11', '.mobile-v12', '.mobile-v13', '.mobile-v14', '.mobile-v15', '.mobile-v16']) fs.rmSync(path.join(app, marker), { force: true });
+  const db = new (require('node:sqlite').DatabaseSync)(database);
+  t.after(() => db.close());
+  db.exec('CREATE TABLE mobile_archive_pending(machine TEXT, id TEXT, archived INTEGER, PRIMARY KEY(machine,id))');
+  const machine = 'access:' + options.host + ':' + options.port;
+  const insert = db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,0)');
+  // Eight stalled reads would take 40 seconds in the v6 handshake.
+  for (let i = 0; i < 8; i++) insert.run(machine, 'chat' + i);
+  options.host = sharing.host = 'user@new-alias';
+  await assert.rejects(setup(), /different SSH profile/);
+  options.host = sharing.host = live.host;
+  openDatabase(path.join(home, 'service-active'));
+  await assert.rejects(setup(), /different database/);
+  openDatabase(database);
+  assert.equal(legacyChecks, 0);
+  live.port++;
+  await assert.rejects(setup(), /different SSH profile/);
+  assert.ok(!fs.existsSync(path.join(app, '.mobile-v7')));
+  live.port--;
+  await setup();
+  assert.equal(legacyChecks, 0);
+  assert.ok(fs.existsSync(path.join(app, '.mobile-v16')));
+  assert.equal(db.prepare('SELECT count(*) n FROM mobile_archive_pending').get().n, 8);
+});
+
+test('managed mobile upgrades preserve configuration and roll back a failed restart', { skip: process.platform === 'win32' }, async t => {
+  const { home, setup, configFile } = await fixture(t);
+  await setup();
+  const config = fs.readFileSync(configFile, 'utf8');
+  const app = path.join(home, '.local/share/remote-codex-android/app');
+  fs.unlinkSync(path.join(app, '.mobile-v16'));
+  fs.writeFileSync(path.join(app, 'android/companion/server.cjs'), 'previous');
+  fs.writeFileSync(path.join(home, 'fail-restart'), '');
+  await assert.rejects(setup(), /Restart interrupted/);
+  assert.equal(fs.readFileSync(path.join(app, 'android/companion/server.cjs'), 'utf8'), 'previous');
+  assert.deepEqual(fs.readdirSync(path.dirname(app)), ['app']);
+  await setup();
+  assert.equal(typeof require(path.join(app, 'android/companion/server.cjs')).createCompanion, 'function');
+  await setup();
+  assert.equal(fs.readFileSync(configFile, 'utf8'), config);
+  assert.equal(fs.readFileSync(path.join(home, 'service-starts'), 'utf8').match(/restart/g).length, 2);
+});
+
+test('inactive companion upgrades roll back startup and verification failures without leaving staged bundles', { skip: process.platform === 'win32' }, async t => {
+  const { home, setup, live } = await fixture(t);
+  await setup();
+  const app = path.join(home, '.local/share/remote-codex-android/app');
+  fs.unlinkSync(path.join(app, '.mobile-v16'));
+  fs.unlinkSync(path.join(home, 'service-active'));
+  const previous = path.join(app, 'android/companion/server.cjs');
+  fs.writeFileSync(previous, 'previous');
+  fs.writeFileSync(path.join(home, 'fail-start'), '');
+  await assert.rejects(setup(), /Start interrupted/);
+  assert.equal(fs.readFileSync(previous, 'utf8'), 'previous');
+  const enabled = path.join(home, 'service-enabled');
+  fs.unlinkSync(enabled);
+  live.port++;
+  await assert.rejects(setup(), /different SSH profile/);
+  assert.equal(fs.existsSync(enabled), false);
+  fs.writeFileSync(enabled, 'enabled-runtime\n');
+  await assert.rejects(setup(), /different SSH profile/);
+  assert.equal(fs.readFileSync(enabled, 'utf8').trim(), 'enabled-runtime');
+  fs.unlinkSync(enabled);
+  live.port--;
+  const partial = path.join(home, 'fail-after-enable');
+  fs.writeFileSync(partial, '');
+  await assert.rejects(setup(), /Enable partially failed/);
+  fs.unlinkSync(partial);
+  assert.equal(fs.existsSync(enabled), false);
+  assert.equal(fs.existsSync(path.join(home, 'service-active')), false);
+  assert.equal(fs.readFileSync(previous, 'utf8'), 'previous');
+  assert.deepEqual(fs.readdirSync(path.dirname(app)), ['app']);
+  assert.equal((await setup()).status, 'started');
+  assert.equal(fs.readFileSync(enabled, 'utf8').trim(), 'enabled');
+});
+
+test('new phone companions inherit enabled SSH agents without copying private settings', { skip: process.platform === 'win32' }, async t => {
+  const { setup, options, configFile } = await fixture(t);
+  options.providerOptions = { zcode: { enabled: true, executablePath: '/opt/zcode', token: 'secret' }, claude: { enabled: false } };
+  await setup();
+  const saved = JSON.parse(fs.readFileSync(configFile));
+  assert.equal(saved.zcode, true);
+  assert.equal(saved.zcodePath, '/opt/zcode');
+  assert.equal(saved.claude, undefined);
+  assert.ok(!JSON.stringify(saved).includes('secret'));
 });

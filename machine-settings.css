@@ -1,0 +1,28 @@
+#machine-settings{border-bottom:1px solid var(--border);margin-bottom:16px;padding-bottom:16px}
+#machine-settings .machine-row{display:flex;align-items:center;gap:8px}
+#machine-picker{min-width:0;flex:1}
+#machine-settings [name=providers]{display:flex;gap:14px;margin-top:14px;font-size:11px}
+#machine-settings [name=providers] label{margin:6px 0 0}
+#machine-settings [name=removeMachine]{margin-right:auto;color:var(--error)}
+#machine-settings [role=alert]:not(:empty){font-size:12px;color:var(--error);overflow-wrap:anywhere;margin-top:8px}
+.machine-frame{position:fixed;inset:0;width:100%;height:100%;border:0;z-index:1000}
+.machine-frame[inert]{visibility:hidden}
+.machine-heading{display:flex;gap:6px;align-items:center;margin:6px 0 3px;color:var(--muted)}
+.machine-heading button{background:none;border:0;color:inherit;text-align:left;padding:5px;font-size:12px}
+.machine-heading button.shortcut-pending{color:var(--waiting-color);white-space:nowrap}
+.machine-heading .machine-title{flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.machine-heading button:hover,.current-machine>.machine-heading{color:var(--fg)}
+.machine-group:not(.current-machine) .thread.selected{background:none;box-shadow:none;border-color:transparent}
+.machine-group .more-threads{display:block;width:calc(100% - 16px);margin:10px 8px;font-size:10px}
+.machine-group .search-progress{display:block;width:calc(100% - 20px);height:5px;margin:8px 10px;accent-color:var(--accent)}
+.machine-child,.machine-child .sidebar{background:transparent}
+.machine-child main{background:var(--bg)}
+.sidebar>[inert]{visibility:hidden}
+#conversation-list.above-machine{position:relative;z-index:1001}
+
+.list-actions .icon-button{width:22px}
+#recent-chats{width:min(460px,85vw);max-height:75vh;padding:7px;border:1px solid var(--border);border-radius:12px;background:var(--surface);color:var(--fg);box-shadow:0 12px 40px #0003}
+#recent-chats [role=option]{display:flex;align-items:center;gap:12px;justify-content:space-between;padding:9px 12px;border-radius:7px;font-size:13px}
+#recent-chats [aria-selected=true]{background:var(--accent-bg);box-shadow:inset 0 0 0 1px var(--accent)}
+#recent-chats span,#recent-chats small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#recent-chats small{max-width:35%;flex-shrink:0;color:var(--muted)}

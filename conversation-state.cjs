@@ -3,11 +3,12 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { ConversationSync } = require('./conversation-sync.cjs');
-const { stateKey, hash, validMessagePinOrder } = require('./sync-state.cjs');
-const { agentTarget, agentId } = require('./agent-pool.cjs');
+const { draftKey, transferRevision } = require('./drafts.cjs');
+const { stateKey, hash, validMessagePinOrder, encodeShortcutLimits } = require('./sync-state.cjs');
+const { agentTarget, agentId, threadMetadata } = require('./agent-pool.cjs');
 const { HistoryManager } = require('./history-manager.cjs');
 const { matchesTitleText } = require('./title-icons.js');
-const { messagePinSource, syncedMessagePin } = require('./preferences.cjs');
+const { messagePinSource, syncedMessagePin, restoredShortcut } = require('./preferences.cjs');
 
 const nativePageBudget = 2, nativeCaptureBudgetMs = 16, retainedListGenerations = 2, retainedPageDepths = 3;
 
@@ -69,6 +70,8 @@ class ConversationState {
       directory, shared, apply: (entry, sync, context) => this.apply(entry, context), changed, log,
       replay: (entries, apply, lookup) => this.replay(entries, apply, lookup),
       legacyDraftApplied: entry => this.legacyDraftApplied(entry),
+      recoverPendingEdits: state => this.recoverPendingEdits(state),
+      canDiscardDraft: op => this.shared.enabled && op.machine === this.machine() && this.isOldFolderDraft(op.machine, op.id, op.localDraftTarget),
       applyShortcutMove: shortcuts => this.saveShortcutOrder(shortcuts)
     });
     this.nativeProjects = new Map();
@@ -330,7 +333,7 @@ class ConversationState {
       this.history.observe(thread);
       return newerCatalogMetadata(thread, savedName ? { ...previous, name: savedName } : previous);
     }
-    const value = this.threadMetadata(thread, project);
+    const value = threadMetadata(thread, project);
     const cwd = thread.cwd || (latest?.project === project && pending?.localThread?.cwd);
     const localThread = pending?.localThread?.moved ? pending.localThread
       : !previous && cwd && !thread.sharedProject ? { cwd } : undefined;
@@ -600,9 +603,6 @@ class ConversationState {
     const rows = listed(data), changed = listed(updates), errors = [...state.errors.values()];
     return { data: rows, updates: changed, nextCursor, providers: [...state.providers], ...(errors.length ? { errors, ...(!previous && !rows.length && !changed.length && !state.providers.size ? { failed: true } : {}) } : {}) };
   }
-  threadMetadata(thread, project) {
-    return { id: thread.id, name: thread.name || null, preview: (thread.preview || '').slice(0, 500), createdAt: thread.createdAt || 0, updatedAt: thread.updatedAt || 0, provider: thread.provider || agentTarget(thread.id, 'thread').provider, ...(project !== undefined && { project }) };
-  }
   archivedThread(id) {
     this.sync.load();
     const key = stateKey('thread', this.machine(), id);
@@ -616,7 +616,7 @@ class ConversationState {
     if (pending?.value === null || this.sync.receivedEntry(key)?.value === null) {
       const saved = this.archivedThread(thread.id);
       const project = saved?.project !== undefined || !thread.projectId ? saved?.project : this.projectId(thread.projectId);
-      const value = this.threadMetadata(saved ? { ...thread, ...saved, id: thread.id } : thread, project);
+      const value = threadMetadata(saved ? { ...thread, ...saved, id: thread.id } : thread, project);
       this.sync.capture('thread', machine, thread.id, value, false, undefined, false, { restore: true });
     }
     this.preferences.archiveThread(machine, thread.id, false);
@@ -660,6 +660,15 @@ class ConversationState {
     }
     const previousRoot = this.binding(id)?.root;
     if (previousRoot) this.captureProjectPath(id, previousRoot);
+    if (existing?.nativeId && existing.nativeId !== project.id) {
+      // Keep the original disk target while the project gets a new native ID.
+      for (const op of this.sync.state.pending) {
+        const target = op.localDraftTarget;
+        if (target?.projectId === existing.nativeId && !target.sharedProjectId && this.isOldFolderDraft(machine, op.id, target)) {
+          target.sharedProjectId = id;
+        }
+      }
+    }
     this.sync.state.bindings[key] = { ...merge, id, nativeId: project.id, root, provider: record.provider };
     this.captureProjectPath(id, root);
     this.nativeProjects.set(project.id, project); await this.sync.saveAsync(); current();
@@ -722,16 +731,76 @@ class ConversationState {
     const id = JSON.stringify([target.kind, target.threadId || (project ? ['project', project] : ['folder', hash(target.cwd)]), target.itemId || null]);
     return { id, project };
   }
+  promptReserved(target) {
+    const { id } = this.draftIdentity(target);
+    return Boolean(this.sync.state.conflicts[stateKey('draft', target.machine, id)]);
+  }
+  isOldFolderDraft(machine, id, target) {
+    return target?.kind === 'composer' && target.machine === machine && !target.threadId && target.projectId
+      && (target.sharedProjectId || this.projectId(target.projectId, machine))
+      && this.draftIdentity({ ...target, projectId: null }).id === id;
+  }
+  recoverPendingEdits(state) {
+    let merged, savedShortcuts, changed = false;
+    for (const op of state.pending) {
+      if (op?.kind === 'shortcuts' && !op.explicitWorkflowLimits && !op.unconfirmedWorkflowLimits && Array.isArray(op.value)) {
+        // Older outboxes omitted limit markers at 1 MiB. A later edit can change
+        // the prompt or order while retaining the same explicit limits.
+        const tens = op.value.filter(item => item?.workflow?.maxIterations === 10 && item.workflow.maxIterationsV2 === undefined);
+        if (!tens.length || state.conflicts[op.key]) continue;
+        if (!encodeShortcutLimits(op, true)) {
+          savedShortcuts ??= new Map((this.preferences.readDisk().shortcuts ?? []).map(item => [item.id, item]));
+          const hasLaterEdit = state.pending.some(next => next?.kind === 'shortcuts' && next.parent === op.opId);
+          op.unconfirmedWorkflowLimits = [];
+          for (const item of tens) {
+            const saved = savedShortcuts.get(item.id);
+            if (saved?.workflow?.maxIterationsV2 === 10) item.workflow.maxIterationsV2 = 10;
+            // Only the latest edit can be compared with disk, regardless of shortcut order.
+            else if (!hasLaterEdit && !isDeepStrictEqual(saved, item)) op.unconfirmedWorkflowLimits.push(item.id);
+          }
+        }
+        if (op.error === 'Keep saved shortcuts within 1 MiB for sync.') delete op.error;
+        changed = true;
+        continue;
+      }
+      // Capture legacy draft identities before project bindings can move.
+      if (op?.kind !== 'draft' || op.localDraftTarget !== undefined) continue;
+      let identity;
+      try { identity = JSON.parse(op.id); } catch { continue; }
+      if (!Array.isArray(identity) || !Array.isArray(identity[1])) continue;
+      const [kind, [scope, id], itemId] = identity;
+      if (scope !== 'project') continue;
+      // A merged project can reuse the same root under a different native ID.
+      merged ??= new Set(this.sync.receivedEntries().filter(entry => entry.mergedInto)
+        .map(entry => JSON.stringify([entry.machine, entry.mergedInto])));
+      const project = JSON.stringify([op.machine, id]), binding = state.bindings[project];
+      const key = stateKey('projectPath', op.machine, JSON.stringify([id, this.shared.state.device]));
+      const record = state.pending.findLast(item => item.key === key) || this.sync.receivedEntry(key);
+      const roots = record?.value?.roots;
+      op.localDraftTarget = binding && !binding.mergeSource && !binding.inherited && !merged.has(project)
+        && roots?.length === 1 && roots[0] === binding.root
+        ? { machine: op.machine, kind, itemId, cwd: binding.root, projectId: binding.nativeId } : null;
+      changed = true;
+    }
+    return changed;
+  }
   captureDraft(target, seed = false, stale = false) {
     if (!this.sync.canCapture()) return;
     const { id, project } = this.draftIdentity(target), metadata = this.drafts.metadata(target);
+    const key = stateKey('draft', target.machine, id);
+    if (!target.threadId && this.sync.state.conflicts[key]) {
+      // Clearing an unverified destination must not replace the conflict's local version.
+      const source = this.sync.state.pending.findLast(op => op.key === key)?.localDraftTarget;
+      if (!source || source.sharedProjectId || draftKey(source) !== draftKey(target)) return;
+    }
     let value = null;
     if (metadata) {
       const images = metadata.images.map(image => ({ name: image.name, mime: image.mime, hash: this.sync.keepBlob(fs.readFileSync(path.join(this.drafts.folder(target), image.file))) }));
-      const { version, updatedAt, ...saved } = metadata;
+      const { version, updatedAt, resolutionId, writeId, ...saved } = metadata;
       value = { ...saved, target: { ...saved.target, cwd: '', projectId: null }, project, images };
     }
-    this.sync.capture('draft', target.machine, id, value, seed, undefined, stale);
+    const current = this.sync.receivedEntry(key);
+    this.sync.capture('draft', target.machine, id, value, seed, undefined, stale || current?.unmappedDraft, { localDraftTarget: metadata ? { ...metadata.target, writeId: metadata.writeId } : target });
   }
   legacyDraftApplied(entry) {
     try {
@@ -875,7 +944,7 @@ class ConversationState {
       apply(entry, { draftTargets: drafts?.get(entry.key) || [], draftIndexError });
     }
   }
-  apply(entry, { preferences = this.preferences, draftTargets, draftIndexError, pinSourceLookup } = {}) {
+  apply(entry, { preferences = this.preferences, draftTargets, draftIndexError, pinSourceLookup, acknowledgedDraft, draftChoice } = {}) {
     const { kind, machine, id, value } = entry;
     if (kind === 'thread') {
       if (value === null || this.sync.state.entries[entry.key]?.value === null) preferences.archiveThread(machine, id, value === null);
@@ -915,42 +984,93 @@ class ConversationState {
       else { if (value) completions[id] = value.status === 'failed' && value.reason === 'interrupted' ? 'interrupted' : value.status || value; else delete completions[id]; }
       preferences.update({ conversationState: { machine, unread: [...unread], completions } });
     } else if (kind === 'draft') {
+      const newer = !draftChoice && !acknowledgedDraft && entry.revision > (this.sync.state.entries[entry.key]?.revision || 0);
       if (!value?.target) {
-        JSON.parse(id);
+        const project = draftProject(entry);
+        const localTargets = this.draftChoiceTargets(entry, draftChoice, project && this.binding(project, machine));
         if (draftIndexError) throw draftIndexError;
-        const targets = draftTargets ?? this.drafts.list().map(saved => saved.target).filter(target => target.machine === machine && this.draftIdentity(target).id === id);
+        const targets = localTargets ?? draftTargets ?? this.drafts.list().map(saved => saved.target).filter(target => target.machine === machine && this.draftIdentity(target).id === id);
+        if (targets.some(target => this.drafts.deferIncoming(target, this.shared.key, newer))) return false;
         for (const target of targets) { this.drafts.clear(target); this.draftRevision++; }
+        if (draftChoice) return { localDraftTarget: targets[0] };
         return;
       }
-      return this.applyDraft(entry);
+      return this.applyDraft(entry, newer, draftChoice);
     }
+  }
+  draftChoiceTargets(entry, choice, binding) {
+    if (!choice) return;
+    const target = choice.localDraftTarget;
+    let current = target;
+    if (!target) {
+      const [kind, scope, itemId] = JSON.parse(entry.id);
+      if (!Array.isArray(scope)) return;
+      if (scope[0] === 'folder') {
+        current = this.drafts.folderPrompt(entry.machine, scope[1], itemId);
+        if (!current) throw new Error('Open the matching local draft before choosing the shared version.');
+      } else {
+        if (!binding) throw new Error('Choose the shared project’s folder before resolving this conflict.');
+        current = { machine: entry.machine, kind, itemId };
+      }
+    }
+    if (binding) current = { ...current, cwd: binding.root, projectId: binding.nativeId };
+    if (target?.sharedProjectId || current.machine !== entry.machine || this.draftIdentity(current).id !== entry.id) throw new Error('The local draft destination changed.');
+    const sameSlot = target && draftKey(target) === draftKey(current);
+    if (sameSlot && target.threadId) return [current];
+    const destination = this.drafts.metadata(current);
+    if (destination && (destination.writeId ?? destination.resolutionId) !== choice.opId) {
+      const unchanged = sameSlot && (target.writeId
+        ? destination.writeId === target.writeId
+        : transferRevision(destination) === transferRevision(choice.value));
+      if (!unchanged) throw new Error('This folder already has another draft. Move or clear it before resolving this conflict.');
+    }
+    if (sameSlot) return [current];
+    return target?.writeId && this.drafts.metadata(target)?.writeId === target.writeId ? [current, target] : [current];
   }
   mappedDraftTarget(target, binding) {
     const previous = this.drafts.metadata(target)?.target;
     return { ...target, cwd: binding?.root || previous?.cwd || '', projectId: binding?.nativeId || previous?.projectId || null };
   }
-  async applyDraft(entry) {
+  async applyDraft(entry, newer, draftChoice) {
     const { key, machine, value, revision } = entry, project = draftProject(entry);
-    let binding = project && this.binding(project, machine);
-    if (machine !== this.machine() || project && !binding) return false;
-    if (!value.target.threadId && !binding) return false;
+    const needsFolder = project || !value.target.threadId;
+    if (needsFolder && !draftChoice && !(project && this.binding(project, machine))) {
+      // A peer's folder cannot be inferred. Protect its version until the user picks one.
+      if (newer) entry.unmappedDraft = true;
+      return false;
+    }
+    if (machine !== this.machine()) return false;
     const { sync } = this, { state, namespace } = sync, session = this.connection.session;
     const images = await sync.images(value, true);
     sync.checkState(state, namespace);
     if (machine !== this.machine() || session !== this.connection.session) throw Object.assign(new Error('Conversation connection changed.'), { code: 'SYNC_DESTINATION_CHANGED' });
-    if (this.sync.state.pending.some(op => op.key === key) || (this.sync.receivedEntry(key)?.revision || 0) > revision) return false;
-    binding = project && this.binding(project, machine);
-    if (project && !binding) return false;
-    const target = this.mappedDraftTarget(value.target, binding), patch = draftPatch(value, images);
-    const saved = this.drafts.metadata(target);
+    if (state.pending.findLast(op => op.key === key) !== draftChoice || (sync.receivedEntry(key)?.revision || 0) > revision) return false;
+    const binding = project && this.binding(project, machine);
+    let [target, original] = this.draftChoiceTargets(entry, draftChoice, binding) ?? [];
+    if (!binding && needsFolder && !target) {
+      if (!draftChoice) {
+        if (newer) entry.unmappedDraft = true;
+        return false;
+      }
+      target = this.drafts.last(machine)?.target;
+      if (!target || this.draftIdentity(target).id !== entry.id) throw new Error('Open the matching local draft before choosing the shared version.');
+    }
+    target ||= this.mappedDraftTarget(value.target, binding);
+    const patch = draftPatch(value, images);
+    if (this.drafts.deferIncoming(target, namespace, newer) || original && this.drafts.deferIncoming(original, namespace, newer)) return false;
+    const saved = !draftChoice && this.drafts.metadata(target);
     if (saved?.repeatHours && patch.repeatHours === undefined) patch.repeatHours = 0;
     if (saved && isDeepStrictEqual(saved.target, target) && Object.entries(patch).every(([field, value]) => field === 'images' || isDeepStrictEqual(saved[field], value))) {
       try {
         const existing = this.drafts.readImages(target, saved.images).map(({ name, url }) => ({ name, url }));
-        if (isDeepStrictEqual(existing, images)) return;
+        if (isDeepStrictEqual(existing, images)) { delete entry.unmappedDraft; return; }
       } catch { /* Replay the shared attachments when the local copy is unavailable. */ }
     }
-    this.drafts.save(target, patch); this.draftRevision++;
+    const written = this.drafts.save(target, patch, undefined, { replace: Boolean(draftChoice), resolutionId: draftChoice?.opId });
+    if (original) this.drafts.clear(original);
+    this.draftRevision++;
+    delete entry.unmappedDraft;
+    if (draftChoice) return { localDraftTarget: { ...target, writeId: written?.writeId } };
   }
   async seed() {
     if (!this.shared.enabled) return;
@@ -978,7 +1098,8 @@ class ConversationState {
     if (this.shortcutState !== this.sync.state && this.shared.enabled) {
       const { entries, pending, conflicts } = this.sync.state;
       const key = stateKey('shortcuts', 'access:local', 'shortcuts');
-      const shortcuts = entries[key]?.value;
+      const value = entries[key]?.value;
+      const shortcuts = Array.isArray(value) && value.map(restoredShortcut);
       if (Array.isArray(shortcuts) && shortcuts.some(item => item?.workflow) && !conflicts[key] && !pending.some(op => op.key === key)
           && !isDeepStrictEqual(saved.shortcuts, shortcuts)) {
         try {
@@ -1056,7 +1177,27 @@ class ConversationState {
     }
   }
   status() {
-    const conflicts = this.shared.enabled ? this.sync.conflicts().map(({ key, remote, local, version }) => ({ key, version, kind: JSON.parse(key)[0], local: typeof local === 'string' ? local : local?.text ?? JSON.stringify(local, null, 2), remote: typeof remote?.value === 'string' ? remote.value : remote?.value?.text ?? JSON.stringify(remote?.value, null, 2) })) : [];
+    const conflicts = this.shared.enabled ? this.sync.conflicts().map(({ key, remote, local, version, localDraftTarget }) => {
+      const [kind, machine, id] = JSON.parse(key);
+      const preview = value => typeof value === 'string' ? value : value?.text ?? JSON.stringify(value, null, 2);
+      const conflict = { key, version, kind, local: preview(local), remote: preview(remote?.value) };
+      if (kind === 'draft') {
+        const [draftKind, scope, itemId] = JSON.parse(id);
+        if (Array.isArray(scope)) {
+          if (local === null) conflict.local = null;
+          const binding = scope[0] === 'project' && this.binding(scope[1], machine);
+          const target = localDraftTarget || scope[0] === 'folder' && this.drafts.folderPrompt(machine, scope[1], itemId);
+          if (!localDraftTarget || binding && (binding.root !== localDraftTarget.cwd || binding.nativeId !== localDraftTarget.projectId)) conflict.detached = true;
+          const workspace = binding ? { cwd: binding.root, projectId: binding.nativeId, itemId }
+            : target && { cwd: target.cwd, projectId: target.projectId ?? null, itemId };
+          if (scope[0] === 'folder' && this.isOldFolderDraft(machine, id, localDraftTarget)) {
+            const mapped = localDraftTarget.sharedProjectId && this.binding(localDraftTarget.sharedProjectId, machine);
+            conflict.previousWorkspace = mapped ? { ...workspace, projectId: mapped.nativeId } : workspace;
+          } else if (workspace && this.draftIdentity({ machine, kind: draftKind, ...workspace }).id === id) conflict.workspace = workspace;
+        }
+      }
+      return conflict;
+    }) : [];
     const entries = this.shared.enabled ? this.sync.receivedEntries() : [];
     const catalogEntries = this.shared.enabled ? this.withPendingThreads(entries.filter(entry => entry.kind === 'project' || entry.kind === 'thread')) : [];
     const catalog = this.shared.enabled ? JSON.stringify(catalogEntries.map(entry => entry.revision)) : '';

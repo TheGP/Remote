@@ -13,7 +13,7 @@ const links = require('../links.cjs');
 const conversationModule = require('../conversation-state.cjs');
 const { stateKey } = require('../sync-state.cjs');
 
-async function fixture(t, saved, ids = ['codex'], savedPreferences) {
+async function fixture(t, saved, ids = ['codex'], savedPreferences, prepare) {
   const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-codex-startup-'));
   const directory = path.join(appData, 'Remote Codex');
   fs.mkdirSync(directory);
@@ -21,15 +21,17 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
   const file = path.join(directory, 'connection.json');
   if (saved !== undefined) fs.writeFileSync(file, saved);
   if (savedPreferences !== undefined) fs.writeFileSync(path.join(directory, 'preferences.json'), JSON.stringify(savedPreferences));
+  prepare?.(directory);
   const app = new EventEmitter(), ipcMain = new EventEmitter();
   const windows = [], exits = [], attempts = [], errors = [], notifications = [], intervals = [], openedURLs = [], adapters = new Map(), handlers = new Map(), connectErrors = new Map();
   const menus = [], copied = [], revealed = [], menuErrors = [];
-  let connection, conversations;
+  let connection, conversations, ready;
   class ConversationState extends conversationModule.ConversationState {
     constructor(options) { super(options); conversations = this; }
   }
-  Object.assign(app, { requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(), getPath: name => paths[name], setPath: (name, value) => { paths[name] = value; }, setName: name => { app.name = name; }, getVersion: () => 'test', getApplicationNameForProtocol: () => 'Test editor', exit: code => exits.push(code), dock: { setIcon() {} } });
-  ipcMain.handle = (name, handler) => handlers.set(name, handler);
+  Object.assign(app, { requestSingleInstanceLock: () => true, whenReady: () => ({ then: start => ready = Promise.resolve().then(start) }), getPath: name => paths[name], setPath: (name, value) => { paths[name] = value; }, setName: name => { app.name = name; }, getVersion: () => 'test', getApplicationNameForProtocol: () => 'Test editor', exit: code => exits.push(code), dock: { setIcon() {} } });
+  ipcMain.handle = (name, handler) => { assert.ok(!handlers.has(name), name); handlers.set(name, handler); };
+  ipcMain.removeHandler = name => handlers.delete(name);
   class BrowserWindow extends EventEmitter {
     constructor() {
       super(); this.webContents = new EventEmitter();
@@ -74,13 +76,13 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
     __dirname: path.dirname(main), process: { platform: process.platform, argv: [] },
     console: { error: error => errors.push(String(error)) }, Buffer, setInterval: (...args) => { intervals.push(args[0]); return setInterval(...args); }, clearInterval, setImmediate, setTimeout, clearTimeout
   }, { filename: main });
-  await new Promise(resolve => setImmediate(resolve));
+  await ready;
   assert.deepEqual(errors, []); assert.deepEqual(exits, []); assert.equal(windows.length, 1);
   assert.equal(app.name, 'Remote');
   assert.equal(paths.userData, directory);
   assert.equal(paths.sessionData, directory);
   const event = { sender: windows[0].webContents, senderFrame: { url: pathToFileURL(windows[0].file).href } };
-  return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, powerMonitor: electron.powerMonitor, quit: app.quit, send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
+  return { file, directory, attempts, adapters, connection, conversations, dialog: electron.dialog, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, powerMonitor: electron.powerMonitor, quit: app.quit, send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
 }
 
 test('rejected AI titles and results overtaken by a synced rename never write a provider name', async t => {
@@ -1065,6 +1067,36 @@ test('recovery IPC forwards exact Stop identity and operation type, cancels only
   assert.throws(() => f.request('retry-conversation-sync', '["note"]'), /Invalid sync item/);
 });
 
+test('local-only autosaves return a revision without writing a sync journal', async t => {
+  const f = await fixture(t);
+  const { drafts, sync } = f.conversations;
+  assert.equal(sync.canCapture(), false);
+  const journal = t.mock.method(drafts, 'prepareCapture', () => { throw new Error('Journal unavailable'); });
+  const target = { machine: 'access:local', kind: 'composer', cwd: f.directory, threadId: 'local-only' };
+  const result = await f.request('autosave-draft', target, { text: 'Local' }, { text: null }, 'a'.repeat(36));
+  assert.equal(result.value, true);
+  assert.equal(drafts.read(target).text, 'Local');
+  assert.equal(result.revision, drafts.read(target).revision);
+  assert.equal(journal.mock.callCount(), 0);
+});
+
+test('a pending draft capture blocks switching sync destinations until recovery', async t => {
+  const f = await fixture(t);
+  const { shared, sync } = f.conversations;
+  sync.load();
+  sync.save();
+  const options = shared.settings(), next = { ...options, folder: '/other-sync', enabled: false };
+  const failure = t.mock.method(f.conversations, 'captureDraft', () => { throw new Error('Outbox unavailable'); });
+  const target = { machine: 'access:local', kind: 'composer', cwd: f.directory, threadId: 'pending' };
+  assert.equal(f.send('save-draft', target, { text: 'Local' }).value, true);
+  assert.equal(sync.pending(), false);
+  await assert.rejects(f.request('save-schedule-sharing', next), /Finish syncing/);
+  assert.equal(shared.settings().folder, options.folder);
+  failure.mock.restore();
+  assert.ifError(f.send('clear-draft', target).error);
+  assert.equal((await f.request('save-schedule-sharing', next)).folder, next.folder);
+});
+
 test('saved edit draft recovery is scoped to the selected machine and conversation', async t => {
   const f = await fixture(t);
   f.conversations.tick = async () => {};
@@ -1273,4 +1305,201 @@ test('native errors and restored failed turns record repair hints without starti
   assert.deepEqual(hints.map(hint => hint.id), ['native-chat', 'failed-chat', 'restored-chat']);
   assert.ok(hints.every(hint => hint.error === error));
   assert.deepEqual(calls.map(call => call.method), ['thread/turns/list']);
+});
+
+test('startup reports a broken machine list while keeping the primary session available', async t => {
+  const f = await fixture(t, undefined, undefined, undefined, directory => {
+    fs.writeFileSync(path.join(directory, 'machines.json'), '{');
+  });
+  assert.equal(f.menuErrors.length, 1);
+  assert.match(f.menuErrors[0].message, /machines.json/);
+  assert.equal(f.request('settings').machineProfiles[0].id, 'primary');
+});
+
+test('machine sessions isolate identical chat IDs, protect running turns and cleanly remove and re-add a server', async t => {
+  const f = await fixture(t);
+  await f.request('connect', { mode: 'local', localCwd: f.directory });
+  const local = f.adapters.get('codex');
+  const options = { mode: 'ssh', host: 'user@fixture-host', cwd: '/remote' };
+  const add = () => f.request('update-machine', { action: 'add', name: 'Server', options });
+  const [, server] = await add();
+  const remote = (method, ...args) => f.request(server.id + ':' + method, ...args);
+  await remote('connect', options);
+  const ssh = f.adapters.get('codex');
+  assert.notEqual(ssh, local);
+  assert.equal(local.disconnects, 0);
+  assert.equal(remote('settings').machine, 'access:user@fixture-host:22');
+  assert.equal(f.request('settings').machine, 'access:local');
+  await assert.rejects(remote('connect', { mode: 'local' }), /already in the list/);
+  const params = { threadId: 'same-chat', turn: { id: 'turn', status: 'inProgress' } };
+  for (const agent of [local, ssh]) agent.emit('notification', { method: 'turn/started', params });
+  const remove = () => f.request('update-machine', { action: 'remove', id: server.id });
+  assert.throws(remove, /running tasks/);
+  ssh.emit('notification', { method: 'turn/completed', params: { ...params, turn: { id: 'turn', status: 'completed' } } });
+  assert.equal(remove().length, 1);
+  assert.equal(ssh.ready, false);
+  assert.equal(local.ready, true);
+  assert.equal((await add())[1].id, server.id);
+  assert.equal(remote('settings').host, options.host);
+  assert.equal(local.disconnects, 0);
+});
+
+test('broken secondary stores stay removable without blocking startup or leaking handlers on retry', async t => {
+  const { MachineProfiles } = require('../machine-profiles.cjs');
+  const files = ['schedules.json', 'shared-schedules.json', 'preferences.json'];
+  const broken = [];
+  const f = await fixture(t, undefined, undefined, undefined, directory => {
+    const store = new MachineProfiles(directory);
+    for (const file of files) {
+      const options = { mode: 'ssh', host: 'server' + broken.length };
+      const { id } = store.update({ action: 'add', options, autoConnect: false }).at(-1);
+      const location = path.join(store.directory(id), file);
+      fs.writeFileSync(location, '{');
+      broken.push({ id, location, options });
+    }
+  });
+  assert.equal(f.request('settings').machine, 'access:local');
+  assert.equal(f.request('settings').machineProfiles.filter(item => item.error).length, files.length);
+  for (const { id, location, options } of broken) {
+    f.request('update-machine', { action: 'remove', id });
+    const connection = path.join(path.dirname(location), 'connection.json');
+    const before = JSON.parse(fs.readFileSync(connection));
+    const add = () => f.request('update-machine', { action: 'add', options: { ...options, cwd: '/different' } });
+    await assert.rejects(add, /JSON/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(connection)), before);
+    assert.equal(f.request('settings').machineProfiles.some(item => item.id === id), false);
+    fs.unlinkSync(location);
+    assert.equal((await add()).at(-1).id, id);
+    assert.equal(f.request(id + ':settings').host, options.host);
+  }
+});
+
+test('re-adding a server after changing its profile to another host restores the original work once', async t => {
+  const f = await fixture(t);
+  const options = { mode: 'ssh', host: 'studio', cwd: '/project' };
+  const add = async () => (await f.request('update-machine', { action: 'add', options })).at(-1).id;
+  const first = await add();
+  const { options: { machine } } = await f.request(first + ':connect', options);
+  const thread = { id: 'chat', cwd: options.cwd };
+  const message = { machine, thread, text: 'queued', images: [], input: [{ type: 'text', text: 'queued' }], access: { sandbox: 'read-only', approvalPolicy: 'on-request' } };
+  const target = { machine, kind: 'composer', threadId: thread.id, cwd: thread.cwd };
+  assert.equal(f.send(first + ':save-draft', target, { text: 'Studio draft' }).error, undefined);
+  f.request(first + ':save-queue', { machine, key: machine + ':' + thread.id, thread, messages: [message] });
+  const task = f.request(first + ':schedule-message', { ...message, mode: 'default', turnSettings: { threadId: thread.id } }, 1);
+
+  await f.request(first + ':connect', { ...options, host: 'office' });
+  const studio = await add();
+  assert.equal(f.request(first + ':settings').host, 'office');
+  assert.equal(f.send(studio + ':last-draft', machine).value?.draft?.text, 'Studio draft');
+  assert.deepEqual(f.request(studio + ':queues').map(queue => queue.messages), [[message]]);
+  assert.deepEqual(f.request(studio + ':scheduled-tasks').map(item => item.id), [task.id]);
+  assert.equal(f.send(first + ':last-draft', machine).value, null);
+  assert.equal(f.request(first + ':queues').length, 0);
+  assert.equal(f.request(first + ':scheduled-tasks').length, 0);
+});
+
+test('a previously used endpoint keeps its drafts, pins, markers, queues and a single scheduled delivery', async t => {
+  const { DraftStore } = require('../drafts.cjs');
+  const { PinStore } = require('../pins.cjs');
+  const { QueueStore } = require('../queues.cjs');
+  const { ScheduleStore } = require('../scheduler.cjs');
+  const options = { mode: 'ssh', host: 'studio', port: 22, cwd: '/project' };
+  const machine = providers.connectionKey(options);
+  const f = await fixture(t, undefined, undefined, {
+    theme: 'dark', startupProjects: { [machine]: 'project' },
+    conversationStates: { [machine]: { unread: ['chat'], completions: {} } },
+    conversationNotes: { [machine]: { chat: 'Remote note' }, 'access:local': { chat: 'Private' } }
+  });
+  const drafts = new DraftStore(path.join(f.directory, 'drafts'));
+  const target = { machine, kind: 'composer', threadId: 'chat', cwd: '/project' };
+  drafts.save({ ...target, machine: 'access:local' }, { text: 'Local' });
+  const pending = { ...target, threadId: 'pending' };
+  drafts.save(pending, { text: 'Pending' });
+  drafts.hold(pending, 'turn');
+  drafts.save(target, { text: 'Remote' });
+  new PinStore(path.join(f.directory, 'pins.json')).set(options, 'chat', true);
+  const thread = { id: 'chat', cwd: '/project' };
+  const message = { machine, thread, text: 'queued', images: [], input: [], access: { sandbox: 'read-only', approvalPolicy: 'on-request' } };
+  const queues = new QueueStore(path.join(f.directory, 'queues'));
+  queues.save({ machine, key: machine + ':chat', thread, messages: [message] });
+  f.conversations.shared.store.save([{ machine, id: 'legacy', threadId: 'due', prompt: 'send once', runAt: new Date(0).toISOString(), status: 'pending' }]);
+  const brokenDraft = drafts.folder({ ...target, machine: 'access:local', threadId: 'broken' });
+  const brokenQueue = queues.file('access:local:broken');
+  fs.mkdirSync(brokenDraft);
+  fs.writeFileSync(path.join(brokenDraft, 'draft.json'), '{');
+  fs.writeFileSync(brokenQueue, '{');
+  const add = async () => (await f.request('update-machine', { action: 'add', options })).at(-1);
+  const blockedWrite = path.join(f.directory, 'machine-storage.json.tmp');
+  fs.mkdirSync(blockedWrite);
+  await assert.rejects(add, /EISDIR/);
+  assert.equal(drafts.last(machine).draft.text, 'Remote');
+  assert.equal(drafts.pendingTurns(pending)[0].turnId, 'turn');
+  assert.equal(queues.hasMessages(machine + ':chat'), true);
+  assert.equal(f.request('queues')[0].messages[0].text, 'queued');
+  assert.deepEqual(f.request('scheduled-tasks').map(task => task.id), ['legacy']);
+  assert.equal(new ScheduleStore(path.join(f.directory, 'schedules.json')).tasks.length, 1);
+  fs.rmdirSync(blockedWrite);
+  const { id } = await add();
+  assert.equal(fs.readFileSync(path.join(brokenDraft, 'draft.json'), 'utf8'), '{');
+  assert.equal(fs.readFileSync(brokenQueue, 'utf8'), '{');
+  const remote = method => f.request(id + ':' + method);
+  const saved = await remote('preferences');
+  assert.deepEqual(saved.conversationNotes, { [machine]: { chat: 'Remote note' } });
+  assert.deepEqual(saved.conversationStates[machine].unread, ['chat']);
+  assert.equal(saved.startupProjects[machine], 'project');
+  assert.deepEqual(remote('pins'), ['chat']);
+  assert.equal(remote('queues')[0].messages[0].text, 'queued');
+  assert.equal(f.send(id + ':last-draft', machine).value.draft.text, 'Remote');
+  assert.equal(f.send(id + ':read-draft', pending, 'with-pending').value.turns[0].turnId, 'turn');
+  assert.equal(drafts.last('access:local').draft.text, 'Local');
+  assert.equal(f.request('scheduled-tasks').length, 0);
+  assert.equal(new ScheduleStore(path.join(f.directory, 'schedules.json')).tasks.length, 0);
+  assert.equal(remote('scheduled-tasks').length, 1);
+  await f.request(id + ':connect', options);
+  let sent = 0;
+  f.adapters.get('codex').call = async method => {
+    if (method === 'turn/start') { sent++; return { turn: { id: 'sent' } }; }
+    return { thread: { id: 'due', status: { type: 'idle' } } };
+  };
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent, 1);
+  f.request('update-machine', { action: 'remove', id });
+  assert.equal((await add()).id, id);
+  assert.deepEqual(remote('scheduled-tasks').map(task => task.status), ['sent']);
+});
+
+test('secondary preferences from the first machine setup recover missing startup projects', async t => {
+  const { MachineProfiles } = require('../machine-profiles.cjs');
+  let id;
+  const f = await fixture(t, undefined, undefined, undefined, directory => {
+    const store = new MachineProfiles(directory);
+    id = store.update({ action: 'add', options: { mode: 'ssh', host: 'studio' } }).at(-1).id;
+    fs.writeFileSync(path.join(store.directory(id), 'preferences.json'), JSON.stringify({ theme: 'dark', completionSound: false }));
+  });
+  const saved = await f.request(id + ':preferences');
+  assert.deepEqual(saved.startupProjects, {});
+  assert.equal(saved.theme, 'dark');
+  assert.equal(saved.completionSound, false);
+});
+
+test('transferring a server warns before leaving shared schedules behind and honours cancellation', async t => {
+  const f = await fixture(t);
+  const options = { mode: 'ssh', host: 'studio', port: 22 };
+  const shared = f.conversations.shared;
+  shared.state.server = shared.key;
+  shared.state.tasks = [{ id: 'due', machine: providers.connectionKey(options), status: 'pending' }];
+  const add = () => f.request('update-machine', { action: 'add', options });
+  const warnings = [];
+  f.dialog.showMessageBox = async (_, warning) => {
+    warnings.push(warning);
+    return { response: warnings.length === 1 ? 0 : 1 };
+  };
+  await assert.rejects(add, /cancelled/);
+  assert.equal(f.request('settings').machineProfiles.length, 1);
+  assert.equal(warnings[0].defaultId, 0);
+  assert.match(warnings[0].detail, /enable Sync/);
+  const [, { id }] = await add();
+  assert.equal(warnings.length, 2);
+  assert.equal(f.request(id + ':scheduled-tasks').length, 0);
+  assert.equal(f.request('scheduled-tasks')[0].id, 'due');
 });

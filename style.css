@@ -208,3 +208,13 @@ header{height:auto;min-height:64px}header>div:first-child{min-width:0}#conversat
 #find-bar button{flex-shrink:0}
 ::highlight(conversation-match){background:#ffe193;color:#352300}
 ::highlight(conversation-current){background:#ff9d41;color:#1a1307}
+.async-question{display:none}
+#messages>.has-questions:not(:has(~.userMessage))>.message-body{display:none}
+#messages>.has-questions:not(:has(~.userMessage))>.async-question{display:block}
+.question-group{overflow-wrap:anywhere}
+.question-group+.question-group{margin-top:10px}
+.question-group p{margin:0 0 8px;color:var(--fg)}
+.question-group a{color:var(--accent)}
+.question-group label{display:flex;align-items:baseline;gap:8px;color:var(--fg);font-size:12px;margin:4px 0;padding:6px 9px;border:1px solid var(--border);border-radius:6px;cursor:pointer}
+.question-group label:hover,.question-group label:has(:checked){background:var(--accent-bg);border-color:var(--accent)}
+.question-group label input{width:auto;margin:0;padding:0;flex:none;accent-color:var(--accent)}

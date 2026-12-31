@@ -199,11 +199,15 @@ test('Claude Code approvals and stop commands stay scoped to their running conve
   await c.respond(approval.id, { decision: 'accept' });
   assert.equal(a.messages.at(-1).response.response.behavior, 'allow');
   assert.equal(b.messages.length, 1);
-  b.send({ type: 'control_request', request_id: 'question-request', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Which option?', options: [{ label: 'First' }] }] } } });
+  b.send({ type: 'control_request', request_id: 'question-request', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [
+    { question: 'Which option?', options: [{ label: 'First' }] },
+    { question: 'Which files?', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }
+  ] } } });
   const question = f.notifications.find(message => message.method.endsWith('/requestUserInput'));
   assert.equal(question.params.threadId, second.id);
-  await c.respond(question.id, { answers: { '0': { answers: ['First'] } } });
-  assert.deepEqual(b.messages.at(-1).response.response.updatedInput.answers, { 'Which option?': 'First' });
+  assert.equal(question.params.questions[1].multiSelect, true);
+  await c.respond(question.id, { answers: { '0': { answers: ['First'] }, '1': { answers: ['A', 'B'] } } });
+  assert.deepEqual(b.messages.at(-1).response.response.updatedInput.answers, { 'Which option?': 'First', 'Which files?': 'A, B' });
   await c.call('turn/interrupt', { threadId: first.id, turnId: turn.id });
   assert.equal(a.messages.at(-1).request.subtype, 'interrupt');
   a.close(null);

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.view.ViewGroup
@@ -42,9 +43,12 @@ class MainActivity : Activity() {
     private lateinit var web: WebView
     private val worker = Executors.newSingleThreadExecutor()
     private val profileStore by lazy { getSharedPreferences("server-profile", MODE_PRIVATE) }
+    private val tools by lazy { MobileTools(this) }
     private val pairingKey by lazy { PairingKey(this) }
     private var transport: SshTransport? = null
     private var transportError: String? = null
+    private var runningWorkflow = false
+    private val workflowService by lazy { Intent(this, WorkflowService::class.java) }
     private var pairing = false
     private var keySelected: ((Uri) -> Unit)? = null
     private var trustDialog: AlertDialog? = null
@@ -73,6 +77,7 @@ class MainActivity : Activity() {
             .build()
         web.settings.apply {
             javaScriptEnabled = true
+            mediaPlaybackRequiresUserGesture = false
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
@@ -88,12 +93,18 @@ class MainActivity : Activity() {
         WebViewCompat.addWebMessageListener(web, "remoteAndroid", setOf(assetOrigin)) { _, message, sourceOrigin, mainFrame, reply ->
             if (mainFrame && sourceOrigin.scheme == "https" && sourceOrigin.host == assetHost && sourceOrigin.port in listOf(-1, 443)) {
                 val value = message.data
-                if (value != null && value.length <= maxRequestBytes) onMessage(value, reply)
+                if (value != null && value.length <= 2 * maxRequestBytes) onMessage(value, reply)
             }
         }
         WebViewCompat.addDocumentStartJavaScript(web, "window.remoteCodexMobile = true;", setOf(assetOrigin))
         web.loadUrl(appPage)
         if (loadProfile() == null) showPairing()
+    }
+
+    private fun reloadSession() {
+        if (runningWorkflow) stopService(workflowService)
+        runningWorkflow = false
+        web.reload()
     }
 
     private fun loadProfile(): Profile? {
@@ -157,7 +168,38 @@ class MainActivity : Activity() {
         if (id <= 0) return
         val data = request.optJSONObject("params") ?: JSONObject()
         when (request.optString("method")) {
-            "app/settings" -> answer(reply, id, JSONObject().put("configured", loadProfile() != null))
+            "app/settings" -> answer(reply, id, JSONObject().put("configured", loadProfile() != null).put("router", tools.configured))
+            "app/notifications" -> {
+                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                answer(reply, id)
+            }
+            "app/workflow" -> {
+                val active = data.optBoolean("active")
+                if (active != runningWorkflow) {
+                    if (active) {
+                        try {
+                            check(foreground)
+                            startForegroundService(workflowService)
+                        } catch (_: RuntimeException) {
+                            answer(reply, id, error = "Keep Remote open. Android could not start the background workflow service.")
+                            return
+                        }
+                    } else {
+                        stopService(workflowService)
+                    }
+                    runningWorkflow = active
+                    if (!foreground && !active) pauseSession()
+                }
+                answer(reply, id)
+            }
+            "app/workflowFinished" -> {
+                if (!foreground) WorkflowService.finished(this, data.optBoolean("completed"))
+                answer(reply, id)
+            }
+            "app/routerKey" -> tools.configure { answer(reply, id, it) }
+            "app/cancelRouter" -> tools.cancelRouter(data.optLong("id"))
+            "app/router", "app/import", "app/export", "app/image" ->
+                tools.handle(id, request.getString("method"), data) { result, error -> answer(reply, id, result, error) }
             "app/pair" -> { showPairing(); answer(reply, id, JSONObject.NULL) }
             "app/copy" -> {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Remote", data.optString("text")))
@@ -198,7 +240,7 @@ class MainActivity : Activity() {
                             if (!pairing && loadProfile() == options) confirmHost(options, failure) { trusted ->
                                 if (loadProfile() == options) {
                                     saveProfile(trusted)
-                                    web.reload()
+                                    reloadSession()
                                 }
                             }
                         }
@@ -251,17 +293,25 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         foreground = false
+        if (!runningWorkflow) pauseSession()
+        super.onStop()
+    }
+
+    private fun pauseSession() {
+        if (tools.picking) { web.onPause(); return }
         if (::web.isInitialized) {
             web.evaluateJavascript("window.pauseRemoteAndroid?.()", null)
             web.onPause()
         }
         worker.execute { val previous = transport; transport = null; previous?.close() }
-        super.onStop()
     }
 
     override fun onDestroy() {
+        if (runningWorkflow) stopService(workflowService)
         trustDialog?.dismiss()
         if (::web.isInitialized) web.destroy()
+        tools.close()
+        worker.execute { transport?.close() }
         worker.shutdown()
         super.onDestroy()
     }
@@ -269,6 +319,7 @@ class MainActivity : Activity() {
     @Deprecated("Uses the platform file picker result on Activity")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        tools.result(requestCode, if (resultCode == RESULT_OK) data?.data else null)
         if (requestCode == selectKeyRequest && resultCode == RESULT_OK) data?.data?.let { keySelected?.invoke(it) }
     }
 
@@ -401,7 +452,7 @@ class MainActivity : Activity() {
                         saveProfile(saved)
                         worker.execute { val previous = transport; transport = null; previous?.close() }
                         dialog.dismiss()
-                        web.reload()
+                        reloadSession()
                     }.onFailure { failure ->
                         if (failure is UntrustedServer) {
                             confirmHost(candidate, failure, { enablePairingFields(true) }) { trusted ->

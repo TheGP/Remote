@@ -131,7 +131,7 @@ test('setup for another Mac copies the installer and runs it there', posix, t =>
   const [upload, install] = calls;
   assert.deepEqual(upload.args.slice(0, 3), ['-T', '-p', '2200']);
   const listed = spawnSync('/usr/bin/tar', ['-tf', '-'], { input: upload.options.input, encoding: 'utf8' }).stdout;
-  for (const name of ['scripts/companion-mac.cjs', 'android/companion/claude.cjs', 'node_modules/ws/index.js']) assert.ok(listed.includes('./' + name), name);
+  for (const name of ['scripts/companion-mac.cjs', 'android/companion/shared-agent.cjs', 'zcode-usage.mjs', 'zcode-host.mjs', 'node_modules/ws/index.js']) assert.ok(listed.includes('./' + name), name);
   // Run the generated command here, with a stand-in for the uploaded installer.
   const folder = path.join(dir, 'remote-codex.abc123');
   fs.mkdirSync(path.join(folder, 'scripts'), { recursive: true });
@@ -142,4 +142,15 @@ test('setup for another Mac copies the installer and runs it there', posix, t =>
   assert.equal(fs.existsSync(folder), false);
   assert.throws(() => installOn('-oProxyCommand=x', {}, run), /SSH host/);
   assert.throws(() => installOn('me@studio.test', {}, () => ({ status: 255, stdout: '' })), /Could not/);
+});
+
+test('Mac setup can run ZCode alone and keeps it on reinstall', posix, t => {
+  const { dir } = home(t);
+  const { files } = prepare({ home: dir, codex: '', zcode: true, host: 'me@studio.local', workspace: dir });
+  const read = () => JSON.parse(fs.readFileSync(files.config, 'utf8'));
+  assert.equal(read().zcode, true);
+  fs.writeFileSync(files.config, JSON.stringify({ ...read(), codex: false }));
+  prepare({ home: dir });
+  assert.equal(read().codex, false);
+  assert.equal(read().zcode, true);
 });

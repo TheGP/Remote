@@ -2,14 +2,44 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { stateKey, hash, blobGraceMs } = require('./sync-state.cjs');
-const { normalizeShortcuts } = require('./preferences.cjs');
+const { stateKey, hash, blobGraceMs, encodeShortcutLimits } = require('./sync-state.cjs');
+const { normalizeShortcuts, restoredShortcut } = require('./preferences.cjs');
+const { draftKey } = require('./drafts.cjs');
 const { writePrivate } = require('./shared-schedules.cjs');
 
-const sharedValue = (kind, value) => kind === 'draft' && value?.inheritEffort === true && value.effort !== ''
-  ? { ...value, effort: '' }
-  : value;
+function sharedValue(kind, value) {
+  if (kind === 'shortcuts' && Array.isArray(value)) return value.map(restoredShortcut);
+  return kind === 'draft' && value?.inheritEffort === true && value.effort !== '' ? { ...value, effort: '' } : value;
+}
+function localEntry(entry) {
+  return entry?.kind === 'shortcuts' ? { ...entry, value: sharedValue(entry.kind, entry.value) } : entry;
+}
 const sameSharedValue = (kind, left, right) => isDeepStrictEqual(sharedValue(kind, left), sharedValue(kind, right));
+
+function rebaseShortcutEdit(state, op, entry) {
+  const base = state.entries[op.key];
+  if (op.kind !== 'shortcuts' || !base || base.revision !== op.base || entry?.key !== op.key ||
+      entry.revision <= op.base || !sameSharedValue('shortcuts', base.value, entry.value)) return false;
+  op.base = entry.revision;
+  return true;
+}
+
+function retryShortcutLimits(state, op, { current, revision }) {
+  // A replayed receipt may still have an inherited limit. Retry only that change, once.
+  if (op.retriedWorkflowLimits || current?.revision !== revision || !Array.isArray(current?.value)) return false;
+  const visible = current.value.map(item => item?.workflow?.maxIterationsV2 > 10
+    ? { ...item, workflow: { ...item.workflow, maxIterationsV2: 10 } } : item);
+  if (!sameSharedValue('shortcuts', op.value, visible)) return false;
+  const id = randomUUID();
+  for (const next of state.pending) if (next.parent === op.opId) next.parent = id;
+  Object.assign(op, { opId: id, base: revision, retriedWorkflowLimits: true });
+  return true;
+}
+
+function outgoingOperation({ localThread, localDraftTarget, ...op }) {
+  if (op.kind === 'thread' && localThread?.moved) op.moveProject = true;
+  return op;
+}
 
 function sameThreadContent(left, right) {
   return left && right && left.updatedAt === right.updatedAt && left.preview === right.preview
@@ -48,8 +78,8 @@ function diskState(state) {
 }
 
 class ConversationSync {
-  constructor({ directory, shared, apply, replay, applyShortcutMove, legacyDraftApplied, changed = () => {}, log = () => {} }) {
-    Object.assign(this, { directory, shared, apply, replay, applyShortcutMove, legacyDraftApplied, changed, log });
+  constructor({ directory, shared, apply, replay, applyShortcutMove, legacyDraftApplied, recoverPendingEdits, canDiscardDraft, changed = () => {}, log = () => {} }) {
+    Object.assign(this, { directory, shared, apply, replay, applyShortcutMove, legacyDraftApplied, recoverPendingEdits, canDiscardDraft, changed, log });
     this.namespace = null; this.running = false; this.error = null;
     this.snapshotWrites = new Map(); this.syncWrites = new Map(); this.writeSequence = 0;
     this.resolutions = new Set();
@@ -70,15 +100,19 @@ class ConversationSync {
     const savedCursor = state.cursor;
     state.cursor = Math.max(state.cursor, state.pullCursor || 0);
     delete state.pullCursor;
+    // Recover against the incoming snapshot before committing the namespace switch.
+    const previous = this.state;
+    this.state = state;
+    let migrated;
+    try { migrated = this.recoverPendingEdits?.(state); }
+    catch (error) { this.state = previous; throw error; }
     this.namespace = this.shared.key;
     this.file = file;
-    this.state = state;
     this.applyRetries.clear();
     this.threadMetadataVersions.clear();
     this.threadProjectVersions.clear();
     this.threadMetadataFloor = ++this.threadMetadataClock;
     // Migrate failed records that older builds stored as observed revisions.
-    let migrated = false;
     for (const [key, failure] of Object.entries(state.applyErrors || {})) {
       const entry = state.entries[key];
       if (entry?.revision === failure.revision) {
@@ -115,6 +149,37 @@ class ConversationSync {
       if (outbox.sequence > (state.sequence || 0)) Object.assign(state, outbox);
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     return state;
+  }
+  checkWorkflowLimits(op, remote) {
+    if (op.parent || !Array.isArray(op.unconfirmedWorkflowLimits) || this.state.conflicts[op.key]) return;
+    if (Array.isArray(remote?.value)) {
+      // Full lists bypass the server's legacy merge, so recover omitted settings before encoding.
+      const saved = new Map(remote.value.filter(item => item?.workflow).map(item => [item.id, restoredShortcut(item)]));
+      const uncertain = new Set(op.unconfirmedWorkflowLimits);
+      let conflict = false;
+      const merged = op.value.map(item => {
+        const previous = saved.get(item?.id);
+        if (!previous || !item?.workflow) return item;
+        const workflow = { ...previous.workflow, ...restoredShortcut(item).workflow };
+        const updated = { ...item, workflow };
+        if (workflow.maxIterations === 10 && item.workflow.maxIterationsV2 === undefined && previous.workflow.maxIterations > 10) {
+          // Only unchanged shortcuts inherit the limit hidden by an older desktop.
+          const visible = { ...previous, workflow: { ...previous.workflow, maxIterations: 10 } };
+          if (!isDeepStrictEqual(updated, visible)) return updated;
+          if (uncertain.has(item.id)) conflict = true;
+          else return previous;
+        }
+        return updated;
+      });
+      try { op.value = normalizeShortcuts(merged); }
+      catch { conflict = true; }
+      if (conflict) {
+        this.state.conflicts[op.key] = { remote };
+        return;
+      }
+    } else op.value = sharedValue('shortcuts', op.value);
+    encodeShortcutLimits(op);
+    delete op.unconfirmedWorkflowLimits;
   }
   normalizeQueue() {
     const before = JSON.stringify(this.state.pending), ids = new Map(), roots = new Map();
@@ -157,6 +222,10 @@ class ConversationSync {
         return true;
       }
       delete op.invalid;
+      if (op.kind === 'shortcuts') {
+        encodeShortcutLimits(op, true);
+        this.checkWorkflowLimits(op, this.receivedEntry(op.key));
+      }
       if (op.kind !== 'draft' || op.value?.inheritEffort !== true || op.sent) return true;
       const base = this.state.entries[op.key];
       if (!op.parent && !parents.has(op.opId) && !op.stale && !this.state.conflicts[op.key] && !this.state.applyErrors?.[op.key]
@@ -373,22 +442,32 @@ class ConversationSync {
     const value = writes ? writes.value : received ?? (pending.value.id ? pending.value : undefined);
     return value && { ...value, name: pending.value.name };
   }
-  capture(kind, machine, id, value, seed = false, observedTurn, stale = false, { localShortcutMove = false, removedWorkflowIds = [], operationId, observedThread = false, localThread, restore = false } = {}) {
+  capture(kind, machine, id, value, seed = false, observedTurn, stale = false, { localShortcutMove = false, removedWorkflowIds = [], operationId, observedThread = false, localThread, localDraftTarget, restore = false } = {}) {
     this.checkOpen();
     if (!this.canCapture()) return;
     this.load();
     const key = stateKey(kind, machine, id), current = this.state.entries[key];
-    const pending = localShortcutMove || operationId ? this.state.pending.slice() : this.state.pending;
+    const pending = localShortcutMove || operationId || kind === 'draft' ? this.state.pending.slice() : this.state.pending;
     if (operationId && pending.some(op => op.opId === operationId && op.key === key)) return true;
     const previous = pending.findLast(op => op.key === key);
     const known = this.receivedEntry(key);
     if (seed && (known || previous) || !previous && sameSharedValue(kind, known?.value ?? null, value) && !(kind === 'thread' && value === null && !known)) return;
-    if (previous && !stale && kind === 'draft' && value?.inheritEffort === true && sameSharedValue(kind, previous.value, value)) return;
+    if (previous && !stale && kind === 'draft' && value?.inheritEffort === true && sameSharedValue(kind, previous.value, value)) {
+      const target = previous.localDraftTarget, writeId = localDraftTarget?.writeId;
+      if (writeId && target && writeId !== target.writeId && draftKey(target) === draftKey(localDraftTarget)) {
+        pending[pending.indexOf(previous)] = { ...previous, localDraftTarget: { ...target, writeId } };
+        this.savePending(pending);
+        target.writeId = writeId;
+      }
+      return;
+    }
     const op = { kind, machine, id, key, opId: operationId || randomUUID(), base: previous ? null : current?.revision || 0, value: structuredClone(sharedValue(kind, value)), seed, ...(observedTurn ? { observedTurn } : {}) };
+    if (kind === 'shortcuts') encodeShortcutLimits(op);
     if (kind === 'threadName') localThread ||= previous?.localThread;
     if (restore) op.restore = true;
     if (kind === 'thread' && value === null && !known && previous) op.archivedThread = this.threadValue(key, previous) ?? previous.archivedThread;
     if (localThread) op.localThread = localThread;
+    if (localDraftTarget) op.localDraftTarget = structuredClone(localDraftTarget);
     if (observedThread) op.observedThreadRevision = known?.revision || 0;
     if (observedThread && previous?.staleThreadName !== undefined && previous.value.name === value.name) op.staleThreadName = previous.staleThreadName;
     if (stale || previous?.stale) op.stale = true;
@@ -411,7 +490,7 @@ class ConversationSync {
   pendingShortcutMove() {
     const key = stateKey('shortcuts', 'access:local', 'shortcuts');
     const op = this.state?.pending.findLast(op => op.key === key);
-    return op?.localShortcutMove && !op.invalid ? op : null;
+    return op?.localShortcutMove && !op.invalid ? localEntry(op) : null;
   }
   retryShortcutMove() {
     const move = this.pendingShortcutMove();
@@ -532,7 +611,8 @@ class ConversationSync {
       }
       delete state.conflicts[entry.key];
     }
-    const pending = state.pending.some(op => op.key === entry.key);
+    const pending = state.pending.find(op => op.key === entry.key);
+    if (pending && entry.kind === 'shortcuts' && !state.conflicts[entry.key]) rebaseShortcutEdit(state, pending, entry);
     if (state.conflicts[entry.key]) state.conflicts[entry.key] = { remote: entry };
     if (pending || state.conflicts[entry.key]) {
       const failure = state.applyErrors?.[entry.key];
@@ -559,7 +639,7 @@ class ConversationSync {
       context.commits.push({ commit: () => finish(applied), fail: error => this.recordApplyError(entry, error, state, namespace) });
       return applied;
     };
-    const applied = this.apply(entry, this, context);
+    const applied = this.apply(localEntry(entry), this, context);
     return applied?.then ? applied.then(finalize) : finalize(applied);
   }
   markApplyErrorsDirty() {
@@ -605,6 +685,7 @@ class ConversationSync {
     const namespace = this.namespace, state = this.state;
     const current = () => this.checkState(state, namespace);
     const checkpoint = async () => { await this.saveAsync(); current(); };
+    const acknowledgedDraft = (op, result) => op.kind === 'draft' && result.current.revision === result.revision;
     const persistSent = () => {
       if (this.dirty || !fs.existsSync(this.file)) return checkpoint();
       this.savePending();
@@ -657,10 +738,7 @@ class ConversationSync {
           op.sent = true;
         }
         await persistSent(); current();
-        const outgoing = operations.map(({ localThread, ...op }) => {
-          if (op.kind === 'thread' && localThread?.moved) op.moveProject = true;
-          return op;
-        });
+        const outgoing = operations.map(outgoingOperation);
         const results = await this.shared.bridge.call('state-push', { operations: outgoing, isolateErrors: true });
         current();
         const context = { pinSourceLookup: this.pinSourceLookup(results.map(result => result.current)) };
@@ -668,12 +746,25 @@ class ConversationSync {
           const op = this.state.pending.find(op => op.opId === result.opId);
           if (!op) continue;
           if (result.error) { reject(op, result); continue; }
+          if (result.conflict && rebaseShortcutEdit(state, op, result.current)) {
+            state.entries[op.key] = result.current;
+            continue;
+          }
           if (result.seeded && op.kind === 'thread' && canAdvanceThread(op, this.receivedEntry(op.key), result.current)) {
             await this.applyIncoming(result.current, context);
             changed = true;
             continue;
           }
-          if (result.conflict || result.seeded && ['draft', 'shortcuts', 'history', 'note'].includes(op.kind) && !sameSharedValue(op.kind, op.value, result.current?.value)) {
+          // A current receipt confirms the parent. The next edit carries the complete shortcut list.
+          const supersededShortcut = op.kind === 'shortcuts' && result.current?.key === op.key && result.current.revision === result.revision
+            && state.pending.some(next => next.parent === op.opId && next.key === op.key && !next.invalid);
+          const limitMismatch = op.kind === 'shortcuts' && op.explicitWorkflowLimits && !result.conflict && !result.seeded && !supersededShortcut
+            && !sameSharedValue('shortcuts', op.value, result.current?.value);
+          if (limitMismatch && retryShortcutLimits(state, op, result)) {
+            changed = true;
+            continue;
+          }
+          if (result.conflict || limitMismatch || result.seeded && ['draft', 'shortcuts', 'history', 'note'].includes(op.kind) && !sameSharedValue(op.kind, op.value, result.current?.value)) {
             if (['unread', 'completion'].includes(op.kind)) {
               this.state.pending = this.state.pending.filter(item => item !== op);
               for (const next of this.state.pending) if (next.parent === op.opId) { next.base = result.current?.revision || 0; delete next.parent; }
@@ -704,9 +795,12 @@ class ConversationSync {
               }
               next.base = result.revision;
               delete next.parent;
+              if (next.kind === 'shortcuts') this.checkWorkflowLimits(next, result.current);
             }
             if (result.current) await this.applyIncoming(result.current, {
-              ...context, acknowledgedThread, projectMerge: op.kind === 'projectMerge' ? op : undefined
+              ...context, acknowledgedThread,
+              acknowledgedDraft: acknowledgedDraft(op, result),
+              projectMerge: op.kind === 'projectMerge' ? op : undefined
             });
           }
           current();
@@ -779,14 +873,14 @@ class ConversationSync {
         const { unavailable, yielded } = await upload(latest);
         if (unavailable) continue;
         if (yielded) { recoveryPending = true; break; }
-        const result = await this.shared.bridge.call('state-recover', { operation: latest, ancestors: chain.slice(0, -1).map(op => op.opId), base: root.base });
+        const result = await this.shared.bridge.call('state-recover', { operation: outgoingOperation(latest), ancestors: chain.slice(0, -1).map(op => op.opId), base: root.base });
         current();
         if (result.error) reject(latest, result);
         else if (result.conflict || result.seeded && !sameSharedValue(latest.kind, latest.value, result.current?.value)) this.state.conflicts[root.key] = { remote: result.current };
         else {
           this.state.pending = this.state.pending.filter(op => !chain.includes(op));
           for (const next of this.state.pending) if (next.parent === latest.opId) { next.base = result.revision; delete next.parent; }
-          if (result.current) await this.applyIncoming(result.current);
+          if (result.current) await this.applyIncoming(result.current, { acknowledgedDraft: acknowledgedDraft(latest, result) });
           current();
         }
         changed = true; await checkpoint(); await push(small()); await pull();
@@ -812,13 +906,13 @@ class ConversationSync {
   async resolve(key, choice, version, afterRemote) {
     this.checkOpen();
     this.load(); const state = this.state, namespace = this.namespace, file = this.file, saved = state.conflicts[key];
-    if (!saved || !['local', 'remote'].includes(choice)) throw new Error('This draft conflict is no longer available.');
+    if (!saved || !['local', 'remote', 'discard'].includes(choice)) throw new Error('This draft conflict is no longer available.');
     if (this.resolving(key)) throw new Error('This conflict is already being resolved.');
     const conflict = saved.remote;
     const pending = this.state.pending.filter(op => op.key === key), latest = pending.at(-1);
     if (!latest) throw new Error('Local draft was not found.');
     if (version && version !== JSON.stringify([conflict?.revision || 0, latest.opId])) throw new Error('The versions changed. Review the updated conflict before choosing.');
-    let { value, removedWorkflowIds } = latest;
+    let { value, removedWorkflowIds, localDraftTarget } = latest;
     if (choice === 'local' && latest.kind === 'shortcuts' && Array.isArray(conflict?.value)) {
       const merged = value.slice();
       for (const remote of conflict.value) {
@@ -831,26 +925,44 @@ class ConversationSync {
           else removedWorkflowIds = [...removedWorkflowIds || [], remote.id];
         }
       }
-      value = normalizeShortcuts(merged);
-      if (isDeepStrictEqual(value, conflict.value)) choice = 'remote';
+      value = normalizeShortcuts(merged.map(restoredShortcut));
+      if (sameSharedValue('shortcuts', value, conflict.value)) choice = 'remote';
     }
-    const resolution = { key, file, saved, pending };
+    const draft = latest.kind === 'draft';
+    const discard = choice === 'discard';
+    if (discard && (!draft || !version || !this.canDiscardDraft?.(latest))) throw new Error('This draft is no longer an old folder conflict.');
+    const resolution = { key, file, saved, pending, held: draft && !discard };
     const current = () => {
       if (resolution.cancelled) throw new Error('Conversation sync closed before resolving the conflict.');
       this.checkState(state, namespace);
     };
-    if (choice === 'remote') this.resolutions.add(resolution);
-    this.state.pending = this.state.pending.filter(op => op.key !== key); delete this.state.conflicts[key];
-    if (conflict) this.state.entries[key] = conflict; else delete this.state.entries[key];
+    if (draft || choice === 'remote') this.resolutions.add(resolution);
     try {
-      if (choice === 'local') {
-        this.clearApplyError(key);
-        this.capture(latest.kind, latest.machine, latest.id, value, false, undefined, false, { localShortcutMove: latest.localShortcutMove === true, removedWorkflowIds });
+      const remote = conflict || { key, kind: latest.kind, machine: latest.machine, id: latest.id, value: null, revision: 0 };
+      if (draft && !discard) {
+        // Keep both versions recoverable until the draft and attachments are saved.
+        const selected = choice === 'local' ? { ...remote, value } : remote;
+        const applied = await this.apply(selected, this, { draftChoice: latest });
+        current();
+        if (applied === false || state.pending.findLast(op => op.key === key) !== latest || state.conflicts[key]?.remote?.revision !== conflict?.revision) {
+          throw new Error('The versions changed. Review the updated conflict before choosing.');
+        }
+        localDraftTarget = applied?.localDraftTarget ?? localDraftTarget;
+        resolution.held = false;
+      }
+      state.pending = state.pending.filter(op => op.key !== key); delete state.conflicts[key];
+      if (conflict) state.entries[key] = conflict; else delete state.entries[key];
+      if (draft || choice === 'local') this.clearApplyError(key);
+      if (discard) await this.saveAsync();
+      else if (choice === 'local') {
+        this.capture(latest.kind, latest.machine, latest.id, value, false, undefined, false, { localShortcutMove: latest.localShortcutMove === true, removedWorkflowIds, localDraftTarget });
       }
       else {
-        await this.saveAsync(); current();
-        await this.applyEntry(conflict || { key, kind: latest.kind, machine: latest.machine, id: latest.id, value: null, revision: 0 });
-        current();
+        if (!draft) {
+          await this.saveAsync(); current();
+          await this.applyEntry(remote);
+          current();
+        }
         if (afterRemote) await afterRemote();
         current();
       }
@@ -858,10 +970,12 @@ class ConversationSync {
       if (!resolution.cancelled) this.restoreResolution(resolution);
       throw error;
     } finally { this.resolutions.delete(resolution); }
-    await this.saveAsync(); current(); this.changed(); this.soon();
+    if (!discard) await this.saveAsync();
+    current(); this.changed(); this.soon();
   }
   resolving(key) { return [...this.resolutions].some(resolution => resolution.file === this.file && resolution.key === key); }
-  restoreResolution({ key, file, saved, pending }) {
+  restoreResolution({ key, file, saved, pending, held }) {
+    if (held) return;
     const state = file === this.file ? this.state : this.readState(file);
     const retained = state.pending.filter(op => op.key !== key || !pending.some(previous => previous.opId === op.opId));
     const newer = retained.find(op => op.key === key && !op.parent);
@@ -874,7 +988,7 @@ class ConversationSync {
   conflicts() {
     this.load(); return Object.entries(this.state.conflicts).map(([key, conflict]) => {
       const latest = this.state.pending.findLast(op => op.key === key);
-      return { key, remote: conflict.remote, local: latest?.value, version: JSON.stringify([conflict.remote?.revision || 0, latest?.opId]) };
+      return { key, remote: localEntry(conflict.remote), local: localEntry(latest)?.value, localDraftTarget: latest?.localDraftTarget, version: JSON.stringify([conflict.remote?.revision || 0, latest?.opId]) };
     });
   }
   async hydrate() {

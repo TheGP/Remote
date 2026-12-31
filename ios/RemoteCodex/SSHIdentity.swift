@@ -134,18 +134,26 @@ enum IdentityStore {
     }
 
     static func load(_ account: String) throws -> SSHIdentity? {
+        try data(account).map { try JSONDecoder().decode(SSHIdentity.self, from: $0) }
+    }
+
+    static func data(_ account: String) throws -> Data? {
         var request = query(account)
         request[kSecReturnData] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw IdentityError.keychain(status) }
-        return try JSONDecoder().decode(SSHIdentity.self, from: data)
+        return data
     }
 
     static func save(_ identity: SSHIdentity, account: String) throws {
+        try saveData(JSONEncoder().encode(identity), account: account)
+    }
+
+    static func saveData(_ data: Data, account: String) throws {
         let value: [CFString: Any] = [
-            kSecValueData: try JSONEncoder().encode(identity),
+            kSecValueData: data,
             kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         ]
         var status = SecItemUpdate(query(account) as CFDictionary, value as CFDictionary)

@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { spawnSync } = require('node:child_process');
 
+const bundleVersion = 16;
 const unitName = 'remote-codex-android.service';
 const installedUnitHeader = '# Installed by Remote Codex\n';
 const home = os.homedir();
@@ -32,7 +33,7 @@ function codexExecutable() {
   throw new Error('Install and sign in to Codex on the shared server first.');
 }
 
-function writeBundle(files) {
+function writeBundle(files, destination = app) {
   const stage = fs.mkdtempSync(path.join(path.dirname(app), 'install-'));
   try {
     for (const [name, content] of Object.entries(files)) {
@@ -43,7 +44,8 @@ function writeBundle(files) {
     }
     require.resolve('ws', { paths: [stage] });
     for (const name of ['server.cjs', 'relay.cjs', unitName]) fs.accessSync(path.join(stage, 'android/companion', name));
-    fs.renameSync(stage, app);
+    for (let version = 2; version <= bundleVersion; version++) fs.writeFileSync(path.join(stage, '.mobile-v' + version), version + '\n');
+    fs.renameSync(stage, destination);
   } finally {
     if (fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
   }
@@ -83,7 +85,7 @@ function liveDatabaseMatches(database, livePid, service) {
   });
 }
 
-async function verify({ host, port, database, service }) {
+async function verify(profile) {
   for (let attempt = 0; !fs.existsSync(socketPath) && attempt < 50; attempt++) await delay(100);
   const live = await new Promise((resolve, reject) => {
     const socket = net.connect(socketPath);
@@ -112,12 +114,25 @@ async function verify({ host, port, database, service }) {
       }
     });
   });
+  verifyProfile(profile, live);
+}
+
+function verifyProfile({ host, port, database, service }, live) {
   if (live.host !== host || live.port !== port) {
     throw new Error(`The running Android companion uses a different SSH profile. Check desktopHost and desktopPort in ${config}, then restart its service.`);
   }
   if (database && !liveDatabaseMatches(database, live.pid, service)) {
     throw new Error(`The running Android companion is using a different database than ${database}. Check ${config} and restart its service.`);
   }
+}
+
+function verifyUpgrade(profile) {
+  if (!fs.existsSync(path.join(app, '.mobile-v6')) || fs.existsSync(path.join(app, '.mobile-v7'))) return verify(profile);
+  // v6 changes archive records during initialize. Only handshake after restarting the new bundle.
+  const saved = JSON.parse(fs.readFileSync(config, 'utf8'));
+  verifyProfile({ ...profile, database: profile.database || saved.database }, {
+    host: saved.desktopHost?.trim(), port: Number(saved.desktopPort ?? 22)
+  });
 }
 
 function ensureLinger(allowEnable) {
@@ -153,7 +168,26 @@ function serviceExecutable(file) {
   return JSON.stringify(file.replaceAll('%', '%%').replaceAll('$', '$$'));
 }
 
-async function setup({ host, port, cwd, folder, checkDatabase, files }) {
+async function upgradeBundle(files, profile, active, activate) {
+  const backup = app + '.before-mobile-v' + bundleVersion;
+  if (fs.existsSync(backup)) throw new Error('An Android companion backup already exists. Check the previous update before retrying.');
+  const next = app + '.' + randomUUID();
+  writeBundle(files, next);
+  try {
+    fs.renameSync(app, backup);
+    try {
+      fs.renameSync(next, app);
+      await activate();
+    } catch (error) {
+      if (fs.existsSync(app)) fs.renameSync(app, next);
+      fs.renameSync(backup, app);
+      systemctl([active ? 'restart' : 'stop', '--', profile.service]);
+      throw error;
+    }
+  } finally { fs.rmSync(next, { recursive: true, force: true }); }
+}
+
+async function setup({ host, port, cwd, folder, checkDatabase, files, agents }) {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Android companion setup requires Node.js 24 on the shared server.');
   const { service, loadState, enablement } = serviceState();
   const relay = path.join(app, 'android/companion/relay.cjs');
@@ -174,9 +208,15 @@ async function setup({ host, port, cwd, folder, checkDatabase, files }) {
   const needsUnit = loadState === 'not-found' && !hasUnit;
   const enable = needsUnit || (managed && ['not-found', 'disabled', 'enabled-runtime'].includes(enablement));
   const active = systemctl(['is-active', '--quiet', '--', service], { allowFailure: true }).status === 0;
-  if (missing) writeBundle(files);
   const profile = { host, port, database: checkDatabase ? database : null, service };
-  if (active && !enable) {
+  const upgrade = !missing && managed && !fs.existsSync(path.join(app, '.mobile-v' + bundleVersion)) &&
+    !fs.lstatSync(app).isSymbolicLink() && !fs.existsSync(path.join(app, '.git'));
+  if (upgrade) {
+    if (!files) return { status: 'missing' };
+    if (active) await verifyUpgrade(profile);
+  }
+  if (missing) writeBundle(files);
+  if (active && !enable && !upgrade) {
     await verify(profile);
     return { status: missing ? 'installed' : 'ready', service, bootEnabled: enablement === 'enabled' && hasPersistentBootLink(service), linger: ensureLinger(managed) };
   }
@@ -185,7 +225,7 @@ async function setup({ host, port, cwd, folder, checkDatabase, files }) {
   if (!hasConfig) {
     const workspace = fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() ? cwd : home;
     createPrivateFile(config, JSON.stringify({ desktopHost: host, desktopPort: port, workspace,
-      database, codexPath, dispatchSchedules: false }, null, 2) + '\n');
+      ...agents, database, codexPath, dispatchSchedules: false }, null, 2) + '\n');
   }
   if (needsUnit) {
     const source = fs.readFileSync(path.join(app, 'android/companion', unitName), 'utf8');
@@ -197,9 +237,21 @@ async function setup({ host, port, cwd, folder, checkDatabase, files }) {
     createPrivateFile(unit, installedUnitHeader + service);
   }
   if (loadState === 'not-found') systemctl(['daemon-reload']);
-  systemctl(enable ? ['enable', '--now', '--', service] : ['start', '--', service]);
-  await verify(profile);
-  return { status: missing ? 'installed' : 'started', service, bootEnabled: hasPersistentBootLink(service), linger: ensureLinger(true) };
+  const activate = async () => {
+    if (enable && !upgrade) systemctl(['enable', '--now', '--', service]);
+    else systemctl([active ? 'restart' : 'start', '--', service]);
+    await verify(profile);
+    if (upgrade && enable) {
+      try { systemctl(['enable', '--', service]); }
+      catch (error) {
+        systemctl(['disable', '--', service]);
+        throw error;
+      }
+    }
+  };
+  if (upgrade) await upgradeBundle(files, profile, active, activate);
+  else await activate();
+  return { status: missing ? 'installed' : active && !enable ? 'ready' : 'started', service, bootEnabled: hasPersistentBootLink(service), linger: ensureLinger(true) };
 }
 
 async function main(request) {

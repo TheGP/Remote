@@ -52,7 +52,7 @@ test('approved shortcuts use the editor store and sync path and retain workflow 
 test('invalid or unapproved changes never write, including stale approvals', async t => {
   const { call, proposals, conversations, captures, preferences } = fixture(t);
   const args = { label: 'New', prompt: 'Test' };
-  for (const patch of [{ id: 'review' }, { extra: 1 }, { workflow: null }, { workflow: { ...workflow, maxIterations: 11 } }, { mode: 'bad' }]) {
+  for (const patch of [{ id: 'review' }, { extra: 1 }, { workflow: null }, { workflow: { ...workflow, maxIterations: 51 } }, { mode: 'bad' }]) {
     await assert.rejects(call('create_shortcut', { ...args, ...patch }));
   }
   assert.equal(proposals.length, 0);

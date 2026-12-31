@@ -67,6 +67,12 @@ class SharedScheduleDatabase {
       CREATE TABLE IF NOT EXISTS server_schedule_runners(machine TEXT PRIMARY KEY, owner TEXT NOT NULL);`);
     this.migrateScheduleDrafts();
     this.state = new StateDatabase(this.db);
+    // Also protect new schedules written by already-connected desktop helpers.
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS block_archived_schedule AFTER INSERT ON tasks
+      WHEN NEW.status='pending' AND (
+        EXISTS (SELECT 1 FROM leases WHERE resource=json_array(NEW.machine,NEW.thread_id) AND kind='archive')
+        OR EXISTS (SELECT 1 FROM sync_entries WHERE key=json_array('thread',NEW.machine,NEW.thread_id) AND value='null'))
+      BEGIN SELECT RAISE(ABORT,'This conversation is archived or being archived. Restore it before scheduling a message.'); END;`);
     // A full database still needs to open for cleanup. Retry this optional index on restart.
     try { this.db.exec(`CREATE INDEX IF NOT EXISTS schedule_active_receipts ON tasks(machine,id) WHERE ${unreviewedActiveReceipt}`); }
     catch (error) { if (error.errcode !== 13) throw error; }
@@ -283,12 +289,12 @@ class SharedScheduleDatabase {
       if (previous && !(args.recoverOwn === true && previous.owner === owner && previous.kind === 'edit')) throw new Error('Another computer is editing or sending to this conversation.');
       if (previous) this.db.prepare('DELETE FROM leases WHERE resource=? AND token=?').run(resource, previous.token);
       const token = randomUUID();
-      this.db.prepare('INSERT INTO leases VALUES(?,?,?,?,?,?)').run(resource, token, owner, 'edit', null, now + leaseMs);
+      this.db.prepare('INSERT INTO leases VALUES(?,?,?,?,?,?)').run(resource, token, owner, args.archive === true ? 'archive' : 'edit', null, now + leaseMs);
       return { token, expiresAt: now + leaseMs };
     }
     if (method === 'unlock') {
       if (!validId(args.token)) throw new Error('Invalid lock.');
-      this.db.prepare("DELETE FROM leases WHERE token=? AND owner=? AND kind='edit'").run(args.token, owner);
+      this.db.prepare("DELETE FROM leases WHERE token=? AND owner=? AND kind IN ('edit','archive')").run(args.token, owner);
       return {};
     }
     if (method === 'renew') {

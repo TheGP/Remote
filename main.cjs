@@ -14,8 +14,7 @@ const { openWebLink, openFileLink, parseFileLink } = require('./links.cjs');
 const { mapProjectPath } = require('./path-mapping.js');
 const { generateTitle, workflowVerdict, titleKey, readThreadForTitle } = require('./titles.cjs');
 const { ScheduleStore, Scheduler } = require('./scheduler.cjs');
-const { SharedSchedules } = require('./shared-schedules.cjs');
-const { serverKey } = require('./shared-schedules.cjs');
+const { SharedSchedules, serverKey } = require('./shared-schedules.cjs');
 const { ConversationState, completionValue } = require('./conversation-state.cjs');
 const { DiagnosticLog, TurnDiagnostics } = require('./diagnostics.cjs');
 const { DraftStore, registerDraftIpc } = require('./drafts.cjs');
@@ -25,14 +24,10 @@ const { saveShortcuts } = require('./shortcut-mcp.cjs');
 const { createConversationMcp } = require('./conversation-mcp.cjs');
 const { ensureAndroidCompanion } = require('./android-companion.cjs');
 
-const connection = new AgentPool();
+const { MachineProfiles } = require('./machine-profiles.cjs');
 const page = pathToFileURL(path.join(__dirname, 'index.html')).href;
 const methods = new Set(rendererMethods);
 let window;
-let settings;
-let settingsError = null;
-const manualNames = new Set();
-let titleQueue = Promise.resolve();
 const smoke = process.argv.includes('--smoke-test');
 const localSmoke = smoke && process.argv.includes('--local');
 // Keep the existing profile, single-instance lock and OS credential store across the rename.
@@ -49,8 +44,83 @@ function checkSender(event) {
   if (event.sender !== window?.webContents || event.senderFrame?.url !== page) throw new Error('Untrusted caller.');
 }
 
-app.whenReady().then(async () => {
-  app.setName('Remote');
+const sessions = new Map();
+const machineErrors = new Map();
+const reservations = new Map();
+let profiles;
+function machineList() {
+  return profiles.list().map(entry => ({
+    ...entry, label: sessions.get(entry.id)?.label() || profiles.key(entry.id)?.replace(/^access:/, '') || 'Unavailable',
+    ...(machineErrors.has(entry.id) && { error: machineErrors.get(entry.id) })
+  }));
+}
+function reserveMachine(id, options) {
+  profiles.assertUnique(id, options);
+  const key = connectionKey(options);
+  if (reservations.has(key) || [...reservations.values()].includes(id)) throw new Error('This machine is already connecting.');
+  reservations.set(key, id);
+  return () => reservations.delete(key);
+}
+
+async function prepareTransfer(id, key) {
+  const transfer = await profiles.transferFiles(id, key);
+  if (!transfer) return;
+  const { owner } = transfer;
+  const read = async (profileId, file) => {
+    if (!profileId) return;
+    try { return JSON.parse(await fs.promises.readFile(path.join(profiles.directory(profileId), file), 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  };
+  const source = sessions.get(owner);
+  const shared = source?.shared.state ?? await read(owner, 'shared-schedules.json');
+  const local = source?.schedules ?? await read(owner, 'schedules.json');
+  const pending = task => (task.machine || 'access:local') === key &&
+    (task.active || ['pending', 'claimed', 'sending', 'unconfirmed'].includes(task.status));
+  const uploading = local?.tasks.some(task => task.sharedTo && !task.sharedImported && pending(task));
+  if (!uploading && !shared?.tasks.some(pending)) return transfer;
+  const target = sessions.get(id)?.shared.state ?? await read(id, 'shared-schedules.json');
+  if (!uploading && target?.options.enabled && serverKey(target.options) === shared.server) return transfer;
+  const { response } = await dialog.showMessageBox(window, {
+    type: 'warning', buttons: ['Cancel', 'Continue'], defaultId: 0, cancelId: 0,
+    message: 'Shared schedules will stay on the previous profile.',
+    detail: uploading ? 'Some scheduled messages have not finished syncing. Let them sync before moving this machine to avoid missing a delivery.'
+      : 'To run these messages here, enable Sync in Settings using the same server and folder as the previous profile.'
+  });
+  if (response !== 1) throw new Error('Machine change cancelled. Shared schedules were left in place.');
+  return transfer;
+}
+
+function createMachine(id, transfer) {
+  const directory = profiles.directory(id);
+  const connection = new AgentPool();
+  const channel = name => id === 'primary' ? name : id + ':' + name;
+  const cleanup = [], rollback = [];
+  const scoped = {
+    onFailure: dispose => rollback.push(dispose),
+    handle(name, handler) {
+      ipcMain.handle(channel(name), handler);
+      cleanup.push(() => ipcMain.removeHandler(channel(name)));
+    },
+    on(name, listener) {
+      ipcMain.on(channel(name), listener);
+      cleanup.push(() => ipcMain.removeListener(channel(name), listener));
+    }
+  };
+  const unregister = () => cleanup.forEach(remove => remove());
+  try {
+    return machineSession(id, directory, connection, channel, scoped, unregister, transfer);
+  } catch (error) {
+    unregister();
+    for (const dispose of rollback.reverse()) dispose();
+    throw error;
+  }
+}
+
+function machineSession(profileId, directory, connection, channel, ipcMain, unregister, initialTransfer) {
+  let settings;
+  let settingsError = null;
+  const manualNames = new Set();
+  let titleQueue = Promise.resolve();
   const agents = new Map();
   connection.on('connection', ({ provider, connection: driver }) => {
     const wakeLock = new AgentWakeLock(powerSaveBlocker, driver, working => driver.emit('diagnostic', { event: 'power.keep-awake', details: { working } }));
@@ -64,37 +134,37 @@ app.whenReady().then(async () => {
       if (event.phase === 'finished' && turn?.status === 'inProgress' && threadId && wakeLock.active.get(threadId) === turn.id) rememberRun(connection.machine, provider, connection.threadIdentity(provider, threadId), agentId(provider, 'turn', turn.id));
     });
   });
-  const logs = path.join(app.getPath('userData'), 'logs');
+  const logs = path.join(directory, 'logs');
   const diagnostic = new DiagnosticLog(logs);
   const pinLog = new DiagnosticLog(path.join(logs, 'pins'), { maxBytes: 1024 * 1024, preserveMachineKey: true });
   diagnostic.write('app.started', { version: app.getVersion() });
   connection.on('diagnostic', entry => diagnostic.write(entry.event, entry.details));
   const diagnosticTimer = setInterval(() => { for (const agent of agents.values()) agent.diagnostics.check(); }, 15000); diagnosticTimer.unref();
-  for (const event of ['suspend', 'resume']) powerMonitor.on(event, () => diagnostic.write('power.' + event));
+  ipcMain.onFailure(() => clearInterval(diagnosticTimer));
   ipcMain.on('diagnostic', (event, name, details) => {
     try { checkSender(event); diagnostic.write('renderer.' + name, details); }
     catch (error) { diagnostic.write('renderer.log.rejected', { error: error.message }); }
   });
-  const settingsFile = path.join(app.getPath('userData'), 'connection.json');
+  const settingsFile = path.join(directory, 'connection.json');
   settings = connectionOptions({ mode: 'local' }, connection.registry);
   try { settings = connectionOptions(JSON.parse(fs.readFileSync(settingsFile, 'utf8')), connection.registry); } catch (error) {
-    if (error.code !== 'ENOENT') {
+    if (error.code !== 'ENOENT' || profileId !== 'primary') {
       settingsError = `Saved connection settings could not be loaded: ${error.message}`;
       diagnostic.write('settings.load.failed', { error: error.message });
     }
   }
   if (smoke) settings = connectionOptions({ mode: localSmoke ? 'local' : 'ssh' }, connection.registry);
-  const pins = new PinStore(path.join(app.getPath('userData'), 'pins.json'), pinLog);
-  const queues = new QueueStore(path.join(app.getPath('userData'), 'queues'));
-  const drafts = new DraftStore(path.join(app.getPath('userData'), 'drafts'));
-  const preferences = new PreferencesStore(path.join(app.getPath('userData'), 'preferences.json'));
+  const pins = new PinStore(path.join(directory, 'pins.json'), pinLog);
+  const queues = new QueueStore(path.join(directory, 'queues'));
+  const drafts = new DraftStore(path.join(directory, 'drafts'));
+  const preferences = new PreferencesStore(path.join(directory, 'preferences.json'));
   function rememberRun(machine, provider, threadId, turnId) {
     const options = connection.launchOptions.find(option => option.provider === provider);
     if (provider === 'codex' && options?.mode === 'ssh' && options.sharedServer) return;
     try { preferences.recordRun(machine, threadId, turnId, provider); }
     catch (error) { diagnostic.write('runs.save.failed', { provider, threadId, error: error.message }); }
   }
-  const schedules = new ScheduleStore(path.join(app.getPath('userData'), 'schedules.json'));
+  const schedules = new ScheduleStore(path.join(directory, 'schedules.json'));
   const editLocks = new Map();
   ipcMain.handle('edit-lock', (event, threadId, token) => {
     checkSender(event);
@@ -117,17 +187,20 @@ app.whenReady().then(async () => {
       editLocks.set(threadId, lock); return lock;
     }).catch(error => { if (editLocks.get(threadId) === reservation) editLocks.delete(threadId); throw error; });
   });
-  const schedulesChanged = () => { if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'scheduler/updated', params: {} }); };
+  const schedulesChanged = () => { if (window && !window.isDestroyed()) window.webContents.send(channel('notification'), { method: 'scheduler/updated', params: {} }); };
   const scheduleMachine = () => connectionKey(settings);
   let companionSetup;
   const publicSettings = () => ({
-    ...settings, machine: scheduleMachine(), agents: connection.listProviders(settings), settingsError,
+    ...settings, machineProfiles: machineList(), machine: scheduleMachine(), agents: connection.listProviders(settings), settingsError,
     androidCompanionIssue: settings.mode === 'ssh' && settings.sharedServer && companionSetup?.server === serverKey(settings) ? companionSetup.issue : ''
   });
-  const saveSettings = next => {
+  const importEndpoint = (next, transfer) => profiles.importEndpoint(profileId, next, preferences, schedules, sessions, transfer, conversations);
+  const saveSettings = (next, transfer) => {
     fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
     fs.writeFileSync(settingsFile + '.tmp', JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(settingsFile + '.tmp', settingsFile);
+    const rollback = connectionKey(next) !== scheduleMachine() && importEndpoint(next, transfer);
+    try { fs.renameSync(settingsFile + '.tmp', settingsFile); }
+    catch (error) { if (rollback) rollback(); throw error; }
     settings = next; settingsError = null;
   };
   const scheduler = new Scheduler({
@@ -136,10 +209,11 @@ app.whenReady().then(async () => {
     changed: schedulesChanged
   });
   const shared = new SharedSchedules({
-    file: path.join(app.getPath('userData'), 'shared-schedules.json'), store: schedules, connection,
+    file: path.join(directory, 'shared-schedules.json'), store: schedules, connection,
     available: scheduler.available, machine: scheduleMachine, blocked: scheduler.blocked,
     dispatching: scheduler.dispatching, changed: schedulesChanged, log: (event, details) => diagnostic.write(event, details)
   });
+  ipcMain.onFailure(() => shared.close());
   function setupAndroidCompanion(options) {
     if (smoke || options.mode !== 'ssh' || !options.sharedServer) return;
     const codex = connection.describe('codex', options);
@@ -161,18 +235,24 @@ app.whenReady().then(async () => {
     }).finally(() => {
       setup.pending = false;
       if (companionSetup === setup && window && !window.isDestroyed()) {
-        window.webContents.send('notification', { method: 'android/companion/status' });
+        window.webContents.send(channel('notification'), { method: 'android/companion/status' });
       }
     });
   }
   const conversationsChanged = () => {
-    if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'conversations/synced', params: {} });
+    if (window && !window.isDestroyed()) window.webContents.send(channel('notification'), { method: 'conversations/synced', params: {} });
   };
   const conversations = new ConversationState({
-    directory: path.join(app.getPath('userData'), 'conversation-sync'), shared, pins, drafts, preferences,
+    directory: path.join(directory, 'conversation-sync'), shared, pins, drafts, preferences,
     machine: scheduleMachine, options: () => settings, connection, changed: conversationsChanged,
     log: (event, details) => diagnostic.write(event, details)
   });
+  ipcMain.onFailure(() => { conversations.history.close(); conversations.sync.close(); });
+  if (!settingsError && !smoke) {
+    if (profileId !== 'primary') profiles.assertUnique(profileId, settings);
+    const rollback = importEndpoint(settings, initialTransfer);
+    if (rollback) ipcMain.onFailure(rollback);
+  }
   try { if (preferences.readDisk().messagePinOverflow) conversations.visiblePreferences(); }
   catch (error) { diagnostic.write('conversation.preferences.recovery.failed', { error: error.message }); }
   const startingRuns = new Map(), restartable = new Map();
@@ -216,7 +296,9 @@ app.whenReady().then(async () => {
   shared.afterSend = (id, reservation, result) => conversations.history.started(id, reservation, result);
   shared.uncertainSend = (id, reservation) => conversations.history.uncertain(id, reservation);
   shared.cancelSend = (id, reservation) => conversations.history.end(id, reservation);
-  registerDraftIpc(ipcMain, drafts, checkSender, error => diagnostic.write('draft.failed', { error: error.message }), (target, stale) => conversations.captureDraft(target, false, stale));
+  const retryDraftCaptures = registerDraftIpc(ipcMain, drafts, checkSender, error => diagnostic.write('draft.failed', { error: error.message }),
+    (target, stale) => conversations.captureDraft(target, false, stale), () => shared.key, () => conversations.sync.canCapture(),
+    target => conversations.promptReserved(target));
   ipcMain.handle('edit-drafts', (event, threadId) => {
     checkSender(event);
     if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Invalid conversation.');
@@ -234,7 +316,7 @@ app.whenReady().then(async () => {
   };
   const tickSchedules = () => pausing || quitting ? Promise.resolve() : Promise.all([shared.enabled ? shared.tick() : scheduler.tick(), conversations.tick().catch(error => conversations.sync.failed(error))]).catch(error => {
     console.error('Scheduled task error:', error.message);
-    if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'error', params: { message: `Scheduled task error: ${error.message}` } });
+    if (window && !window.isDestroyed()) window.webContents.send(channel('notification'), { method: 'error', params: { message: `Scheduled task error: ${error.message}` } });
   });
   const recoverAgents = () => {
     if (!connection.ready) return;
@@ -249,11 +331,11 @@ app.whenReady().then(async () => {
     resets.check(account, model).then(outcome => {
       if (outcome !== 'reset' || connection.session !== session) return;
       diagnostic.write('zcode.auto-reset', { window: '5h' });
-      if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'account/updated', provider: 'zcode', params: {} });
+      if (window && !window.isDestroyed()) window.webContents.send(channel('notification'), { method: 'account/updated', provider: 'zcode', params: {} });
     }).catch(error => diagnostic.write('zcode.auto-reset.failed', { error: error.message }));
   };
-  const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); checkZCodeReset(); }, 15000); scheduleTimer.unref();
-  powerMonitor.on('resume', () => { shared.receiptChecks.clear(); tickSchedules(); });
+  const scheduleTimer = setInterval(() => { if (!pausing && !quitting) retryDraftCaptures(); tickSchedules(); recoverAgents(); checkZCodeReset(); }, 15000); scheduleTimer.unref();
+  ipcMain.onFailure(() => clearInterval(scheduleTimer));
   // Only a deliberate exit can authorize a continuation. Crash recovery remains manual.
   function pauseForExit(event) {
     if (pausing) { event.preventDefault(); return true; }
@@ -330,17 +412,13 @@ app.whenReady().then(async () => {
     pause(restartable);
     return true;
   }
-  powerMonitor.on('shutdown', event => {
-    if (pauseForExit(event)) quitting = true;
-  });
-  app.on('before-quit', event => {
+  function dispose() {
     quitting = true;
-    if (pauseForExit(event)) return;
     clearInterval(scheduleTimer); clearInterval(diagnosticTimer);
     for (const agent of agents.values()) agent.wakeLock.clear();
     conversations.history.close(); conversations.sync.close(); shared.close();
     connection.disconnect();
-  });
+  }
   ipcMain.handle('conversation-sync', (event, version) => { checkSender(event); return conversations.statusUpdate(version); });
   ipcMain.handle('request-conversation', async (event, id) => {
     checkSender(event);
@@ -406,7 +484,11 @@ app.whenReady().then(async () => {
     checkSender(event);
     const result = await shared.configure(value, options => {
       if (scheduler.running || editLocks.size) throw new Error('Close message editors and wait for scheduled delivery before changing sharing.');
-      if (conversations.sync.running || conversations.history.running || conversations.history.importing.size || serverKey(options) !== shared.key && conversations.sync.pending({ excludeWaitingTitles: true })) throw new Error('Finish syncing conversation changes before changing the sync destination.');
+      const changingServer = serverKey(options) !== shared.key;
+      if (conversations.sync.running || conversations.history.running || conversations.history.importing.size ||
+          changingServer && (drafts.hasPendingCaptures(pending => pending.namespace === shared.key) || conversations.sync.pending({ excludeWaitingTitles: true }))) {
+        throw new Error('Finish syncing conversation changes before changing the sync destination.');
+      }
     });
     setupAndroidCompanion(settings);
     setImmediate(tickSchedules);
@@ -486,19 +568,20 @@ app.whenReady().then(async () => {
     const id = randomUUID(), view = window.webContents;
     return new Promise(resolve => {
       const cancel = () => finish(false);
+      const navigating = event => { if (event.isMainFrame) cancel(); };
       const timer = setTimeout(cancel, 50000);
       function finish(approved) {
         clearTimeout(timer);
         signal.removeEventListener('abort', cancel);
-        view.removeListener('did-start-loading', cancel);
+        view.removeListener('did-start-navigation', navigating);
         shortcutProposal = null;
         resolve(approved);
-        if (!view.isDestroyed()) view.send('shortcut-proposal', { id });
+        if (!view.isDestroyed()) view.send(channel('shortcut-proposal'), { id });
       }
       shortcutProposal = { id, finish };
       signal.addEventListener('abort', cancel, { once: true });
-      view.once('did-start-loading', cancel);
-      view.send('shortcut-proposal', { id, ...proposal });
+      view.on('did-start-navigation', navigating);
+      view.send(channel('shortcut-proposal'), { id, ...proposal });
     });
   }
   const shortcutFilters = [{ name: 'Remote shortcuts', extensions: ['json'] }];
@@ -569,7 +652,10 @@ app.whenReady().then(async () => {
     }
     catch (error) { event.returnValue = { error: error.message }; }
   });
-  ipcMain.handle('queues', event => { checkSender(event); return queues.list(); });
+  ipcMain.handle('queues', event => {
+    checkSender(event);
+    return queues.list(error => diagnostic.write('queue.load.failed', { error: error.message }));
+  });
   ipcMain.handle('save-queue', (event, queue) => {
     checkSender(event);
     try { queues.save(queue); diagnostic.write('queue.saved', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length, paused: queue.paused }); }
@@ -650,11 +736,19 @@ app.whenReady().then(async () => {
   ipcMain.handle('connect', async (event, value) => {
     checkSender(event);
     const next = connectionOptions(value, connection.registry);
+    const release = reserveMachine(profileId, next);
+    try {
+      const key = connectionKey(next);
+      const transfer = key !== scheduleMachine() && await prepareTransfer(profileId, key);
+      return await connectMachine(next, transfer);
+    } finally { release(); }
+  });
+  async function connectMachine(next, transfer) {
     const changes = connection.changes(next);
     const running = [...agents.values()].some(agent => agent.wakeLock.id !== null);
     if (connection.session && !changes.machineChanged && (running || !connection.conversationMcp?.remoteFailed)) {
       if (changes.providers.some(provider => agents.has(provider) && agents.get(provider).wakeLock.id !== null)) throw new Error('Finish or stop this agent’s running tasks before changing its settings.');
-      if (JSON.stringify(next) !== JSON.stringify(settings)) saveSettings(next);
+      if (JSON.stringify(next) !== JSON.stringify(settings)) saveSettings(next, transfer);
       const result = changes.providers.length ? await connection.reconfigure(next) : await connection.recover();
       setupAndroidCompanion(next);
       conversations.history.restore();
@@ -664,12 +758,12 @@ app.whenReady().then(async () => {
     if (running) throw new Error('Finish or stop running tasks before changing the connection.');
     releaseEditors();
     try {
-      const result = await connection.connect(next, () => createConversationMcp(connection, conversations, app.getPath('userData'), {
+      const result = await connection.connect(next, () => createConversationMcp(connection, conversations, directory, {
         confirmShortcut, options: next, onTunnelError: () => diagnostic.write('shortcut.tunnel.unavailable', {})
       }).catch(error => {
         diagnostic.write('conversation.mcp.failed', { error: error.message });
       }));
-      saveSettings(next);
+      saveSettings(next, transfer);
       setupAndroidCompanion(next);
       conversations.history.restore();
       setImmediate(tickSchedules);
@@ -680,7 +774,7 @@ app.whenReady().then(async () => {
       connection.emit('notification', { method: 'connection/closed', params: { message: error.message } });
       throw error;
     }
-  });
+  }
   ipcMain.handle('use-usage-reset', resets.use);
   ipcMain.handle('set-zcode-auto-reset', async (event, machine, enabled) => {
     const saved = await resets.configure(event, machine, enabled);
@@ -819,7 +913,7 @@ app.whenReady().then(async () => {
         try {
           if (!rows.length) return;
           const threads = conversations.threads(rows, params.projectId, params.searchTerm, { capture: false, includeShared: false });
-          if (threads.length) event.sender.send('notification', { method: 'thread/search/titles', params: { searchPreview, threads } });
+          if (threads.length) event.sender.send(channel('notification'), { method: 'thread/search/titles', params: { searchPreview, threads } });
         } catch (error) { diagnostic.write('threads.search-preview.failed', { error: error.message }); }
       } } : context;
     const reservation = params?.threadId && ['turn/start', 'review/start', 'thread/compact/start'].includes(method) ? await conversations.history.begin(params.threadId, method, {
@@ -1007,7 +1101,75 @@ app.whenReady().then(async () => {
       connection.rejectRequest(message.id).catch(error => diagnostic.write('request.decline.failed', { error: error.message }));
       message = { method: 'error', machine: message.machine, provider: message.provider, params: { threadId: params.threadId, message: `Unsupported agent request declined: ${message.method}` } };
     }
-    if (window && !window.isDestroyed()) window.webContents.send('notification', message);
+    if (window && !window.isDestroyed()) window.webContents.send(channel('notification'), message);
+  });
+  return {
+    schedules, drafts, shared, conversations,
+    machine: () => settingsError ? null : scheduleMachine(),
+    label: () => settings.mode === 'local' ? 'Local' : settings.host + (Number(settings.port) === 22 ? '' : ':' + settings.port),
+    busy: () => startingRuns.size || restartable.size || scheduler.dispatching.size || editLocks.size || [...agents.values()].some(agent => agent.wakeLock.id !== null),
+    power(event) {
+      diagnostic.write('power.' + event);
+      if (event === 'resume') { shared.receiptChecks.clear(); tickSchedules(); }
+    },
+    pause(event, quit) {
+      if (quit) quitting = true;
+      if (quit || !quitting) return pauseForExit(event);
+    },
+    abortWorkflowChecks, releaseEditors, dispose,
+    remove() { abortWorkflowChecks(); releaseEditors(); dispose(); unregister(); },
+    close() { abortWorkflowChecks(); startingRuns.clear(); restartable.clear(); releaseEditors(); connection.disconnect(); },
+    reopen() {
+      try { interruptedRuns = preferences.recoverInterruptedRuns(); }
+      catch (error) { diagnostic.write('runs.recovery.failed', { error: error.message }); }
+    }
+  };
+}
+
+app.whenReady().then(async () => {
+  app.setName('Remote');
+  profiles = new MachineProfiles(profile, id => sessions.get(id)?.machine());
+  if (profiles.loadError) dialog.showErrorBox('Could not load saved machines', profiles.loadError);
+  for (const { id } of profiles.list()) {
+    try {
+      const session = createMachine(id, await profiles.transferFiles(id, profiles.key(id)));
+      sessions.set(id, session);
+      await session.drafts.migratePrompts().catch(error => console.error('Could not index saved prompts:', error.message));
+    }
+    catch (error) {
+      if (id === 'primary') throw error;
+      machineErrors.set(id, `Could not load this machine. ${error.message}`);
+    }
+  }
+  ipcMain.handle('update-machine', (event, change) => {
+    checkSender(event);
+    if (change?.action === 'remove' && (sessions.get(change.id)?.busy() || [...reservations.values()].includes(change.id))) {
+      throw new Error('Finish or stop running tasks before removing this machine.');
+    }
+    if (change?.action === 'add') {
+      const options = connectionOptions(change.options);
+      const key = connectionKey(options);
+      const release = reserveMachine(randomUUID(), options);
+      const restored = profiles.entries.find(item => item.removed === key);
+      return prepareTransfer(restored?.id, key).then(transfer => updateMachine(change, transfer)).finally(release);
+    }
+    return updateMachine(change);
+  });
+  function updateMachine(change, transfer) {
+    profiles.update(change, id => sessions.set(id, createMachine(id, transfer)));
+    if (change.action === 'remove') {
+      sessions.get(change.id)?.remove();
+      machineErrors.delete(change.id);
+      sessions.delete(change.id);
+    }
+    return machineList();
+  }
+  for (const event of ['suspend', 'resume']) powerMonitor.on(event, () => sessions.forEach(session => session.power(event)));
+  powerMonitor.on('shutdown', event => sessions.forEach(session => session.pause(event, true)));
+  app.on('before-quit', event => {
+    let pending = false;
+    for (const session of sessions.values()) if (session.pause(event, true)) pending = true;
+    if (!pending) sessions.forEach(session => session.dispose());
   });
   if (process.platform === 'darwin') app.dock.setIcon(path.join(__dirname, 'assets/icon.png'));
   const createWindow = () => {
@@ -1015,13 +1177,13 @@ app.whenReady().then(async () => {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-    window.webContents.on('render-process-gone', () => releaseEditors());
-    window.webContents.on('render-process-gone', abortWorkflowChecks);
-    window.webContents.on('did-start-loading', abortWorkflowChecks);
-    window.on('close', event => { if (!quitting) pauseForExit(event); });
-    window.on('closed', abortWorkflowChecks);
+    window.webContents.on('render-process-gone', () => sessions.forEach(session => { session.releaseEditors(); session.abortWorkflowChecks(); }));
+    window.webContents.on('did-start-navigation', details => {
+      if (details.isMainFrame) sessions.forEach(session => session.abortWorkflowChecks());
+    });
+    window.on('close', event => sessions.forEach(session => session.pause(event, false)));
     window.loadFile(path.join(__dirname, 'index.html'));
-    window.on('closed', () => { startingRuns.clear(); restartable.clear(); releaseEditors(); connection.disconnect(); window = null; });
+    window.on('closed', () => { sessions.forEach(session => session.close()); window = null; });
   };
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ label: 'Remote', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'quit' }] }] : []),
@@ -1031,8 +1193,7 @@ app.whenReady().then(async () => {
   createWindow();
   app.on('activate', () => {
     if (window) return;
-    try { interruptedRuns = preferences.recoverInterruptedRuns(); }
-    catch (error) { diagnostic.write('runs.recovery.failed', { error: error.message }); }
+    sessions.forEach(session => session.reopen());
     createWindow();
   });
   if (smoke) require('./test/desktop.cjs')({ app, window });

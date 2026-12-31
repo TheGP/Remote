@@ -9,6 +9,7 @@ const { createInterface } = require('node:readline');
 const { randomUUID } = require('node:crypto');
 const { createCompanion, readConfig, recoverRunner } = require('../android/companion/server.cjs');
 const { SharedScheduleDatabase } = require('../shared-schedules-host.cjs');
+const { stateKey } = require('../sync-state.cjs');
 
 async function fixture(t, dispatchSchedules = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-mobile-'));
@@ -17,6 +18,7 @@ async function fixture(t, dispatchSchedules = false) {
   fs.writeFileSync(configPath, JSON.stringify({ desktopHost: 'tester@fixture', workspace, database: path.join(dir, 'sync.sqlite'), dispatchSchedules }));
   const config = readConfig(configPath, path.join(dir, 'm.sock'));
   const thread = { id: 'chat', cwd: workspace, createdAt: 1, status: { type: 'idle' } };
+  let archived = false;
   const turns = [];
   const calls = [];
   const connections = [];
@@ -25,8 +27,17 @@ async function fixture(t, dispatchSchedules = false) {
     disconnect() { this.ready = false; }
     async call(method, params) {
       calls.push([method, params]);
-      if (method === 'thread/list') return { data: [thread], nextCursor: null };
-      if (method === 'thread/read' || method === 'thread/resume') return { thread };
+      if (method === 'thread/list') return { data: archived === Boolean(params.archived) ? [thread] : [], nextCursor: null };
+      if (method === 'thread/fork') return { thread: { ...thread, id: 'copy' } };
+      if (method === 'thread/archive') { archived = true; return {}; }
+      if (method === 'thread/unarchive') { archived = false; return { thread }; }
+      if (method === 'thread/read') return { thread: { ...thread, path: archived ? '/archived_sessions/chat.jsonl' : '/sessions/chat.jsonl' } };
+      if (method === 'thread/resume') return { thread };
+      if (method === 'thread/revert') return { thread };
+      if (method === 'account/rateLimits/read') return { rateLimitResetCredits: { availableCount: 1, credits: [
+        { id: 'valid', status: 'available' }, { id: 'expired', status: 'available', expiresAt: 1 }
+      ] } };
+      if (method === 'account/rateLimitResetCredit/consume') return { outcome: 'reset' };
       if (method === 'turn/start') {
         const turn = { id: randomUUID(), status: 'completed', items: [] };
         turns.push(turn);
@@ -50,8 +61,8 @@ async function fixture(t, dispatchSchedules = false) {
     await companion?.close();
     companion = null;
   };
-  const restart = async () => {
-    companion = createCompanion(config, makeConnection, message => assert.fail(message));
+  const restart = async (log = message => assert.fail(message)) => {
+    companion = createCompanion(config, makeConnection, log);
     await companion.start();
   };
   t.after(async () => {
@@ -107,7 +118,8 @@ test('mobile clients use the desktop profile for chat, pins, and shortcut revisi
   const unpinned = await second.rpc('metadata');
   assert.deepEqual(unpinned.pins, []);
   assert.deepEqual(unpinned.preferences.messagePins[hello.machine], {});
-  const shortcuts = [{ id: 'test', label: 'Tests', prompt: 'Run tests', mode: 'fill' }, { id: 'review', label: 'Review', prompt: 'Review this' }];
+  const shortcuts = [{ id: 'test', label: 'Tests', prompt: 'Run tests', mode: 'fill',
+    workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50 } }, { id: 'review', label: 'Review', prompt: 'Review this' }];
   const preferences = await first.rpc('savePreferences', { patch: { shortcuts }, base: 0 });
   assert.ok(preferences.shortcutRevision > 0);
   assert.deepEqual((await second.rpc('metadata')).preferences.shortcuts, shortcuts);
@@ -123,6 +135,474 @@ test('mobile clients use the desktop profile for chat, pins, and shortcut revisi
   assert.equal((await next)[0].id, 'answer-id');
   await first.rpc('respond', { id: 'answer-id', result: { answers: {} } });
   assert.equal(f.connections[1].answer.id, 'answer-id');
+});
+
+test('Android clones, archives and restores on the shared agent, respecting active turns and edit locks', async t => {
+  const f = await fixture(t), phone = await f.connect(), other = await f.connect();
+  const { agents } = await phone.rpc('initialize', { protocol: 1 });
+  await other.rpc('initialize', { protocol: 1 });
+  for (const method of ['thread/fork', 'thread/archive', 'thread/unarchive']) assert.ok(agents[0].methods.includes(method));
+  const threadId = f.thread.id;
+  const rpc = (method, params = { threadId }) => phone.rpc('rpc', { method, params });
+  const clone = await rpc('thread/fork', { threadId, approvalPolicy: 'on-request', sandbox: 'read-only', path: '/elsewhere' });
+  assert.equal(clone.thread.id, 'copy');
+  assert.deepEqual(f.calls.at(-1)[1], { threadId, approvalPolicy: 'on-request', sandbox: 'read-only', serviceTier: null, excludeTurns: true, deferGoalContinuation: true });
+  await phone.rpc('setPin', { threadId, pinned: true });
+  const token = await other.rpc('editLock', { threadId });
+  await assert.rejects(rpc('thread/archive'), /editing/);
+  await other.rpc('editLock', { threadId, token });
+  f.thread.status.type = 'active';
+  await assert.rejects(rpc('thread/archive'), /active/);
+  assert.deepEqual((await phone.rpc('metadata')).pins, [threadId]);
+  f.thread.status.type = 'idle';
+  await rpc('thread/archive');
+  assert.deepEqual((await phone.rpc('metadata')).pins, []);
+  assert.deepEqual((await rpc('thread/list', {})).data, []);
+  assert.deepEqual((await rpc('thread/list', { archived: true, cursor: 'next' })).data, [f.thread]);
+  assert.deepEqual(f.calls.at(-1)[1], { provider: 'codex', archived: true, cursor: 'next', limit: 100, modelProviders: [] });
+  f.thread.turns = [{ items: [{ text: 'x'.repeat(16 * 1024 * 1024) }] }];
+  assert.deepEqual(await rpc('thread/unarchive'), {});
+  delete f.thread.turns;
+  assert.deepEqual((await rpc('thread/list', {})).data, [f.thread]);
+});
+
+test('Android archive and restore protect shared titles, projects and schedules across desktop connections', async t => {
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id, key = stateKey('thread', machine, threadId);
+  const saved = { id: threadId, name: 'Saved title', preview: 'Original', project: 'shared-project', createdAt: 1, updatedAt: 2, provider: 'codex' };
+  const publish = (value, base = 0) => desktop.request('state-push', {
+    operations: [{ opId: randomUUID(), kind: 'thread', id: threadId, machine, value, base }]
+  }, 'desktop').result[0].current;
+  const original = publish(saved);
+  const schedule = () => desktop.request('create', { id: randomUUID(), hours: 1, message: {
+    machine, thread: f.thread, text: 'Check', images: [], input: [{ type: 'text', text: 'Check' }],
+    mode: 'default', access: { sandbox: 'read-only', approvalPolicy: 'never' }, turnSettings: { threadId }
+  } }, 'desktop').result;
+  const agent = f.connections[1], call = agent.call.bind(agent);
+  let duringArchive;
+  agent.call = async (method, params) => {
+    if (method === 'thread/archive') {
+      try { schedule(); } catch (error) { duringArchive = error; }
+    }
+    return call(method, params);
+  };
+  const rpc = method => phone.rpc('rpc', { method, params: { threadId } });
+  await rpc('thread/archive');
+  assert.match(duringArchive?.message, /archiv/i);
+  const archived = desktop.state.get(key);
+  assert.equal(archived.value, null);
+  assert.deepEqual(archived.archivedThread, saved);
+  assert.equal(publish(saved, original.revision).value, null);
+  assert.throws(schedule, /archiv/i);
+  await rpc('thread/unarchive');
+  assert.deepEqual(desktop.state.get(key).value, saved);
+  assert.equal(schedule().status, 'pending');
+  await assert.rejects(rpc('thread/archive'), /scheduled messages/);
+  assert.deepEqual(desktop.state.get(key).value, saved);
+});
+
+test('mobile archive sync retries failed writes on restart and refresh without replaying native changes', async t => {
+  const f = await fixture(t);
+  let phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id, key = stateKey('thread', machine, threadId);
+  const rpc = method => phone.rpc('rpc', { method, params: { threadId } });
+  const failWrites = () => desktop.db.exec(`CREATE TRIGGER fail_sync BEFORE INSERT ON sync_entries
+    WHEN NEW.kind='thread' BEGIN SELECT RAISE(ABORT,'write interrupted'); END;`);
+  const resumeWrites = () => desktop.db.exec('DROP TRIGGER fail_sync');
+  f.thread.name = 'Saved title';
+  await phone.rpc('setPin', { threadId, pinned: true });
+  failWrites();
+  assert.deepEqual(await rpc('thread/archive'), { syncPending: true });
+  resumeWrites();
+  assert.throws(() => desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+    threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop'), /archive/i);
+  await f.stop();
+  await f.restart();
+  await until(() => desktop.state.get(key)?.value === null, 'Pending archive was not published on startup');
+  phone = await f.connect();
+  await phone.rpc('initialize', { protocol: 1 });
+  assert.equal(desktop.state.get(key).value, null);
+  assert.deepEqual((await phone.rpc('metadata')).pins, []);
+  failWrites();
+  assert.deepEqual(await rpc('thread/unarchive'), { syncPending: true });
+  resumeWrites();
+  assert.equal(desktop.state.get(key).value, null);
+  const refreshed = once(phone.events, 'notification', { signal: AbortSignal.timeout(5000) });
+  await phone.rpc('metadata');
+  assert.equal((await refreshed)[0].method, 'conversations/synced');
+  assert.equal(desktop.state.get(key).value.name, f.thread.name);
+  assert.deepEqual(f.calls.map(([method]) => method).filter(method => method.includes('archive')), ['thread/archive', 'thread/unarchive']);
+  assert.equal(desktop.db.prepare('SELECT count(*) AS count FROM mobile_archive_pending').get().count, 0);
+});
+
+test('a failed restore sync retries after the phone disconnects without a refresh or restart', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id;
+  const rpc = method => phone.rpc('rpc', { method, params: { threadId } });
+  await rpc('thread/archive');
+  desktop.db.exec(`CREATE TRIGGER fail_sync BEFORE INSERT ON sync_entries
+    WHEN NEW.kind='thread' BEGIN SELECT RAISE(ABORT,'write interrupted'); END;`);
+  assert.deepEqual(await rpc('thread/unarchive'), { syncPending: true });
+  phone.socket.destroy();
+  await once(phone.socket, 'close');
+  desktop.db.exec('DROP TRIGGER fail_sync');
+  t.mock.timers.tick(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(desktop.state.get(stateKey('thread', machine, threadId)).value?.id, threadId);
+  assert.equal(desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+    threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop').result.status, 'pending');
+  assert.equal(f.calls.filter(([method]) => method === 'thread/unarchive').length, 1);
+});
+
+test('an unsuccessful native archive never hides or unpins the chat on refresh', async t => {
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const threadId = f.thread.id;
+  await phone.rpc('setPin', { threadId, pinned: true });
+  const agent = f.connections[1], call = agent.call.bind(agent);
+  agent.call = async (method, params) => {
+    if (method === 'thread/archive') throw new Error('Native archive failed');
+    return call(method, params);
+  };
+  await assert.rejects(phone.rpc('rpc', { method: 'thread/archive', params: { threadId } }), /Native archive failed/);
+  const refreshed = once(phone.events, 'notification', { signal: AbortSignal.timeout(5000) });
+  assert.deepEqual((await phone.rpc('metadata')).pins, [threadId]);
+  await refreshed;
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  assert.equal(desktop.state.get(stateKey('thread', machine, threadId)), null);
+  assert.equal(desktop.db.prepare('SELECT count(*) AS count FROM mobile_archive_pending').get().count, 0);
+});
+
+test('a failed Undo preserves an earlier archive and blocks new schedules', async t => {
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id;
+  const rpc = method => phone.rpc('rpc', { method, params: { threadId } });
+  desktop.db.exec(`CREATE TRIGGER fail_sync BEFORE INSERT ON sync_entries
+    WHEN NEW.kind='thread' BEGIN SELECT RAISE(ABORT,'write interrupted'); END;`);
+  assert.deepEqual(await rpc('thread/archive'), { syncPending: true });
+  await assert.rejects(rpc('thread/unarchive'), /write interrupted/);
+  assert.ok(!f.calls.some(([method]) => method === 'thread/unarchive'));
+  desktop.db.exec('DROP TRIGGER fail_sync');
+  const agent = f.connections[1], call = agent.call.bind(agent);
+  agent.call = async (method, params) => {
+    if (method === 'thread/unarchive') throw new Error('Undo failed');
+    return call(method, params);
+  };
+  await assert.rejects(rpc('thread/unarchive'), /Undo failed/);
+  const refreshed = once(phone.events, 'notification', { signal: AbortSignal.timeout(5000) });
+  await phone.rpc('metadata');
+  await refreshed;
+  assert.equal(desktop.state.get(stateKey('thread', machine, threadId)).value, null);
+  assert.throws(() => desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+    threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop'), /archive/i);
+});
+
+test('upgrading a failed v6 Undo reconciles the native archive before allowing schedules', async t => {
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id;
+  await phone.rpc('setPin', { threadId, pinned: true });
+  await f.connections[1].call('thread/archive', { threadId });
+  await f.stop();
+  // v6 replaced the pending archive with an Undo that failed in Codex.
+  desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,0)').run(machine, threadId);
+  await f.restart();
+  const schedule = () => desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+    threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop');
+  assert.throws(schedule, /archive/i);
+  await until(() => desktop.state.get(stateKey('thread', machine, threadId))?.value === null, 'Failed Undo lost the archive');
+  const upgraded = await f.connect();
+  await upgraded.rpc('initialize', { protocol: 1 });
+  assert.deepEqual((await upgraded.rpc('metadata')).pins, []);
+  assert.equal(desktop.state.get(stateKey('thread', machine, threadId)).value, null);
+  assert.equal(desktop.db.prepare('SELECT count(*) AS count FROM mobile_archive_pending').get().count, 0);
+  assert.throws(schedule, /archive/i);
+});
+
+test('a restored conversation accepts desktop schedules after restart without a phone', async t => {
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id, key = stateKey('thread', machine, threadId);
+  await phone.rpc('rpc', { method: 'thread/archive', params: { threadId } });
+  await f.connections[1].call('thread/unarchive', { threadId });
+  await f.stop();
+  desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,0)').run(machine, threadId);
+  await f.restart();
+  const check = await f.connect();
+  await check.rpc('initialize', { protocol: 1, setupCheck: true });
+  check.socket.destroy();
+  await until(() => desktop.state.get(key)?.value?.id === threadId, 'Restore did not sync without a phone');
+  assert.equal(desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+    threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop').result.status, 'pending');
+});
+
+test('archive recovery retries without a phone after a connection error and an expired lease', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = await fixture(t), { machine } = f.config, threadId = f.thread.id;
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  await f.stop();
+  desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,0)').run(machine, threadId);
+  desktop.request('edit-lock', { machine, threadId, archive: true }, 'old-process');
+  t.mock.method(f.connections[0].constructor.prototype, 'connect', async () => { throw new Error('offline'); }, { times: 1 });
+  await f.restart(message => assert.match(message, /retry/));
+  for (let i = 0; i < 12; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(15000);
+  }
+  assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, 1);
+  assert.equal(desktop.db.prepare('SELECT count(*) AS count FROM mobile_archive_pending').get().count, 0);
+  assert.equal(desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+    threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop').result.status, 'pending');
+});
+
+test('a new restore gets its first retry while an unrelated archive is backing off', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = await fixture(t), { machine } = f.config, threadId = f.thread.id;
+  await f.stop();
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,1)').run(machine, 'unavailable');
+  const agent = f.connections[0].constructor.prototype, call = agent.call;
+  let failedReads = 0;
+  t.mock.method(agent, 'call', async function(method, params) {
+    if (params.threadId === 'unavailable') { failedReads++; throw new Error('timeout'); }
+    return call.call(this, method, params);
+  });
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await f.restart(message => assert.match(message, /retry/));
+  for (const ms of [0, 5000, 10000, 20000, 40000]) await advance(ms);
+  assert.equal(failedReads, 5);
+  const phone = await f.connect();
+  await phone.rpc('initialize', { protocol: 1 });
+  const rpc = method => phone.rpc('rpc', { method, params: { threadId } });
+  await rpc('thread/archive');
+  desktop.db.exec(`CREATE TRIGGER fail_sync BEFORE INSERT ON sync_entries
+    WHEN NEW.kind='thread' BEGIN SELECT RAISE(ABORT,'write interrupted'); END;`);
+  assert.deepEqual(await rpc('thread/unarchive'), { syncPending: true });
+  desktop.db.exec('DROP TRIGGER fail_sync');
+  await advance(5000);
+  assert.equal(desktop.state.get(stateKey('thread', machine, threadId)).value?.id, threadId);
+  assert.equal(failedReads, 5);
+  await advance(55000);
+  assert.equal(failedReads, 6);
+});
+
+for (const simultaneous of [false, true]) test(simultaneous
+  ? 'a fresh restore takes priority when eight older retries are due at the same time'
+  : 'a new restore retries while eight unrelated archive reads are timing out', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = await fixture(t), { machine } = f.config, threadId = f.thread.id;
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  await f.stop();
+  const insert = desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,1)');
+  for (let i = 0; i < 8; i++) insert.run(machine, 'aa' + i);
+  const agent = f.connections[0].constructor.prototype, call = agent.call;
+  const release = Promise.withResolvers(), reads = [];
+  let slow = !simultaneous, running = 0, peak = 0;
+  t.mock.method(agent, 'call', async function(method, params, timeout) {
+    if (method !== 'thread/read' || !timeout) return call.call(this, method, params);
+    if (!slow) throw new Error('offline');
+    reads.push(params.threadId);
+    peak = Math.max(peak, ++running);
+    try {
+      if (params.threadId === threadId) return await call.call(this, method, params);
+      await Promise.race([release.promise, new Promise(resolve => setTimeout(resolve, timeout))]);
+      throw new Error('timeout');
+    } finally { running--; }
+  });
+  await f.restart(message => assert.match(message, /retry/));
+  try {
+    const phone = await f.connect();
+    await phone.rpc('initialize', { protocol: 1 });
+    const rpc = method => phone.rpc('rpc', { method, params: { threadId } });
+    await rpc('thread/archive');
+    desktop.db.exec(`CREATE TRIGGER fail_sync BEFORE INSERT ON sync_entries
+      WHEN NEW.kind='thread' BEGIN SELECT RAISE(ABORT,'write interrupted'); END;`);
+    assert.deepEqual(await rpc('thread/unarchive'), { syncPending: true });
+    desktop.db.exec('DROP TRIGGER fail_sync');
+    slow = true;
+    t.mock.timers.tick(5000);
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(desktop.state.get(stateKey('thread', machine, threadId)).value?.id, threadId);
+    assert.equal(peak, 2);
+    assert.equal(reads.indexOf(threadId), simultaneous ? 0 : 2);
+    assert.equal(new Set(reads).size, reads.length);
+    assert.equal(desktop.request('import', { task: { id: randomUUID(), status: 'pending', machine,
+      threadId, cwd: f.thread.cwd, prompt: 'Check', runAt: new Date(Date.now() + 60000).toISOString() } }, 'desktop').result.status, 'pending');
+  } finally { release.resolve(); }
+});
+
+test('a disconnected archive worker leaves the next restore for the healthy worker', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = await fixture(t), { machine } = f.config;
+  await f.stop();
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const insert = desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,0)');
+  for (const id of ['a', 'b', 'c']) insert.run(machine, id);
+  const reads = [];
+  t.mock.method(f.connections[0].constructor.prototype, 'call', async function(method, { threadId }) {
+    reads.push(threadId);
+    if (reads.length === 1) { this.disconnect(); throw new Error('connection lost'); }
+    return { thread: { ...f.thread, id: threadId, archived: false } };
+  });
+  await f.restart(message => assert.match(message, /retry/));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const pending = desktop.db.prepare('SELECT id FROM mobile_archive_pending');
+  assert.deepEqual(pending.all().map(row => row.id), [reads[0]]);
+  t.mock.timers.tick(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.all().length, 0);
+  assert.deepEqual(reads.slice(3), [reads[0]]);
+});
+
+test('archive recovery sends the first update immediately and batches the rest across async reads', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const insert = desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,1)');
+  for (let i = 0; i < 20; i++) insert.run(machine, 'chat' + i);
+  let reads = 0;
+  const events = [], lastRead = Promise.withResolvers();
+  phone.events.on('notification', event => events.push(event.method));
+  f.connections.at(-1).call = async (method, { threadId }) => {
+    await new Promise(resolve => setImmediate(resolve));
+    if (++reads === 20) lastRead.resolve();
+    return { thread: { ...f.thread, id: threadId, archived: true } };
+  };
+  await phone.rpc('metadata');
+  await lastRead.promise;
+  await phone.rpc('metadata');
+  assert.equal(desktop.db.prepare('SELECT count(*) n FROM mobile_archive_pending').get().n, 0);
+  assert.deepEqual(events, ['conversations/synced']);
+  t.mock.timers.tick(500);
+  await phone.rpc('metadata');
+  assert.deepEqual(events, ['conversations/synced', 'conversations/synced']);
+});
+
+test('phones share startup archive checks and receive updates before failed reads retry', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = await fixture(t);
+  await f.stop();
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const insert = desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,1)');
+  for (let i = 0; i < 9; i++) insert.run(f.config.machine, 'chat' + i);
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), reads = [];
+  const slowReads = Promise.withResolvers();
+  let available = false;
+  t.mock.method(f.connections[0].constructor.prototype, 'call', async (method, { threadId }) => {
+    reads.push(threadId);
+    started.resolve();
+    await release.promise;
+    if (!available && threadId !== 'chat0') {
+      await slowReads.promise;
+      throw new Error('timeout');
+    }
+    return { thread: { ...f.thread, id: threadId, archived: true } };
+  });
+  await f.restart(message => assert.match(message, /retry/));
+  await started.promise;
+  const phones = await Promise.all([f.connect(), f.connect()]);
+  const updates = () => Promise.all(phones.map(phone => once(phone.events, 'notification', { signal: AbortSignal.timeout(2000) })));
+  const first = updates();
+  try {
+    await Promise.all(phones.map(phone => phone.rpc('initialize', { protocol: 1 })));
+  } finally { release.resolve(); }
+  try {
+    for (const [event] of await first) assert.equal(event.method, 'conversations/synced');
+    assert.deepEqual([...reads].sort(), ['chat0', 'chat1', 'chat2']);
+  } finally { slowReads.resolve(); }
+  await Promise.all(phones.map(phone => phone.rpc('metadata')));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 9);
+  available = true;
+  const retry = updates();
+  t.mock.timers.tick(5000);
+  for (const [event] of await retry) assert.equal(event.method, 'conversations/synced');
+  assert.equal(reads.length, 17);
+  assert.equal(reads.filter(id => id === 'chat0').length, 1);
+});
+
+test('failed mobile unlock stops renewal so another device can acquire the expired lease', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  const threadId = f.thread.id;
+  const token = await phone.rpc('editLock', { threadId });
+  desktop.db.exec("CREATE TRIGGER fail_unlock BEFORE DELETE ON leases BEGIN SELECT RAISE(ABORT,'unlock failed'); END;");
+  await assert.rejects(phone.rpc('editLock', { threadId, token }), /unlock failed/);
+  desktop.db.exec('DROP TRIGGER fail_unlock');
+  for (let i = 0; i < 3; i++) t.mock.timers.tick(20000);
+  assert.ok(desktop.request('edit-lock', { machine, threadId }, 'desktop').result.token);
+});
+
+test('slow archive recovery never blocks setup, connection or metadata', { timeout: 5000 }, async t => {
+  const f = await fixture(t), setup = await f.connect();
+  const desktop = new SharedScheduleDatabase(f.config.database);
+  t.after(() => desktop.close());
+  desktop.db.prepare('INSERT INTO mobile_archive_pending VALUES(?,?,?)').run(f.config.machine, f.thread.id, 1);
+  await setup.rpc('initialize', { protocol: 1, setupCheck: true });
+  assert.equal(f.calls.length, 0);
+  const phone = await f.connect(), agent = f.connections.at(-1), call = agent.call.bind(agent);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  agent.call = async (method, params) => {
+    if (method === 'thread/read') { started.resolve(); await release.promise; }
+    return call(method, params);
+  };
+  const refreshed = once(phone.events, 'notification', { signal: AbortSignal.timeout(5000) });
+  try {
+    await phone.rpc('initialize', { protocol: 1 });
+    await started.promise;
+    assert.deepEqual((await phone.rpc('metadata')).pins, []);
+  } finally { release.resolve(); }
+  assert.equal((await refreshed)[0].method, 'conversations/synced');
+  assert.equal(f.calls.length, 1);
+});
+
+test('mobile shortcut saves preserve explicit limits near the sync size cap', async t => {
+  const client = await (await fixture(t)).connect();
+  await client.rpc('initialize', { protocol: 1 });
+  const shortcuts = Array.from({ length: 10 }, (_, i) => ({ id: String(i), label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: Array(5).fill('x'.repeat(20000)), maxIterations: 50 } }));
+  const saved = await client.rpc('savePreferences', { patch: { shortcuts }, base: 0 });
+  shortcuts[0].workflow.maxIterations = 10;
+  for (const flow of shortcuts.slice(1)) flow.prompt += 'x'.repeat(Math.min(19000, 1048576 - 150 - Buffer.byteLength(JSON.stringify(shortcuts))));
+  const result = await client.rpc('savePreferences', { patch: { shortcuts }, base: saved.shortcutRevision });
+  assert.deepEqual(result.shortcuts.map(item => item.workflow.maxIterations), shortcuts.map(item => item.workflow.maxIterations));
 });
 
 test('a lost schedule runner can recover its identity and review an unconfirmed delivery on Android', { timeout: 10000 }, async t => {
@@ -180,6 +660,7 @@ test('shared mobile schedules are idempotent and delivered once by the server wi
   await assert.rejects(phone.rpc('scheduleCreate', { ...argumentsForCreate, hours: -1 }), error => error.requestNotSent === true);
   assert.equal((await phone.rpc('scheduleCreate', argumentsForCreate)).id, id);
   assert.equal((await phone.rpc('scheduleCreate', argumentsForCreate)).id, id);
+  await assert.rejects(phone.rpc('rpc', { method: 'thread/archive', params: { threadId: f.thread.id } }), /scheduled messages/);
   const retryId = randomUUID();
   assert.equal((await phone.rpc('scheduleCreate', { ...argumentsForCreate, id: retryId })).id, id);
   await assert.rejects(phone.rpc('scheduleCreate', {
@@ -240,15 +721,65 @@ test('excess concurrent requests can retry on the same socket', { timeout: 10000
 });
 
 function mobileBridge(sent, storage = new Map()) {
+  const errors = [];
   const bridge = { postMessage: line => sent.push(JSON.parse(line)) };
   const window = { remoteAndroid: bridge, remoteCodexMobile: true };
-  require('node:vm').runInNewContext(fs.readFileSync(require.resolve('../android/web/android.js'), 'utf8'), {
-    window, TextEncoder, crypto: require('node:crypto').webcrypto,
+  const scripts = ['../workflow-rules.js', '../openrouter.js', '../shortcut-files.js', '../android/web/android.js'];
+  require('node:vm').runInNewContext(scripts.map(name => fs.readFileSync(require.resolve(name), 'utf8')).join('\n'), {
+    AbortController, AbortSignal, structuredClone,
+    window, showError: error => errors.push(error.message), TextEncoder, crypto: require('node:crypto').webcrypto,
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     document: { body: { classList: { toggle() {} } } }, setTimeout, clearTimeout, addEventListener() {}
   });
-  return { bridge, window };
+  return { bridge, window, errors };
 }
+
+test('Android retains local theme and sound settings and keeps SSH alive only for runnable workflows', async () => {
+  const sent = [], storage = new Map(), { bridge, errors, window: { agent } } = mobileBridge(sent, storage);
+  await agent.savePreferences({ theme: 'nord', completionSound: false, completionVolume: 22 });
+  const saved = await mobileBridge([], storage).window.agent.preferences();
+  assert.equal(saved.theme, 'nord');
+  assert.equal(saved.completionSound, false);
+  assert.equal(saved.completionVolume, 22);
+  const reply = async (method, result, error) => {
+    await new Promise(resolve => setImmediate(resolve));
+    const call = sent.shift();
+    assert.equal(call?.method, method);
+    bridge.onmessage({ data: JSON.stringify({ id: call.id, result, error }) });
+    return call.params;
+  };
+  const settings = agent.settings();
+  await reply('app/settings', { configured: true });
+  await settings;
+  const connect = agent.connect();
+  await reply('app/connect', true);
+  const machine = 'access:fixture';
+  await reply('initialize', { machine });
+  await connect;
+  const queue = { machine, messages: [{ workflowShortcut: {} }] };
+  agent.workflowActivity(0, [{ ...queue, paused: true }, { ...queue, machine: 'other' }, { machine, messages: [{}] }]);
+  assert.equal(sent.length, 0);
+  agent.workflowActivity(0, [queue]);
+  assert.equal((await reply('app/workflow', null, 'Cannot start service')).active, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, ['Cannot start service']);
+  agent.workflowActivity(0, [queue]);
+  assert.equal((await reply('app/workflow')).active, true);
+  agent.workflowActivity(2, []);
+  agent.workflowActivity(1, []);
+  queue.messages = [{ text: 'Last follow-up' }];
+  agent.workflowFinished(true, queue);
+  assert.equal((await reply('app/workflowFinished')).completed, true);
+  agent.workflowActivity(0, [queue]);
+  assert.equal(sent.length, 0);
+  queue.messages = [];
+  agent.workflowActivity(0, [queue]);
+  assert.equal((await reply('app/workflow')).active, false);
+  agent.workflowActivity(1, []);
+  assert.equal((await reply('app/workflow')).active, true);
+  bridge.onmessage({ data: JSON.stringify({ notification: { method: 'connection/closed', params: { message: 'Disconnected' } } }) });
+  assert.equal((await reply('app/workflow')).active, false);
+});
 
 test('Android retries a changed schedule snapshot and preserves the view if the retry also changes', async () => {
   const sent = [];
@@ -412,6 +943,40 @@ test('Android drains a burst in order and abandons unsent requests on disconnect
 });
 
 
+test('Android waits for a free request slot when resending a reverted edit', async () => {
+  const sent = [];
+  const { bridge, window: { agent } } = mobileBridge(sent);
+  const reply = request => bridge.onmessage({ data: JSON.stringify({ id: request.id, result: 'ok' }) });
+  const reads = Array.from({ length: 12 }, () => agent.rpc('thread/read', {}));
+  const params = { threadId: 'chat', input: [{ type: 'text', text: 'edited' }] };
+  await assert.rejects(agent.rpc('turn/start', params), error => error.queueRequired);
+  const edit = agent.rpc('turn/start', params, { editToken: 'lease' });
+  assert.equal(sent.length, reads.length);
+  reply(sent[0]);
+  await reads[0];
+  assert.equal(sent.length, reads.length + 1);
+  assert.deepEqual(sent.at(-1).params, { method: 'turn/start', params, editToken: 'lease' });
+  sent.slice(1).forEach(reply);
+  await Promise.all(reads);
+  assert.equal(await edit, 'ok');
+});
+
+test('Android stores queued images once and restores previews across restarts and legacy queues', async () => {
+  const storage = new Map();
+  const images = ['A', 'B'].map(name => ({ name, size: 300 * 1024, url: 'data:image/jpeg;base64,' + name.repeat(409600) }));
+  const input = [{ type: 'text', text: 'Check' }, ...images.map(({ url }) => ({ type: 'image', url }))];
+  const queue = { key: 'mobile:chat', messages: [{ images, input }, { images: [], input }, { images, input: [] }] };
+  const agent = mobileBridge([], storage).window.agent;
+  await agent.saveQueue(queue);
+  const saved = JSON.parse(storage.get('android-queues'))[queue.key];
+  assert.ok(JSON.stringify(saved.messages[0]).length < 830000);
+  assert.ok(images[0].url);
+  const restored = await mobileBridge([], storage).window.agent.queues();
+  assert.deepEqual(JSON.parse(JSON.stringify(restored)), [queue]);
+  storage.set('android-queues', JSON.stringify({ [queue.key]: queue }));
+  assert.deepEqual(JSON.parse(JSON.stringify(await agent.queues())), [queue]);
+});
+
 test('pausing one queued Android send cancels it until it reaches the bridge', async () => {
   const sent = [];
   const { bridge, window } = mobileBridge(sent);
@@ -457,6 +1022,11 @@ test('Android validates the serialized UTF-8 byte limit before queuing a request
   }
 });
 
+async function until(ready, description) {
+  for (let i = 0; !ready() && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(ready(), description);
+}
+
 test('Android schedules retain compact retry IDs and skip oversized requests', { timeout: 3000 }, async () => {
   const journal = 'android-schedule-requests';
   const machine = 'test-server';
@@ -465,10 +1035,6 @@ test('Android schedules retain compact retry IDs and skip oversized requests', {
   const storage = new Map([[journal, JSON.stringify([{ key: legacyKey, id: 'previous-id' }])]]);
   const sent = [];
   const { bridge, window } = mobileBridge(sent, storage);
-  const until = async (ready, description) => {
-    for (let i = 0; !ready() && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 5));
-    assert.ok(ready(), description);
-  };
   const takeRequest = async method => {
     await until(() => sent.length, 'Expected bridge request ' + method);
     const call = sent.shift();
@@ -633,4 +1199,194 @@ test('Android retry after acknowledgement and restart uses the queued draft iden
     await reopened.agent.saveQueue({ ...queue, messages: [] });
     assert.equal(JSON.parse(storage.get(journal) || '[]').length, 0);
   }
+});
+
+test('mobile notes and finished markers are shared and stale note edits fail', async t => {
+  const f = await fixture(t), phone = await f.connect(), other = await f.connect();
+  const { machine, sharedMarkers } = await phone.rpc('initialize', { protocol: 1 });
+  assert.equal(sharedMarkers, true);
+  await other.rpc('initialize', { protocol: 1 });
+  const target = { machine, threadId: f.thread.id };
+  const note = (expected, text) => phone.rpc('savePreferences', { patch: { conversationNote: { ...target, expected, text } } });
+  const finish = finished => phone.rpc('savePreferences', { patch: { finishedThread: { ...target, finished } } });
+  await note('', '  Follow up  ');
+  await finish(true);
+  const saved = (await other.rpc('metadata')).preferences;
+  assert.deepEqual(saved.conversationNotes[machine], { chat: 'Follow up' });
+  assert.deepEqual(saved.finishedThreads[machine], ['chat']);
+  await assert.rejects(note('', 'Stale'), /changed/);
+  await note('Follow up', '');
+  await finish(false);
+  const cleared = (await other.rpc('metadata')).preferences;
+  assert.deepEqual(cleared.conversationNotes[machine], {});
+  assert.deepEqual(cleared.finishedThreads[machine], []);
+});
+
+test('Android seeds legacy phone markers once, preserving shared edits and deletions', async t => {
+  const f = await fixture(t), phone = await f.connect(), other = await f.connect();
+  const { machine } = await other.rpc('initialize', { protocol: 1 });
+  const save = patch => other.rpc('savePreferences', { patch });
+  await save({ conversationNote: { machine, threadId: 'changed', text: 'Desktop', expected: '' } });
+  await save({ finishedThread: { machine, threadId: 'cleared', finished: false } });
+  const storage = new Map([['android-preferences', JSON.stringify({
+    conversationNotes: { [machine]: { chat: 'Phone', changed: 'Old', blank: '' }, elsewhere: { other: 'Private' } },
+    finishedThreads: { [machine]: ['cleared', 'chat'] }
+  })]]);
+  const { bridge, window: { agent } } = mobileBridge([], storage);
+  let seeds = 0;
+  bridge.postMessage = async line => {
+    const { id, method, params } = JSON.parse(line);
+    if (method === 'seedMarkers') seeds++;
+    const result = method === 'app/settings' ? { configured: true } : method === 'app/connect' ? true : await phone.rpc(method, params);
+    bridge.onmessage({ data: JSON.stringify({ id, result }) });
+  };
+  await agent.settings();
+  await agent.connect();
+  await Promise.all([agent.preferences(), agent.pins()]);
+  await agent.preferences();
+  assert.equal(seeds, 1);
+  const saved = (await other.rpc('metadata')).preferences;
+  assert.deepEqual(saved.conversationNotes[machine], { chat: 'Phone', changed: 'Desktop' });
+  assert.deepEqual(saved.finishedThreads[machine], ['chat']);
+  await assert.rejects(phone.rpc('seedMarkers', { machine, markers: [{ kind: 'pin', id: 'chat', value: true }] }), /Invalid mobile marker/);
+});
+
+test('mobile edit uses the same live lease to revert and resend, including across competing devices', async t => {
+  const f = await fixture(t), phone = await f.connect(), other = await f.connect();
+  const hello = await phone.rpc('initialize', { protocol: 1 });
+  await other.rpc('initialize', { protocol: 1 });
+  assert.ok(hello.agents[0].methods.includes('thread/revert'));
+  const threadId = f.thread.id;
+  const editToken = await phone.rpc('editLock', { threadId });
+  const revert = { method: 'thread/revert', params: { threadId, beforeTurnId: 'old' }, editToken };
+  const send = { method: 'turn/start', params: { threadId, input: [{ type: 'text', text: 'Updated' }] } };
+  await assert.rejects(other.rpc('rpc', revert), /editor/);
+  await assert.rejects(phone.rpc('rpc', { ...revert, editToken: undefined }), /editor/);
+  await phone.rpc('rpc', revert);
+  await assert.rejects(other.rpc('rpc', send), /editing/);
+  await phone.rpc('rpc', { ...send, editToken });
+  await phone.rpc('editLock', { threadId, token: editToken });
+  await assert.rejects(phone.rpc('rpc', revert), /editor/);
+  assert.equal(f.turns.length, 1);
+});
+
+test('mobile resets require confirmation and refresh the available credits before consuming one', async t => {
+  const f = await fixture(t), phone = await f.connect();
+  const { machine } = await phone.rpc('initialize', { protocol: 1 });
+  await assert.rejects(phone.rpc('rpc', { method: 'account/rateLimitResetCredit/consume', params: {} }), /Unsupported/);
+  await assert.rejects(phone.rpc('usageReset', { machine, creditId: 'valid' }), /Confirm/);
+  assert.equal(await phone.rpc('usageReset', { machine, creditId: 'expired', confirmed: true }), 'noCredit');
+  assert.equal(await phone.rpc('usageReset', { machine, creditId: 'valid', confirmed: true }), 'reset');
+  assert.deepEqual(f.calls.map(([method]) => method), ['account/rateLimits/read', 'account/rateLimits/read', 'account/rateLimitResetCredit/consume']);
+  assert.equal(f.calls.at(-1)[1].creditId, 'valid');
+  assert.ok(f.calls.at(-1)[1].idempotencyKey);
+});
+
+test('Android uses native OpenRouter, preserves renames, supports workflows, shortcuts, images and reset cancellation', async () => {
+  const sent = [], { bridge, window } = mobileBridge(sent), agent = window.agent;
+  const reply = async (method, result) => {
+    await until(() => sent.length, 'Expected bridge request ' + method);
+    const call = sent.shift();
+    assert.equal(call?.method, method);
+    bridge.onmessage({ data: JSON.stringify({ id: call.id, result }) });
+    return call.params;
+  };
+  assert.equal(agent.title, undefined);
+  const settings = agent.settings();
+  await reply('app/settings', { configured: true, router: true });
+  await settings;
+  const connected = agent.connect(), machine = 'access:fixture';
+  await reply('app/connect', true);
+  await reply('initialize', { machine, usageReset: true, recurringSchedules: true });
+  await connected;
+  const sendNow = agent.sendScheduledTaskNow('series', 0);
+  assert.deepEqual(await reply('scheduleRunNow', null), { id: 'series', expectedRun: 0 });
+  await sendNow;
+  const edit = agent.rpc('thread/edit', {}, { editToken: 'lease' });
+  bridge.onmessage({ data: JSON.stringify({ id: sent.shift().id, error: 'ZCode disconnected.' }) });
+  await assert.rejects(edit, { sendUnconfirmed: true });
+  const result = content => ({ status: 200, data: { choices: [{ message: { content } }] } });
+  for (const manual of [false, true]) {
+    const title = agent.title('chat', 'Explain the crash');
+    assert.equal((await reply('rpc', { thread: {} })).method, 'thread/read');
+    const request = await reply('app/router', result('Investigate app crash'));
+    assert.deepEqual(Object.keys(request), ['body']);
+    assert.equal(JSON.parse(request.body).messages.at(-1).content, 'Explain the crash');
+    await reply('app/router', result('SAME'));
+    await reply('rpc', { thread: manual ? { name: 'Manual' } : {} });
+    if (!manual) assert.equal((await reply('rpc', {})).params.name, 'Investigate app crash');
+    assert.equal(await title, manual ? 'Manual' : 'Investigate app crash');
+  }
+  const verdict = agent.workflowVerdict('Clean review', 'A bug', { prompt: 'Check' }, 'test');
+  await reply('app/router', result('CONTINUE'));
+  assert.equal(await verdict, 'CONTINUE');
+  const cancelled = agent.workflowVerdict('Clean review', 'Another bug', { prompt: 'Check' }, 'stop');
+  const pending = sent.shift();
+  assert.equal(pending.method, 'app/router');
+  agent.cancelWorkflowCheck('stop');
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual((await reply('app/cancelRouter', null)), { id: pending.id });
+  bridge.onmessage({ data: JSON.stringify({ id: pending.id, result: result('CONTINUE') }) });
+  assert.equal(sent.length, 0);
+  const flow = { id: 'flow', label: 'Review', prompt: 'Review changes', mode: 'fill', workflow: { steps: ['Fix'], maxIterations: 50, condition: 'Clean' } };
+  const save = agent.exportShortcuts([flow]);
+  const file = (await reply('app/export', true)).text;
+  assert.equal(await save, true);
+  const load = agent.importShortcuts([]);
+  await reply('app/import', file);
+  const imported = await load;
+  assert.equal(imported[0].workflow.maxIterations, 50);
+  assert.notEqual(imported[0].id, flow.id);
+  const duplicate = agent.importShortcuts([flow]);
+  await reply('app/import', file);
+  assert.equal((await duplicate).length, 0);
+  window.confirm = () => false;
+  assert.equal(await agent.useUsageReset({ machine, creditId: 'valid', provider: 'codex' }), 'cancelled');
+  assert.equal(sent.length, 0);
+  window.confirm = text => text.includes('ZCode');
+  const reset = agent.useUsageReset({ machine, provider: 'zcode', model: 'agent:zcode:model:z', creditId: 'card' });
+  assert.deepEqual(await reply('usageReset', 'reset'), { machine, provider: 'zcode', model: 'agent:zcode:model:z', creditId: 'card', confirmed: true });
+  assert.equal(await reset, 'reset');
+  const pick = agent.pickImage();
+  await reply('app/image', { name: 'Photo.jpg', size: 2, url: 'data:image/jpeg;base64,YWI=' });
+  const image = await pick;
+  const message = { thread: { id: 'chat' }, images: [image], input: [{ type: 'image', url: image.url }], repeatHours: 24 };
+  const schedule = agent.scheduleMessage(message, 1);
+  const { message: wire } = await reply('scheduleCreate', { id: 'saved' });
+  assert.equal(wire.images[0].url, undefined);
+  assert.equal(wire.input[0].url, image.url);
+  assert.equal(wire.repeatHours, 24);
+  await schedule;
+});
+
+test('Android recurring Send now keeps the next run and attached image after editing', { timeout: 10000 }, async t => {
+  const f = await fixture(t, true);
+  const phone = await f.connect();
+  const { machine, recurringSchedules } = await phone.rpc('initialize', { protocol: 1 });
+  assert.equal(recurringSchedules, true);
+  const id = randomUUID(), threadId = f.thread.id, url = 'data:image/jpeg;base64,YWI=';
+  const message = {
+    draftId: id, machine, thread: f.thread, text: 'Review', repeatHours: 24,
+    images: [{ name: 'Photo.jpg', size: 2 }], input: [{ type: 'text', text: 'Review' }, { type: 'image', url }],
+    mode: 'default', access: { sandbox: 'read-only', approvalPolicy: 'never' },
+    turnSettings: { threadId, cwd: f.thread.cwd, approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } }
+  };
+  const task = await phone.rpc('scheduleCreate', { id, message, hours: 1 });
+  assert.equal(task.repeatHours, 24);
+  const token = await phone.rpc('editLock', { threadId });
+  await phone.rpc('scheduleEdit', { id, token, patch: { text: 'Recheck', runAt: task.runAt, repeatHours: 12 } });
+  await phone.rpc('editLock', { threadId, token });
+  await phone.rpc('scheduleRunNow', { id, expectedRun: 0 });
+  await f.companion.tick();
+  await f.companion.tick();
+  assert.equal(f.turns.length, 1);
+  const input = f.calls.find(([method]) => method === 'turn/start')[1].input;
+  assert.equal(input[0].text, 'Recheck');
+  assert.equal(input[1].url, url);
+  const [next] = await phone.rpc('schedules');
+  assert.equal(next.status, 'pending');
+  assert.equal(next.repeatHours, 12);
+  assert.equal(next.completedRuns, 1);
+  await assert.rejects(phone.rpc('scheduleRunNow', { id, expectedRun: 0 }), /already sent/);
+  assert.equal((await phone.rpc('schedules'))[0].runAt, next.runAt);
 });

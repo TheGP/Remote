@@ -1060,7 +1060,9 @@ class ClaudeCodeConnection extends EventEmitter {
     const id = randomUUID(), question = request.tool_name === 'AskUserQuestion' && Array.isArray(request.input?.questions);
     this.requests.set(id, { run, request, nativeId: event.request_id, question });
     const params = { threadId: run.record.id, turnId: run.turn.id, itemId: request.tool_use_id, reason: request.tool_name };
-    if (question) params.questions = request.input.questions.map((entry, index) => ({ id: String(index), question: entry.question, options: entry.options || [] }));
+    if (question) params.questions = request.input.questions.map((entry, index) => ({
+      id: String(index), question: entry.question, options: entry.options || [], multiSelect: entry.multiSelect === true
+    }));
     else params.command = request.tool_name + '\n' + (request.tool_name === 'Bash' ? request.input?.command || '' : JSON.stringify(request.input || {}, null, 2));
     this.notify(question ? 'item/tool/requestUserInput' : 'item/commandExecution/requestApproval', params, id);
   }

@@ -1577,6 +1577,306 @@ test('project path histories and file mappings stay isolated between local and S
   assert.equal(mapping.root, a.root); assert.ok(mapping.roots.includes(b.root)); assert.equal(mapping.roots.includes(remoteRoot), false);
 });
 
+async function pendingShortcutReduction(t, size, { firstSyncPending = false, initialWorkflows = [{ maxIterations: 50 }] } = {}) {
+  const { saveShortcuts } = require('../shortcut-mcp.cjs');
+  const { a, b } = fixture(t);
+  const shortcuts = Array.from({ length: 5 }, (_, i) => ({ id: String(i), label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: Array(10).fill('a'.repeat(20000)), maxIterations: 10 } }));
+  const initial = structuredClone(shortcuts);
+  initialWorkflows.forEach((workflow, i) => Object.assign(initial[i].workflow, workflow));
+  saveShortcuts(a.state, { shortcuts: initial }, null);
+  if (firstSyncPending) a.state.sync.state.pending[0].sent = true;
+  else { await a.state.sync.tick(); await b.state.sync.tick(); }
+  for (const item of shortcuts.slice(1)) {
+    item.prompt += 'x'.repeat(Math.min(20000 - item.prompt.length, size - Buffer.byteLength(JSON.stringify(shortcuts))));
+  }
+  const queue = (values, previous) => {
+    saveShortcuts(a.state, { shortcuts: values }, previous);
+    const pending = a.state.sync.state.pending.at(-1);
+    assert.equal(pending.explicitWorkflowLimits, true);
+    delete pending.explicitWorkflowLimits;
+    return pending;
+  };
+  const interruptedSave = () => {
+    const rename = fs.renameSync;
+    const failure = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === a.preferences.file) throw new Error('Rename interrupted');
+      return rename(from, to);
+    });
+    try { return queue(shortcuts, initial); } finally { failure.mock.restore(); }
+  };
+  return { a, b, initial, shortcuts, queue, interruptedSave };
+}
+
+test('upgrading an unflagged full shortcut list preserves the last explicit reduction to ten', async t => {
+  for (const size of [1048480, 1048576]) {
+    const { a, b, initial, shortcuts, queue } = await pendingShortcutReduction(t, size);
+    const pending = queue(shortcuts, initial);
+    if (size === 1048576) pending.error = 'Keep saved shortcuts within 1 MiB for sync.';
+    a.state.sync.savePending();
+    a.restart();
+    await a.state.sync.tick(); await b.state.sync.tick();
+    assert.deepEqual(a.state.sync.queueErrors(), []);
+    assert.equal(a.state.sync.state.pending.length, 0);
+    assert.equal(a.preferences.read().shortcuts[0].workflow.maxIterations, 10);
+    assert.equal(b.preferences.read().shortcuts[0].workflow.maxIterations, 10);
+  }
+});
+
+for (const peerEdit of [false, true]) {
+  test('a lost legacy shortcut receipt ' + (peerEdit ? 'protects a newer peer edit' : 'retries the reduction to ten'), async t => {
+    const { a, b, initial, shortcuts, queue } = await pendingShortcutReduction(t, 1048480);
+    const pending = queue(shortcuts, initial);
+    pending.sent = true;
+    a.state.sync.savePending();
+    const [receipt] = await a.shared.bridge.call('state-push', { operations: [pending] });
+    assert.equal(receipt.current.value[0].workflow.maxIterationsV2, 50);
+    if (peerEdit) {
+      await b.state.sync.tick();
+      const newer = b.preferences.read().shortcuts;
+      newer[0].workflow.maxIterations = 33;
+      b.state.sync.capture('shortcuts', machine, 'shortcuts', newer);
+      await b.state.sync.tick();
+    }
+    a.restart();
+    await a.state.sync.tick(); await a.state.sync.tick(); await b.state.sync.tick();
+    assert.equal(a.state.sync.conflicts().length, peerEdit ? 1 : 0);
+    assert.equal(a.state.sync.state.pending.length, peerEdit ? 1 : 0);
+    assert.equal(a.preferences.read().shortcuts[0].workflow.maxIterations, 10);
+    assert.equal(b.preferences.read().shortcuts[0].workflow.maxIterations, peerEdit ? 33 : 10);
+  });
+}
+
+test('a recovered 1 MiB edit from nine to ten does not inherit extra limit markers', async t => {
+  const { a, b, shortcuts, interruptedSave } = await pendingShortcutReduction(t, 1048576, { initialWorkflows: [{ maxIterations: 9 }] });
+  interruptedSave().error = 'Keep saved shortcuts within 1 MiB for sync.';
+  a.state.sync.savePending();
+  a.restart();
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.deepEqual(a.state.sync.queueErrors(), []);
+  assert.equal(a.state.sync.state.pending.length, 0);
+  assert.deepEqual(b.preferences.read().shortcuts, shortcuts);
+});
+
+test('recovering a legacy edit keeps workflow settings omitted by the old desktop', async t => {
+  const initialWorkflow = { maxIterations: 9, evaluationPrompt: 'Check for warnings', usePreviousReply: false };
+  const { a, b, interruptedSave } = await pendingShortcutReduction(t, 1048480, { initialWorkflows: [initialWorkflow] });
+  interruptedSave();
+  a.state.sync.savePending();
+  a.restart();
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(a.state.sync.state.pending.length, 0);
+  for (const client of [a, b]) {
+    const { workflow } = client.preferences.read().shortcuts[0];
+    assert.equal(workflow.evaluationPrompt, initialWorkflow.evaluationPrompt);
+    assert.equal(workflow.usePreviousReply, false);
+    assert.equal(workflow.maxIterations, 10);
+  }
+});
+
+test('an oversized legacy merge keeps both versions for conflict resolution', async t => {
+  const initialWorkflows = [{ maxIterations: 9, evaluationPrompt: 'Keep this prompt' }];
+  const { a, b, interruptedSave } = await pendingShortcutReduction(t, 1048576, { initialWorkflows });
+  interruptedSave();
+  a.state.sync.savePending();
+  for (let i = 0; i < 2; i++) {
+    a.restart();
+    await a.state.sync.tick(); await b.state.sync.tick();
+    const [conflict] = a.state.sync.conflicts();
+    assert.equal(conflict.local[0].workflow.maxIterations, 10);
+    assert.equal(conflict.remote.value[0].workflow.evaluationPrompt, 'Keep this prompt');
+    assert.equal(b.preferences.read().shortcuts[0].workflow.evaluationPrompt, 'Keep this prompt');
+  }
+});
+
+test('a full legacy edit keeps an unchanged hidden limit through an offline restart and retry', async t => {
+  const initialWorkflows = [{ maxIterations: 50 }, { maxIterations: 9 }];
+  const { a, b, initial, interruptedSave } = await pendingShortcutReduction(t, 1048576, { initialWorkflows });
+  interruptedSave();
+  initial[0].workflow.maxIterations = 10;
+  fs.writeFileSync(a.preferences.file, JSON.stringify({ ...a.preferences.read(), shortcuts: initial }));
+  a.state.sync.savePending();
+  a.restart();
+  const offline = t.mock.method(a.shared, 'online', async () => { throw new Error('Offline'); });
+  await assert.rejects(a.state.sync.tick(), /Offline/);
+  offline.mock.restore();
+  a.restart();
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.deepEqual(a.state.sync.queueErrors(), []);
+  assert.equal(a.state.sync.state.pending.length, 0);
+  for (const client of [a, b]) {
+    const saved = client.preferences.read().shortcuts;
+    assert.equal(saved[0].workflow.maxIterations, 50);
+    assert.equal(saved[1].workflow.maxIterations, 10);
+    assert.equal(Buffer.byteLength(JSON.stringify(saved)), 1048576);
+  }
+});
+
+for (const { scenario, lostReceipt = true, limit, index = 0, peerEdit } of [
+  { scenario: 'a failed push and a prompt edit', lostReceipt: false },
+  { scenario: 'a lost receipt and a prompt edit' },
+  { scenario: 'a lost receipt and another workflow edit', limit: 9, index: 1 },
+  { scenario: 'a lost receipt and a second reduction', limit: 9 },
+  { scenario: 'a lost receipt and an increase', limit: 25 },
+  { scenario: 'a lost receipt and a newer peer edit', limit: 25, peerEdit: true },
+]) {
+  test('a full shortcut list recovers after ' + scenario, async t => {
+    const { a, b, initial, shortcuts, queue } = await pendingShortcutReduction(t, 1048576);
+    let previous = initial;
+    if (lostReceipt) {
+      previous = structuredClone(shortcuts);
+      previous[0].workflow.maxIterations = 50;
+      const { saveShortcuts } = require('../shortcut-mcp.cjs');
+      saveShortcuts(a.state, { shortcuts: previous }, initial);
+      await a.state.sync.tick(); await b.state.sync.tick();
+    }
+    const parent = queue(shortcuts, previous);
+    parent.sent = true;
+    const edited = structuredClone(shortcuts);
+    if (limit) edited[index].workflow.maxIterations = limit;
+    else edited[1].prompt = edited[1].prompt.slice(1);
+    assert.equal(queue(edited, shortcuts).parent, parent.opId);
+    if (lostReceipt) {
+      const [receipt] = await a.shared.bridge.call('state-push', { operations: [parent] });
+      assert.equal(receipt.current.value[0].workflow.maxIterations, 10);
+      if (peerEdit) {
+        await b.state.sync.tick();
+        const newer = b.preferences.read().shortcuts;
+        newer[0].workflow.maxIterations = 33;
+        b.state.sync.capture('shortcuts', machine, 'shortcuts', newer);
+        await b.state.sync.tick();
+      }
+    } else parent.error = 'Keep saved shortcuts within 1 MiB for sync.';
+    a.state.sync.savePending();
+    a.restart();
+    await a.state.sync.tick(); await b.state.sync.tick();
+    if (peerEdit) {
+      assert.equal(a.state.sync.conflicts().length, 1);
+      assert.equal(a.preferences.read().shortcuts[0].workflow.maxIterations, limit);
+      assert.equal(b.preferences.read().shortcuts[0].workflow.maxIterations, 33);
+      return;
+    }
+    assert.equal(a.state.sync.conflicts().length, 0);
+    assert.equal(b.preferences.read().shortcuts[0].workflow.maxIterations, 10);
+    await a.state.sync.tick(); await b.state.sync.tick();
+    assert.equal(a.state.sync.state.pending.length, 0);
+    assert.deepEqual(b.preferences.read().shortcuts, edited);
+  });
+}
+
+test('a temporary preference read failure retries shortcut recovery on the next load', async t => {
+  const { a, b, initial, shortcuts, queue } = await pendingShortcutReduction(t, 1048480);
+  queue(shortcuts, initial);
+  a.state.sync.savePending();
+  a.restart();
+  const failure = t.mock.method(a.preferences, 'readDisk', () => { throw new Error('Read failed'); });
+  assert.throws(() => a.state.sync.load(), /Read failed/);
+  failure.mock.restore();
+  await a.state.sync.tick(); await b.state.sync.tick();
+  assert.equal(a.state.sync.state.pending.length, 0);
+  assert.equal(b.preferences.read().shortcuts[0].workflow.maxIterations, 10);
+});
+
+for (const [choice, scenario] of [['local', 'first sync pending'], ['remote', 'missing key'], ['local', 'existing server copy']]) {
+  test('an interrupted shortcut preference save keeps both versions until choosing ' + choice + ' with ' + scenario, async t => {
+    const { a, b, initial, shortcuts, interruptedSave } = await pendingShortcutReduction(t, 1048480, { firstSyncPending: scenario === 'first sync pending' });
+    const pending = interruptedSave();
+    if (scenario === 'missing key') delete pending.key;
+    a.state.sync.savePending();
+    a.restart();
+    await a.state.sync.tick();
+    assert.equal(a.state.sync.conflicts().length, 1);
+    a.restart();
+    await a.state.sync.tick(); await b.state.sync.tick();
+    const [conflict] = a.state.sync.conflicts();
+    assert.equal(conflict.local[0].workflow.maxIterations, 10);
+    assert.equal(conflict.remote.value[0].workflow.maxIterations, 50);
+    assert.equal(b.preferences.read().shortcuts[0].workflow.maxIterations, 50);
+    await a.state.sync.resolve(conflict.key, choice, conflict.version);
+    await a.state.sync.tick(); await b.state.sync.tick();
+    assert.deepEqual(a.state.sync.conflicts(), []);
+    assert.deepEqual(a.preferences.read().shortcuts, choice === 'local' ? shortcuts : initial);
+    assert.deepEqual(b.preferences.read().shortcuts, a.preferences.read().shortcuts);
+  });
+}
+
+test('a legacy desktop reorder without an explicit ten keeps the higher synced limit', async t => {
+  const { a, b } = fixture(t);
+  const flow = { id: 'review', label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50 } };
+  const simple = { id: 'reply', label: 'Reply', prompt: 'Answer' };
+  a.state.sync.capture('shortcuts', machine, 'shortcuts', [flow, simple]);
+  await a.state.sync.tick(); await b.state.sync.tick();
+  const shortcuts = [simple, { ...flow, workflow: { ...flow.workflow, maxIterations: 10 } }];
+  fs.writeFileSync(b.preferences.file, JSON.stringify({ ...b.preferences.read(), shortcuts }));
+  b.state.sync.capture('shortcuts', machine, 'shortcuts', shortcuts, false, undefined, false, { localShortcutMove: true });
+  b.state.sync.state.pending[0].value = shortcuts;
+  b.state.sync.savePending();
+  b.restart();
+  await b.state.sync.tick(); await a.state.sync.tick();
+  assert.deepEqual(a.preferences.read().shortcuts, [simple, flow]);
+});
+
+test('legacy edits keep the visible limit with or without a restart, while reorders keep the hidden limit', async t => {
+  for (const restart of [false, true]) {
+    const { a, b } = fixture(t);
+    const original = ['steps', 'prompt', 'unchanged'].map(id => ({ id, label: 'Review', prompt: 'Check', mode: 'fill',
+      workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50, evaluationPrompt: 'Check for warnings' } }));
+    a.state.sync.capture('shortcuts', machine, 'shortcuts', original);
+    await a.state.sync.tick(); await b.state.sync.tick();
+    const shortcuts = original.map(item => ({ ...item, workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 10 } })).reverse();
+    shortcuts[1].prompt = 'Review again';
+    shortcuts[2].workflow.steps = ['Different task'];
+    fs.writeFileSync(b.preferences.file, JSON.stringify({ ...b.preferences.read(), shortcuts }));
+    b.state.sync.capture('shortcuts', machine, 'shortcuts', shortcuts, false, undefined, false, { localShortcutMove: true });
+    b.state.sync.state.pending[0].value = shortcuts;
+    b.state.sync.savePending();
+    if (restart) b.restart();
+    await b.state.sync.tick(); await a.state.sync.tick();
+    assert.equal(b.state.sync.state.pending.length, 0);
+    for (const client of [a, b]) {
+      const saved = client.preferences.read().shortcuts;
+      assert.deepEqual(saved.map(item => item.workflow.maxIterations), [50, 10, 10]);
+      assert.ok(saved.every(item => item.workflow.evaluationPrompt === 'Check for warnings'));
+      assert.equal(saved[1].prompt, 'Review again');
+      assert.deepEqual(saved[2].workflow.steps, ['Different task']);
+    }
+  }
+});
+
+test('legacy shortcut reorders recover before a later reorder or edit on restart', async t => {
+  for (const { maxIterations, edit, pushed } of [
+    { maxIterations: 10 }, { maxIterations: 50 },
+    { maxIterations: 50, edit: true }, { maxIterations: 50, edit: true, pushed: true },
+  ]) {
+    const { a, b } = fixture(t);
+    const flow = { id: 'review', label: 'Review', prompt: 'Check', mode: 'fill',
+      workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 10 } };
+    const first = { id: 'first', label: 'First', prompt: 'One' }, last = { id: 'last', label: 'Last', prompt: 'Two' };
+    const original = { ...flow, workflow: { ...flow.workflow, maxIterations } };
+    a.state.sync.capture('shortcuts', machine, 'shortcuts', [original, first, last]);
+    await a.state.sync.tick(); await b.state.sync.tick();
+    const edited = { ...flow, workflow: { ...flow.workflow, steps: ['New task'] } };
+    const final = edit ? [first, edited, last] : [first, last, flow];
+    for (const shortcuts of [[first, flow, last], final]) {
+      b.state.sync.capture('shortcuts', machine, 'shortcuts', shortcuts, false, undefined, false, { localShortcutMove: true });
+      const op = b.state.sync.state.pending.at(-1);
+      op.value = shortcuts;
+      if (shortcuts !== final) {
+        op.sent = true;
+        if (pushed) await b.shared.bridge.call('state-push', { operations: [op] });
+      }
+    }
+    fs.writeFileSync(b.preferences.file, JSON.stringify({ ...b.preferences.read(), shortcuts: final }));
+    b.state.sync.savePending();
+    b.restart();
+    await b.state.sync.tick(); await b.state.sync.tick(); await a.state.sync.tick();
+    assert.equal(b.state.sync.conflicts().length, 0);
+    assert.equal(b.state.sync.state.pending.length, 0);
+    for (const client of [a, b]) assert.deepEqual(client.preferences.read().shortcuts, edit ? final : [first, last, original]);
+  }
+});
+
 test('upgrading restores only an exact legacy shortcut copy and respects pending conversions', async t => {
   const { a, b } = fixture(t);
   const simple = { id: 'review', label: 'Review', prompt: 'Check', mode: 'fill' };
@@ -1707,6 +2007,685 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   assert.equal(b.drafts.read(targetB), null);
   assert.ok(b.calls.every(call => ['fs/readDirectory', 'project/create'].includes(call.method)));
   assert.deepEqual(a.calls, []);
+});
+
+function draftIpc(client) {
+  const ipc = new EventEmitter(), errors = [];
+  ipc.handle = ipc.on;
+  const retry = registerDraftIpc(ipc, client.state.drafts, () => {}, error => errors.push(error.message),
+    (target, stale) => client.state.captureDraft(target, false, stale), () => client.shared.key, undefined,
+    target => client.state.promptReserved(target));
+  return { ipc, retry, errors };
+}
+
+test('a draft survives restart when no more files can be written after the local save', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', threadId: 'restart', cwd: a.root };
+  a.drafts.save(target, { text: 'Original' });
+  await a.state.tick(); await b.state.tick();
+  const { ipc, errors } = draftIpc(a), event = {};
+  const failure = t.mock.method(a.state.sync, 'savePending', () => {
+    t.mock.method(a.drafts, 'write', () => { throw new Error('No space left'); });
+    throw new Error('Outbox unavailable');
+  });
+  ipc.emit('save-draft', event, target, { text: 'Latest' });
+  assert.equal(event.returnValue.value, true);
+  assert.deepEqual(errors, ['Outbox unavailable']);
+  failure.mock.restore();
+  const peer = { ...target, cwd: b.root };
+  b.drafts.save(peer, { text: 'Peer' }); b.state.captureDraft(peer); await b.state.tick();
+  a.restart();
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  const { retry } = draftIpc(a);
+  await a.state.tick();
+  assert.equal(a.state.drafts.read(target).text, 'Latest');
+  retry(); await a.state.tick();
+  const [conflict] = a.state.sync.conflicts();
+  assert.equal(conflict.local.text, 'Latest');
+  assert.equal(conflict.remote.value.text, 'Peer');
+});
+
+for (const edited of [false, true]) test(`an unreadable draft capture survives startup and retries after a peer ${edited ? 'edit' : 'read'}`, async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', threadId: 'unreadable', cwd: a.root };
+  a.drafts.save(target, { text: 'Original' });
+  await a.state.tick(); await b.state.tick();
+  const { ipc, errors } = draftIpc(a);
+  const failure = t.mock.method(a.state.sync, 'savePending', () => { throw new Error('Outbox unavailable'); });
+  ipc.emit('save-draft', {}, target, { text: 'Latest' });
+  assert.deepEqual(errors, ['Outbox unavailable']);
+  failure.mock.restore();
+  a.restart();
+  const read = fs.readFileSync;
+  const io = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (typeof file === 'string' && path.dirname(file) === a.drafts.captureDirectory) throw Object.assign(new Error('Temporary read failure'), { code: 'EIO' });
+    return read(file, ...args);
+  });
+  t.mock.method(console, 'error', () => {});
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  const drafts = a.state.drafts;
+  const { retry } = draftIpc(a);
+  await a.state.tick();
+  assert.equal(drafts.read(target).text, 'Latest');
+  const peer = { ...target, cwd: b.root };
+  if (edited) { b.drafts.save(peer, { text: 'Peer' }); b.state.captureDraft(peer); }
+  await b.state.tick();
+  retry(); await a.state.tick();
+  assert.equal(drafts.read(target).text, 'Latest');
+  io.mock.restore();
+  retry(); await a.state.tick();
+  if (!edited) {
+    await b.state.tick();
+    assert.deepEqual(a.state.sync.conflicts(), []);
+    assert.equal(b.drafts.read(peer).text, 'Latest');
+    return;
+  }
+  const [conflict] = a.state.sync.conflicts();
+  assert.equal(conflict.local.text, 'Latest');
+  assert.equal(conflict.remote.value.text, 'Peer');
+});
+
+for (const scenario of ['cached history', 'a peer edit', 'a cached peer edit', 'consumption', 'consumption with a cached peer edit',
+  'recreation after deletion', 'only a peer edit', 'only a cached peer edit', 'a damaged draft', 'missing metadata',
+  'an old deletion before enabling sync', 'a projectless cached peer edit', 'a projectless peer edit',
+  'a projectless peer edit after retry']) test(`a returning offline draft survives rollback and ${scenario} on restart`, async t => {
+  const edited = scenario.includes('peer edit'), consumed = scenario.startsWith('consumption');
+  const { MachineProfiles } = require('../machine-profiles.cjs');
+  const { ScheduleStore } = require('../scheduler.cjs');
+  const { a, b } = fixture(t);
+  const profiles = new MachineProfiles(path.dirname(a.drafts.directory));
+  const ssh = { mode: 'ssh', host: 'user@studio', port: '2222', cwd: '/project' };
+  const [, { id }] = profiles.update({ action: 'add', options: ssh });
+  const projectless = scenario.includes('projectless'), unsynced = scenario.includes('before enabling sync');
+  const key = profiles.key(id), target = { machine: key, kind: 'composer', threadId: projectless ? null : 'moved', cwd: ssh.cwd };
+  a.switchMachine(key, ssh); b.switchMachine(key, ssh);
+  if (unsynced) {
+    b.drafts.save(target, { text: 'Old' }); await b.state.tick();
+    b.drafts.clear(target); b.state.captureDraft(target); await b.state.tick();
+    a.shared.enabled = false;
+  }
+  a.drafts.save(target, { text: 'Original' });
+  await a.state.tick(); await b.state.tick();
+
+  const unchanged = scenario.startsWith('only '), earlyRetry = scenario.endsWith('after retry');
+  const missing = scenario === 'missing metadata', damaged = missing || scenario === 'a damaged draft';
+  const other = { ...target, threadId: 'other' };
+  if (scenario === 'recreation after deletion') {
+    a.drafts.clear(target); a.state.captureDraft(target);
+    await a.state.tick(); await b.state.tick();
+  }
+  if (damaged) {
+    a.drafts.save(other, { text: 'Keep' }); a.state.captureDraft(other);
+    await a.state.tick(); await b.state.tick();
+  }
+  const secondary = profiles.directory(id);
+  profiles.importEndpoint(id, ssh, new PreferencesStore(path.join(secondary, 'preferences.json')),
+    new ScheduleStore(), new Map([['primary', { drafts: a.drafts, conversations: a.state }]]), await profiles.transferFiles(id, key));
+  const offline = new DraftStore(path.join(secondary, 'drafts'));
+  const local = consumed ? undefined : unchanged || unsynced || projectless ? 'Original' : 'Latest';
+  const damagedFile = path.join(offline.folder(other), 'draft.json');
+  if (damaged) {
+    await profiles.transferFiles('primary', key); // Cache the valid identity before the damage.
+    if (missing) fs.unlinkSync(damagedFile);
+    else fs.writeFileSync(damagedFile, '{');
+  }
+  if (consumed) {
+    const ipc = new EventEmitter(), event = {};
+    ipc.handle = ipc.on;
+    registerDraftIpc(ipc, offline, () => {}, assert.fail, assert.fail, () => null, () => false);
+    ipc.emit('consume-draft', event, target, offline.read(target).revision);
+    assert.equal(event.returnValue.value, true);
+  } else if (local === 'Latest') offline.save(target, { text: local });
+  if (edited) {
+    b.drafts.save(target, { text: 'Peer' }); b.state.captureDraft(target); await b.state.tick();
+    if (projectless) {
+      // The peer must also confirm replacing an unmapped draft.
+      await b.state.sync.resolve(b.state.sync.conflicts()[0].key, 'local');
+      await b.state.tick();
+    }
+  }
+  if (unsynced || scenario.includes('cached peer')) {
+    a.shared.enabled = true;
+    a.switchMachine('access:local', { mode: 'local', localCwd: a.root });
+    await a.state.tick();
+    a.switchMachine(key, ssh);
+  }
+  profiles.update({ action: 'remove', id });
+  const moveBack = async () => profiles.importEndpoint('primary', ssh, a.preferences, new ScheduleStore(),
+    new Map(), await profiles.transferFiles('primary', key), a.state);
+  const rollback = await moveBack();
+  rollback();
+  assert.equal(a.drafts.pendingCaptures.size, 0);
+  assert.equal(offline.read(target)?.text, local);
+  await moveBack();
+  assert.equal(a.drafts.read(target)?.text, local);
+  a.restart();
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  if (earlyRetry) draftIpc(a).retry();
+  await a.state.tick();
+  assert.equal(a.state.drafts.read(target)?.text, unchanged ? 'Peer' : local);
+  draftIpc(a).retry();
+  if (earlyRetry) {
+    a.state.drafts.save(target, { text: 'Edited after return' });
+    a.state.captureDraft(target);
+  }
+  await a.state.tick(); await b.state.tick();
+  assert.equal(b.drafts.read(target)?.text, edited ? 'Peer' : unsynced ? undefined : local);
+  if (damaged) {
+    if (!missing) assert.equal(fs.readFileSync(damagedFile, 'utf8'), '{');
+    assert.equal(b.drafts.read(other).text, 'Keep');
+  }
+  if (unsynced || edited && !unchanged) {
+    const [conflict] = a.state.sync.conflicts();
+    assert.equal(conflict.local?.text, earlyRetry ? 'Edited after return' : local);
+    assert.equal(conflict.remote.value?.text, unsynced ? undefined : 'Peer');
+    if (projectless) {
+      await a.state.sync.resolve(conflict.key, 'remote');
+      assert.equal(a.state.drafts.read(target).text, 'Peer');
+      assert.equal(a.state.drafts.read(target).target.cwd, ssh.cwd);
+    }
+  } else assert.deepEqual(a.state.sync.conflicts(), []);
+});
+
+test('unmapped project edits protect the peer draft until an explicit choice', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', threadId: 'unmapped', cwd: a.root };
+  a.drafts.save(target, { text: 'Original' });
+  await a.state.tick(); await b.state.tick();
+  const project = b.state.captureProject({ id: 'peer-project', provider: 'codex', name: 'Other', roots: [{ path: b.root }] });
+  const peer = { ...target, cwd: b.root, projectId: project.id };
+  b.drafts.save(peer, { text: 'Peer' }); b.state.captureDraft(peer);
+  await b.state.tick(); await a.state.tick();
+  assert.equal(a.drafts.read(target).text, 'Original');
+  a.drafts.save(target, { text: 'Local edit' }); a.state.captureDraft(target);
+  await a.state.tick(); await b.state.tick();
+  assert.equal(b.drafts.read(peer).text, 'Peer');
+  const [conflict] = a.state.sync.conflicts();
+  await a.state.sync.resolve(conflict.key, 'remote', conflict.version);
+  assert.equal(a.drafts.read(target).text, 'Peer');
+  assert.equal(a.drafts.read(target).target.cwd, a.root);
+});
+
+for (const action of ['clear', 'consume', 'edit during download']) test(`a projectless conflict keeps its local target after ${action}`, async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', cwd: a.root, itemId: 'prompt-1' };
+  await a.state.tick(); await b.state.tick();
+  a.drafts.save(target, { text: 'Local' }); a.state.captureDraft(target);
+  b.drafts.save(target, { text: 'Peer' }); b.state.captureDraft(target);
+  await b.state.tick(); await a.state.tick();
+  if (action !== 'edit during download') {
+    const event = {};
+    draftIpc(a).ipc.emit(action === 'clear' ? 'clear-draft' : 'consume-draft', event, target,
+      action === 'consume' ? a.drafts.read(target).revision : undefined);
+    assert.equal(a.drafts.read(target), null);
+    a.restart();
+    await a.state.tick();
+  }
+  const sync = a.state.sync, [conflict] = sync.conflicts();
+  assert.equal(conflict.remote.value.text, 'Peer');
+  if (action !== 'edit during download') {
+    assert.equal(a.state.status().conflicts[0].local, null);
+    assert.equal(a.drafts.newChatDrafts({ ...target, itemId: null }).target.itemId, null);
+  }
+  assert.deepEqual(a.state.status().conflicts[0].workspace, { cwd: a.root, projectId: null, itemId: target.itemId });
+  assert.ok(!JSON.stringify(a.bridgeCalls).includes(a.root));
+  if (action === 'edit during download') {
+    const pause = t.mock.method(sync, 'images', async () => {
+      const disk = sync.readState(sync.file);
+      assert.equal(disk.conflicts[conflict.key].remote.value.text, 'Peer');
+      assert.equal(disk.pending.at(-1).value.text, 'Local');
+      a.drafts.save(target, { text: 'Newer' }); a.state.captureDraft(target);
+      return [];
+    });
+    await assert.rejects(sync.resolve(conflict.key, 'remote', conflict.version), /changed/);
+    pause.mock.restore();
+    assert.equal(sync.conflicts()[0].local.text, 'Newer');
+    assert.equal(a.drafts.read(target).text, 'Newer');
+  }
+  const other = { ...target, threadId: 'unrelated' };
+  a.drafts.save(other, { text: 'Unrelated' });
+  fs.writeFileSync(path.join(a.drafts.folder(other), 'draft.json'), '{');
+  await sync.resolve(conflict.key, 'remote', sync.conflicts()[0].version);
+  assert.equal(a.drafts.read(target).text, 'Peer');
+  assert.deepEqual(sync.conflicts(), []);
+});
+
+for (const choice of ['local', 'remote']) test('identical forced save after autosave keeps the ' + choice + ' draft choice usable after restart', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', cwd: a.root };
+  await a.state.tick(); await b.state.tick();
+  const { ipc } = draftIpc(a), event = { sender: {} };
+  const args = [event, target, { text: 'Original', inheritEffort: true, effort: 'high' }, { text: null }, 'a'.repeat(36)];
+  ipc.emit('autosave-draft', ...args);
+  const original = a.state.sync.state.pending.find(op => op.kind === 'draft');
+  ipc.emit('save-draft', ...args);
+  assert.equal(event.returnValue.value, true);
+  assert.deepEqual(a.state.sync.state.pending.filter(op => op.kind === 'draft').map(op => op.opId), [original.opId]);
+  draftIpc(b).ipc.emit('save-draft', {}, target, { text: 'Peer' });
+  await b.state.tick();
+  a.restart();
+  await a.state.tick();
+  const [conflict] = a.state.sync.conflicts();
+  await a.state.sync.resolve(conflict.key, choice, conflict.version);
+  assert.equal(a.drafts.read(target).text, choice === 'local' ? 'Original' : 'Peer');
+  assert.deepEqual(a.state.sync.conflicts(), []);
+});
+
+test('a stale draft choice cannot overwrite a newer write in the same slot', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', cwd: a.root };
+  await a.state.tick(); await b.state.tick();
+  draftIpc(a).ipc.emit('save-draft', {}, target, { text: 'Original' });
+  draftIpc(b).ipc.emit('save-draft', {}, target, { text: 'Peer' });
+  await b.state.tick(); await a.state.tick();
+  const [conflict] = a.state.sync.conflicts();
+  for (const text of ['Newer', 'Original']) {
+    const saved = a.drafts.save(target, { text });
+    for (const choice of ['local', 'remote']) {
+      await assert.rejects(a.state.sync.resolve(conflict.key, choice, conflict.version), /another draft/i);
+      assert.equal(a.drafts.metadata(target).writeId, saved.writeId);
+    }
+  }
+  assert.deepEqual(a.state.sync.conflicts(), [conflict]);
+});
+
+test('mapping a project keeps an old folder conflict out of the active prompt', async t => {
+  const { a, b } = fixture(t);
+  const local = { machine, kind: 'composer', cwd: a.root, projectId: 'project-a', itemId: 'prompt-1' };
+  await a.state.tick(); await b.state.tick();
+  const left = draftIpc(a).ipc, right = draftIpc(b).ipc;
+  left.emit('save-draft', {}, local, { text: 'Original' });
+  right.emit('save-draft', {}, { ...local, projectId: null }, { text: 'Folder peer' });
+  await b.state.tick(); await a.state.tick();
+  const [old] = a.state.status().conflicts;
+  assert.equal(old.workspace.itemId, local.itemId);
+  await assert.rejects(a.state.sync.resolve(old.key, 'discard', old.version), /no longer an old folder conflict/);
+
+  const project = a.state.captureProject({ id: local.projectId, provider: 'codex', name: 'Project', roots: [{ path: a.root }] });
+  await a.state.tick(); await b.state.tick();
+  const peer = { ...local, cwd: b.root, projectId: (await b.state.bind(project.sharedId, b.root)).id };
+  right.emit('save-draft', {}, peer, { text: 'Project peer' });
+  left.emit('save-draft', {}, local, { text: 'New local' });
+  await b.state.tick(); await a.state.tick();
+  const active = a.state.status().conflicts.filter(entry => entry.workspace);
+  assert.deepEqual(active.map(entry => entry.local), ['New local']);
+  await assert.rejects(a.state.sync.resolve(active[0].key, 'discard', active[0].version), /no longer an old folder conflict/);
+  await a.state.sync.resolve(active[0].key, 'remote', active[0].version);
+  assert.equal(a.drafts.read(local).text, 'Project peer');
+  assert.deepEqual(a.state.status().conflicts[0].previousWorkspace, old.workspace);
+  const cwd = path.join(a.root, 'moved');
+  fs.mkdirSync(cwd);
+  const mapped = await a.state.bind(project.sharedId, cwd);
+  assert.notEqual(mapped.id, local.projectId);
+  a.restart();
+  const [previous] = a.state.status().conflicts;
+  assert.equal(previous.key, old.key);
+  assert.deepEqual(previous.previousWorkspace, { ...old.workspace, projectId: mapped.id });
+  assert.equal(previous.workspace, undefined);
+  for (const choice of ['local', 'remote']) {
+    await assert.rejects(a.state.sync.resolve(old.key, choice, previous.version), /destination changed/);
+  }
+  assert.equal(a.drafts.read(local).text, 'Project peer');
+  const folder = { ...local, projectId: null };
+  assert.ok(a.state.promptReserved(folder));
+  await assert.rejects(a.state.sync.resolve(old.key, 'discard', 'stale'), /versions changed/);
+  const failure = t.mock.method(a.state.sync, 'saveAsync', async () => { throw new Error('Disk full'); });
+  await assert.rejects(a.state.sync.resolve(old.key, 'discard', previous.version), /Disk full/);
+  failure.mock.restore();
+  assert.deepEqual(a.state.status().conflicts, [previous]);
+  await a.state.sync.resolve(old.key, 'discard', previous.version);
+  a.restart(); await a.state.tick(); await b.state.tick();
+  assert.deepEqual(a.state.sync.conflicts(), []);
+  assert.equal(a.state.promptReserved(folder), false);
+  assert.equal(a.drafts.read(local).text, 'Project peer');
+  assert.equal(b.drafts.read(folder).text, 'Folder peer');
+  assert.equal(a.state.catalog('draft', a.state.draftIdentity(folder).id).text, 'Folder peer');
+});
+
+test('opening an existing main or numbered prompt skips sync slot checks', async t => {
+  const { a } = fixture(t);
+  const base = { machine, kind: 'composer', cwd: a.root };
+  const reserved = t.mock.method(a.state, 'promptReserved');
+  const { ipc } = draftIpc(a), event = {};
+  for (const itemId of [null, 'prompt-1']) {
+    a.drafts.save({ ...base, itemId }, { text: itemId || 'Main' });
+    for (const mode of ['new-chat-preview', 'choose-provider', 'new-chat']) {
+      ipc.emit('read-draft', event, base, mode);
+      assert.equal(event.returnValue.value.draft.text, itemId || 'Main');
+    }
+  }
+  assert.equal(reserved.mock.callCount(), 0);
+});
+
+test('a consumed main prompt stays reserved when a new chat opens after restart', async t => {
+  const { a, b } = fixture(t);
+  const base = { machine, kind: 'composer', cwd: a.root };
+  await a.state.tick(); await b.state.tick();
+  const { ipc } = draftIpc(a), event = {};
+  ipc.emit('save-draft', {}, base, { text: 'Original' });
+  draftIpc(b).ipc.emit('save-draft', {}, base, { text: 'Peer' });
+  await b.state.tick(); await a.state.tick();
+  ipc.emit('consume-draft', {}, base, a.drafts.read(base).revision);
+  a.restart();
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  const cold = draftIpc(a).ipc;
+  cold.emit('read-draft', event, base, 'new-chat');
+  const { target, draft } = event.returnValue.value;
+  assert.equal(draft, null);
+  assert.equal(target.itemId, 'prompt-1');
+  const [conflict] = a.state.status().conflicts;
+  cold.emit('save-draft', {}, target, { text: 'New task' });
+  assert.deepEqual(a.state.status().conflicts, [conflict]);
+  await a.state.sync.resolve(conflict.key, 'remote', conflict.version);
+  assert.equal(a.drafts.read(base).text, 'Peer');
+  assert.equal(a.drafts.read(target).text, 'New task');
+});
+
+test('new prompts survive an unreadable sync outbox and retry after recovery', async t => {
+  const { a } = fixture(t);
+  const base = { machine, kind: 'composer', cwd: a.root };
+  await a.state.tick();
+  const outbox = a.state.sync.file + '.outbox';
+  a.restart();
+  fs.writeFileSync(outbox, '{');
+  const { ipc, errors, retry } = draftIpc(a), event = {};
+  ipc.emit('save-draft', {}, base, { text: 'Main' });
+  ipc.emit('save-new-prompt', event, base, { text: 'New task' });
+  assert.ifError(event.returnValue.error);
+  const { target } = event.returnValue.value;
+  assert.notEqual(target.itemId, 'prompt-1');
+  assert.ok(errors.length);
+  assert.equal(a.drafts.read(base).text, 'Main');
+  assert.equal(new DraftStore(a.drafts.directory).read(target).text, 'New task');
+  assert.equal(fs.readFileSync(outbox, 'utf8'), '{');
+  fs.unlinkSync(outbox);
+  retry();
+  await a.state.tick();
+  assert.equal(a.state.catalog('draft', a.state.draftIdentity(target).id).text, 'New task');
+});
+
+test('a cleared conflict reserves its prompt slot across restart until resolved', async t => {
+  const { a, b } = fixture(t);
+  const base = { machine, kind: 'composer', cwd: a.root };
+  await a.state.tick(); await b.state.tick();
+  const { ipc } = draftIpc(a), event = {};
+  ipc.emit('save-draft', {}, base, { text: 'Main' });
+  ipc.emit('save-new-prompt', event, base, { text: 'Local' });
+  const original = event.returnValue.value.target;
+  draftIpc(b).ipc.emit('save-new-prompt', {}, base, { text: 'Peer' });
+  await b.state.tick(); await a.state.tick();
+  ipc.emit('clear-draft', {}, original);
+  a.restart();
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  const cold = draftIpc(a).ipc;
+  cold.emit('read-draft', event, base, 'new-chat');
+  assert.equal(event.returnValue.value.draft.text, 'Main');
+  const [conflict] = a.state.status().conflicts;
+  cold.emit('save-new-prompt', event, base, { text: 'New task' });
+  const next = event.returnValue.value.target;
+  assert.equal(next.itemId, 'prompt-2');
+  assert.deepEqual(a.state.status().conflicts, [conflict]);
+  await a.state.sync.resolve(conflict.key, 'remote', conflict.version);
+  assert.equal(a.drafts.read(original).text, 'Peer');
+  assert.equal(a.drafts.read(next).text, 'New task');
+  assert.equal(a.drafts.read(base).text, 'Main');
+  cold.emit('clear-draft', {}, next);
+  cold.emit('clear-draft', {}, original);
+  cold.emit('save-new-prompt', event, base, { text: 'After resolution' });
+  assert.equal(event.returnValue.value.target.itemId, original.itemId);
+});
+
+test('a legacy folder conflict recovers the correct numbered prompt only after the unverified slot is cleared', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', cwd: a.root, itemId: 'prompt-1' };
+  await a.state.tick(); await b.state.tick();
+  a.drafts.save(target, { text: 'Local' }); a.state.captureDraft(target);
+  b.drafts.save(target, { text: 'Peer' }); b.state.captureDraft(target);
+  await b.state.tick(); await a.state.tick();
+  const other = { ...target, cwd: b.root };
+  a.drafts.save(other, { text: 'Unrelated' });
+  delete a.state.sync.state.pending.findLast(op => op.kind === 'draft').localDraftTarget;
+  a.state.sync.savePending(); a.restart(); await a.state.tick();
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  const { ipc } = draftIpc(a);
+  ipc.emit('read-draft', {}, other);
+  assert.equal(a.state.status().conflicts[0].workspace, undefined);
+  ipc.emit('read-draft', {}, { ...target, itemId: null }, 'new-chat');
+  const [conflict] = a.state.status().conflicts;
+  assert.deepEqual(conflict.workspace, { cwd: a.root, projectId: null, itemId: target.itemId });
+  assert.equal(conflict.detached, true);
+  await assert.rejects(a.state.sync.resolve(conflict.key, 'remote', conflict.version), /another draft/i);
+  ipc.emit('clear-draft', {}, target);
+  assert.deepEqual(a.state.status().conflicts, [conflict]);
+  await a.state.sync.resolve(conflict.key, 'remote', conflict.version);
+  assert.equal(a.drafts.read(target).text, 'Peer');
+  assert.equal(a.drafts.read(other).text, 'Unrelated');
+  assert.ok(!JSON.stringify(a.bridgeCalls).includes(a.root));
+});
+
+test('a legacy folder conflict cannot replace another prompt at the same path', async t => {
+  const { a, b } = fixture(t);
+  const base = { machine, kind: 'composer', cwd: a.root };
+  await a.state.tick(); await b.state.tick();
+  const { ipc } = draftIpc(a), event = {};
+  ipc.emit('save-new-prompt', event, base, { text: 'Unrelated' });
+  const other = event.returnValue.value.target;
+  ipc.emit('save-new-prompt', event, { ...base, projectId: 'unbound' }, { text: 'Local' });
+  const original = event.returnValue.value.target;
+  draftIpc(b).ipc.emit('save-new-prompt', {}, base, { text: 'Peer' });
+  await b.state.tick(); await a.state.tick();
+  delete a.state.sync.state.pending.findLast(op => op.kind === 'draft').localDraftTarget;
+  a.state.sync.savePending(); a.restart(); await a.state.tick();
+  a.state.drafts = new DraftStore(a.drafts.directory);
+  const cold = draftIpc(a).ipc;
+  cold.emit('read-draft', event, base, 'new-chat');
+  const [conflict] = a.state.status().conflicts;
+  assert.equal(conflict.local, 'Local');
+  for (const choice of ['remote', 'local']) {
+    await assert.rejects(a.state.sync.resolve(conflict.key, choice, conflict.version), /another draft/i);
+  }
+  assert.equal(a.drafts.read(other).text, 'Unrelated');
+  assert.equal(a.drafts.read(original).text, 'Local');
+  a.drafts.save(other, { text: 'Local', hours: 24 });
+  await assert.rejects(a.state.sync.resolve(conflict.key, 'remote', conflict.version), /another draft/i);
+  assert.equal(a.drafts.read(other).hours, 24);
+  a.drafts.save(other, { text: 'Local' }, undefined, { replace: true });
+  for (const choice of ['remote', 'local']) {
+    await assert.rejects(a.state.sync.resolve(conflict.key, choice, conflict.version), /another draft/i);
+  }
+  cold.emit('clear-draft', {}, other);
+  assert.deepEqual(a.state.status().conflicts, [conflict]);
+  await a.state.sync.resolve(conflict.key, 'remote', conflict.version);
+  assert.equal(a.drafts.read(other).text, 'Peer');
+  assert.equal(a.drafts.read(original).text, 'Local');
+});
+
+test('keeping a local draft restores it after an interrupted remote choice', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', cwd: a.root, itemId: 'prompt-1' };
+  await a.state.tick(); await b.state.tick();
+  a.drafts.save(target, { text: 'Local', images: [{ name: 'local.png', url: 'data:image/png;base64,YQ==' }] });
+  a.state.captureDraft(target);
+  b.drafts.save(target, { text: 'Shared', hours: 24, model: 'peer-model' }); b.state.captureDraft(target);
+  await b.state.tick(); await a.state.tick();
+  const sync = a.state.sync, [conflict] = sync.conflicts();
+  t.mock.method(sync, 'saveAsync', async () => { throw new Error('Interrupted checkpoint'); });
+  await assert.rejects(sync.resolve(conflict.key, 'remote', conflict.version), /Interrupted checkpoint/);
+  assert.equal(a.drafts.read(target).text, 'Shared');
+  a.restart(); await a.state.tick();
+  await a.state.sync.resolve(conflict.key, 'local', conflict.version);
+  assert.equal(a.drafts.read(target).text, 'Local');
+  assert.equal(a.drafts.read(target).images[0].name, 'local.png');
+  assert.equal(a.drafts.read(target).hours, undefined);
+  assert.equal(a.drafts.read(target).model, undefined);
+  await a.state.tick();
+  assert.equal(a.state.sync.receivedEntry(conflict.key).value.text, 'Local');
+  assert.deepEqual(a.state.sync.conflicts(), []);
+});
+
+test('identical seeds and recovered uploads keep projectless drafts editable', async t => {
+  const { a, b } = fixture(t);
+  const target = { machine, kind: 'composer', cwd: a.root };
+  for (const client of [a, b]) {
+    client.drafts.save(target, { text: 'Same' });
+    await client.state.tick();
+  }
+  const sync = b.state.sync;
+  const edit = (text, images = []) => { b.drafts.save(target, { text, images }); b.state.captureDraft(target); };
+  edit('First edit'); await b.state.tick();
+  assert.deepEqual(sync.conflicts(), []);
+  edit('Image', [{ name: 'a.png', url: 'data:image/png;base64,YQ==' }]);
+  const op = sync.state.pending[0];
+  fs.unlinkSync(sync.blobFile(op.value.images[0].hash));
+  const call = b.shared.bridge.call;
+  b.shared.bridge.call = async (method, args) => {
+    const result = await call(method, args);
+    if (method === 'blob-prepare') edit('Removed image');
+    return result;
+  };
+  await b.state.tick(); await b.state.tick();
+  assert.equal(sync.receivedEntry(op.key).value.text, 'Removed image');
+  edit('Next edit'); await b.state.tick();
+  assert.deepEqual(sync.conflicts(), []);
+  assert.equal(sync.receivedEntry(op.key).value.text, 'Next edit');
+});
+
+for (const choice of ['local', 'remote']) test(`legacy draft conflict in the original project accepts the ${choice} choice`, async t => {
+  const { a, b } = fixture(t);
+  const project = a.state.captureProject({ id: 'project-a', provider: 'codex', name: 'Project', roots: [{ path: a.root }] });
+  const local = { machine, kind: 'composer', cwd: a.root, projectId: project.id };
+  a.drafts.save(local, { text: 'Original' });
+  await a.state.tick(); await b.state.tick();
+  const peer = { ...local, cwd: b.root, projectId: (await b.state.bind(project.sharedId, b.root)).id };
+  b.drafts.save(peer, { text: 'Peer' }); b.state.captureDraft(peer);
+  a.drafts.save(local, { text: 'Local' }); a.state.captureDraft(local);
+  delete a.state.sync.state.pending.findLast(op => op.kind === 'draft').localDraftTarget;
+  a.state.sync.savePending(); a.restart();
+  await b.state.tick(); await a.state.tick();
+  if (choice === 'local') draftIpc(a).ipc.emit('save-draft', {}, local, { text: 'Latest' });
+  const [conflict] = a.state.sync.conflicts();
+  assert.equal(conflict.local.text, choice === 'local' ? 'Latest' : 'Local');
+  await a.state.sync.resolve(conflict.key, choice, conflict.version);
+  assert.equal(a.drafts.read(local).text, choice === 'local' ? 'Latest' : 'Peer');
+  assert.deepEqual(a.state.sync.conflicts(), []);
+  assert.ok(!JSON.stringify(a.bridgeCalls).includes('writeId'));
+});
+
+for (const action of ['edit', 'delete']) for (const scenario of ['empty destination', 'newer original', 'recreated original', 'occupied destination', 'legacy destination', 'legacy same folder', 'identical destination', 'interrupted choice']) {
+  test(`choosing a shared draft after project remapping: ${action}, ${scenario}`, async t => {
+    const { a, b } = fixture(t);
+    const project = a.state.captureProject({ id: 'project-a', provider: 'codex', name: 'My project', roots: [{ path: a.root }] });
+    const local = { machine, kind: 'composer', cwd: a.root, projectId: project.id, itemId: 'prompt-1' };
+    const cwd = scenario === 'legacy same folder' ? a.root : path.join(a.root, 'new');
+    fs.mkdirSync(cwd, { recursive: true });
+    const legacy = scenario.startsWith('legacy ');
+    const identical = scenario === 'identical destination';
+    const occupied = scenario === 'occupied destination' || legacy || identical;
+    const otherText = identical ? (action === 'edit' ? 'Peer' : 'Local') : 'Unrelated';
+    if (occupied) {
+      a.nativeProjects.push({ id: 'other', provider: 'codex', name: 'Other', roots: [{ path: cwd }] });
+      a.drafts.save({ ...local, cwd, projectId: 'other' }, { text: otherText });
+    }
+    a.drafts.save(local, { text: 'Original' });
+    await a.state.tick(); await b.state.tick();
+    const peer = { ...local, cwd: b.root, projectId: (await b.state.bind(project.sharedId, b.root)).id };
+    if (action === 'edit') b.drafts.save(peer, { text: 'Peer' });
+    else b.drafts.clear(peer);
+    b.state.captureDraft(peer);
+    if (identical && action === 'edit') a.drafts.clear(local);
+    else a.drafts.save(local, { text: 'Local' });
+    a.state.captureDraft(local);
+    if (legacy) {
+      delete a.state.sync.state.pending.findLast(op => op.kind === 'draft').localDraftTarget;
+      a.state.sync.savePending();
+      a.restart();
+    }
+    await b.state.tick(); await a.state.tick();
+    const [conflict] = a.state.sync.conflicts();
+    const mapped = await a.state.bind(project.sharedId, cwd);
+    const current = { ...local, cwd, projectId: mapped.id };
+    assert.deepEqual(a.state.status().conflicts[0].workspace, { cwd, projectId: mapped.id, itemId: local.itemId });
+    if (scenario === 'recreated original') {
+      a.drafts.clear(local);
+      a.drafts.save(local, { text: 'Local' });
+    }
+    if (scenario === 'newer original') a.drafts.save(local, { text: 'Newer' });
+    if (occupied) {
+      await a.state.tick();
+      if (scenario === 'legacy same folder') {
+        assert.equal(a.state.sync.conflicts()[0].localDraftTarget.projectId, project.id);
+        a.restart(); await a.state.tick();
+      }
+      for (const choice of ['remote', 'local']) {
+        await assert.rejects(a.state.sync.resolve(conflict.key, choice, conflict.version), /another draft/i);
+      }
+    } else if (scenario === 'interrupted choice') {
+      t.mock.method(a.state.sync, 'saveAsync', async () => { throw new Error('Interrupted checkpoint'); });
+      await assert.rejects(a.state.sync.resolve(conflict.key, 'remote', conflict.version), /Interrupted checkpoint/);
+      a.restart(); await a.state.tick();
+      await a.state.sync.resolve(conflict.key, 'local', conflict.version);
+    } else await a.state.sync.resolve(conflict.key, 'remote', conflict.version);
+    a.restart(); await a.state.tick();
+    if (occupied) {
+      assert.equal(a.drafts.read(current).text, otherText);
+      assert.equal(a.drafts.read(local)?.text, conflict.local?.text);
+      assert.deepEqual(a.state.sync.conflicts(), [conflict]);
+      draftIpc(a).ipc.emit('clear-draft', {}, current);
+      await a.state.tick();
+      assert.deepEqual(a.state.sync.conflicts(), [conflict]);
+      await a.state.sync.resolve(conflict.key, 'local', conflict.version);
+      assert.equal(a.drafts.read(current)?.text, conflict.local?.text);
+      assert.equal(a.state.sync.state.pending.findLast(op => op.key === conflict.key).localDraftTarget.cwd, cwd);
+      assert.deepEqual(a.state.sync.conflicts(), []);
+    } else {
+      const peerText = action === 'edit' ? 'Peer' : undefined;
+      assert.equal(a.drafts.read(current)?.text, scenario === 'interrupted choice' ? 'Local' : peerText);
+      assert.equal(a.drafts.read(local)?.text, scenario === 'newer original' ? 'Newer' : scenario === 'recreated original' ? 'Local' : undefined);
+      assert.deepEqual(a.state.sync.conflicts(), []);
+    }
+  });
+}
+
+test('acknowledging an older draft upload keeps the latest local edit without a conflict', async t => {
+  const { a, b } = fixture(t);
+  await a.state.tick();
+  const { ipc, retry, errors } = draftIpc(a), event = {};
+  const target = { machine, kind: 'composer', threadId: 'own-upload', cwd: a.root };
+  ipc.emit('save-draft', event, target, { text: 'First' });
+  const failure = t.mock.method(a.state.sync, 'savePending', () => { throw new Error('Outbox unavailable'); });
+  ipc.emit('save-draft', event, target, { text: 'Latest' });
+  assert.deepEqual(errors, ['Outbox unavailable']);
+  failure.mock.restore();
+  await a.state.tick();
+  assert.equal(a.drafts.read(target).text, 'Latest');
+  retry(); await a.state.tick(); await b.state.tick();
+  assert.deepEqual(a.state.sync.conflicts(), []);
+  assert.equal(b.drafts.read({ ...target, cwd: b.root }).text, 'Latest');
+});
+
+for (const remove of [false, true]) test(`a failed draft outbox write survives a peer ${remove ? 'deletion' : 'edit'} before retry`, async t => {
+  const { a, b } = fixture(t);
+  const project = a.state.captureProject({ id: 'native-project', provider: 'codex', name: 'Shared', roots: [{ path: a.root }] });
+  await a.state.tick(); await b.state.tick();
+  const mapped = await b.state.bind(project.sharedId, b.root);
+  const base = { machine, kind: 'composer', cwd: b.root, projectId: mapped.id, threadId: null };
+  const peer = { ...base, cwd: a.root, projectId: project.id, itemId: 'prompt-1' };
+  const { ipc, retry, errors } = draftIpc(b), event = {};
+  const failure = t.mock.method(b.state.sync, 'savePending', () => { throw new Error('Outbox unavailable'); });
+  ipc.emit('save-new-prompt', event, base, { text: 'Local' });
+  const local = event.returnValue.value.target;
+  assert.deepEqual(errors, ['Outbox unavailable']);
+  failure.mock.restore();
+  a.drafts.save(peer, { text: 'Peer' }); a.state.captureDraft(peer); await a.state.tick();
+  if (remove) { a.drafts.clear(peer); a.state.captureDraft(peer); await a.state.tick(); }
+  await b.state.tick();
+  assert.equal(b.drafts.read(local).text, 'Local');
+  retry(); await b.state.tick();
+  const [conflict] = b.state.sync.conflicts();
+  assert.equal(conflict.local.text, 'Local');
+  assert.equal(conflict.remote.value?.text ?? null, remove ? null : 'Peer');
+  await b.state.sync.resolve(conflict.key, 'remote');
+  assert.equal(b.drafts.read(local)?.text ?? null, remove ? null : 'Peer');
 });
 
 test('different inherited draft efforts sync freely while explicit reasoning edits still conflict', async t => {

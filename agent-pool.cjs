@@ -36,6 +36,10 @@ function agentTarget(value, kind) {
   return { provider: match[1], value: decodeURIComponent(match[3]) };
 }
 
+function threadMetadata(thread, project) {
+  return { id: thread.id, name: thread.name || null, preview: (thread.preview || '').slice(0, 500), createdAt: thread.createdAt || 0, updatedAt: thread.updatedAt || 0, provider: thread.provider || agentTarget(thread.id, 'thread').provider, ...(project !== undefined && { project }) };
+}
+
 class AgentPool extends EventEmitter {
   constructor(registry) {
     super();
@@ -447,4 +451,4 @@ class AgentPool extends EventEmitter {
   }
 }
 
-module.exports = { AgentPool, agentId, agentTarget, poolOptions };
+module.exports = { AgentPool, agentId, agentTarget, poolOptions, threadMetadata };

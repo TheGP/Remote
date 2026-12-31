@@ -26,5 +26,5 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) { chat?.resume() }
     func sceneDidEnterBackground(_ scene: UIScene) { chat?.pause() }
-    func sceneDidDisconnect(_ scene: UIScene) { chat?.pause() }
+    func sceneDidDisconnect(_ scene: UIScene) { chat?.pause(disconnecting: true) }
 }

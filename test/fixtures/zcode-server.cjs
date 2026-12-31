@@ -269,6 +269,7 @@ process.on('message', control => {
   if (control.action === 'interaction') {
     const permission = control.kind === 'permission';
     const payload = permission ? { kind: 'permission', toolCallId: 'tool-permission', toolName: 'Bash', summary: 'Run fixture command?', detail: { command: 'echo fixture' }, options: [{ optionId: 'allow-once', label: 'Allow once', kind: 'allowOnce' }, { optionId: 'deny', label: 'Deny', kind: 'deny' }] } : { kind: 'userInput', prompt: 'Choose fixture option', freeText: true, toolName: 'AskUserQuestion', questions: [{ question: 'Which fixture option?', header: 'Fixture', options: [{ value: 'alpha', label: 'Alpha' }, { value: 'beta', label: 'Beta' }] }] };
+    if (control.questions) payload.questions = control.questions;
     return delta(value.sessionId, [{ op: 'state.updated', patch: { pendingInteractions: [{ interactionId: control.id || 'interaction-1', kind: payload.kind, anchorRowId: null, createdAt: at, payload }] } }]);
   }
 });

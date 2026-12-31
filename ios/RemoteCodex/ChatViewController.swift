@@ -2,9 +2,13 @@ import AVFoundation
 import SwiftUI
 import UIKit
 import WebKit
+import UserNotifications
 
 /// Hosts the shared chat page and connects it to the companion over SSH.
 final class ChatViewController: UIViewController {
+    private let tools = MobileTools()
+    private var workflowActive = false
+    private var background: UIBackgroundTaskIdentifier = .invalid
     private let store: ServerStore
     private let web: WKWebView
     private var transport: SSHTransport?
@@ -33,6 +37,7 @@ final class ChatViewController: UIViewController {
     (() => {
       const page = crypto.randomUUID();
       window.remoteCodexMobile = true;
+      window.remoteCodexIOS = true;
       window.remoteCodexWide = matchMedia('(min-width: 640px)');
       window.remoteAndroid = {
         onmessage: null,
@@ -84,17 +89,44 @@ final class ChatViewController: UIViewController {
         if store.current == nil { showServers() }
     }
 
-    private func loadPage() { web.load(URLRequest(url: WebAssets.page)) }
+    private func loadPage() {
+        tools.cancelRequests()
+        workflowActive = false
+        endBackground()
+        page = ""
+        web.load(URLRequest(url: WebAssets.page))
+    }
 
     // MARK: Lifecycle
 
     func resume() {
         foreground = true
+        endBackground()
         web.evaluateJavaScript("window.resumeRemoteAndroid?.()")
     }
 
-    func pause() {
+    func pause(disconnecting: Bool = false) {
         foreground = false
+        if workflowActive && !disconnecting {
+            if background == .invalid {
+                background = UIApplication.shared.beginBackgroundTask(withName: "Remote workflow") { [weak self] in
+                    self?.suspend()
+                }
+            }
+            if background != .invalid { return }
+        }
+        suspend()
+    }
+
+    private func endBackground() {
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
+    }
+
+    private func suspend() {
+        endBackground()
+        guard !foreground else { return }
         web.evaluateJavaScript("window.pauseRemoteAndroid?.()")
         closeTransport()
     }
@@ -110,14 +142,27 @@ final class ChatViewController: UIViewController {
     fileprivate func receive(_ message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.protocol == WebAssets.scheme,
               let body = message.body as? [String: Any], let page = body["page"] as? String, let line = body["line"] as? String,
-              line.utf8.count <= maxRequestBytes,
+              line.utf8.count <= 2 * maxRequestBytes,
               let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
               let id = request["id"] as? Int, id > 0 else { return }
         self.page = page
         let params = request["params"] as? [String: Any] ?? [:]
-        switch request["method"] as? String {
+        let method = request["method"] as? String ?? ""
+        switch method {
         case "app/settings":
-            answer(id, ["configured": store.current != nil])
+            answer(id, ["configured": store.current != nil, "router": tools.configured])
+        case "app/workflow":
+            workflowActive = params["active"] as? Bool == true
+            answer(id, NSNull())
+            if !foreground && !workflowActive { suspend() }
+        case "app/workflowFinished":
+            if !foreground {
+                let content = UNMutableNotificationContent()
+                content.title = params["completed"] as? Bool == true ? "Workflow complete" : "Workflow stopped"
+                content.body = "Open Remote to check the conversation."
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            }
+            answer(id, NSNull())
         case "app/pair":
             showServers()
             answer(id, NSNull())
@@ -135,6 +180,11 @@ final class ChatViewController: UIViewController {
             }
         case "app/connect":
             connect(id)
+        case let action where action.hasPrefix("app/"):
+            tools.handle(action, id: id, params: params, host: self) { [weak self] value, error in
+                guard let self, self.page == page else { return }
+                if let error { self.fail(id, error) } else { self.answer(id, value ?? NSNull()) }
+            }
         default:
             guard let transport else { fail(id, transportError ?? "Connect to a Mac or server first."); return }
             do {

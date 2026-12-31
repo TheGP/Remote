@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import NIOSSH
 import Testing
+import WebKit
 @testable import RemoteCodex
 
 private func wire(_ parts: Data...) -> Data {
@@ -119,5 +120,50 @@ struct FingerprintTests {
         // GitHub publishes this host key and its fingerprint.
         let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
         #expect(hostFingerprint(key) == "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU")
+    }
+}
+
+@MainActor
+struct MobileBridgeTests {
+    @Test func sharedPageStartsAndOpensSettings() async throws {
+        let controller = ChatViewController(store: ServerStore(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        let web = try #require(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
+        for _ in 0..<100 {
+            if try await web.evaluateJavaScript("!!window.agent?.mobile && !!document.querySelector('.mobile-settings')") as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let ready = try await web.evaluateJavaScript("""
+        (function() {
+            document.querySelector('#open-settings').click();
+            return !!window.agent?.mobile && !!window.remoteCodexIOS &&
+              typeof crypto.randomUUID === 'function' && !!crypto.subtle &&
+              typeof openRouterClient === 'function' && typeof shortcutFiles === 'function' &&
+              typeof window.remoteCodexConnect === 'function' &&
+              document.querySelector('.mobile-settings').open;
+        })()
+        """)
+        #expect(ready as? Bool == true)
+        controller.pause()
+        controller.resume()
+        let result = try await web.callAsyncJavaScript("""
+        await window.agent.settings();
+        const data = await window.agent.preferences();
+        return { theme: data.theme, machines: !!document.querySelector('script[src="machines.js"]') };
+        """, arguments: [:], in: nil, contentWorld: .page)
+        let values = try #require(result as? [String: Any])
+        #expect(values["theme"] as? String == "system")
+        #expect(values["machines"] as? Bool == false)
+    }
+
+    @Test func resizesPhotoForTheMobileBridge() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 400)).pngData { context in
+            context.fill(CGRect(x: 0, y: 0, width: 1200, height: 400))
+        }
+        try image.write(to: url)
+        let jpeg = try #require(MobileTools.photo(url))
+        #expect(jpeg.count <= 300 * 1024)
+        #expect(try #require(UIImage(data: jpeg)).size.width <= 2048)
     }
 }

@@ -34,15 +34,33 @@ class QueueStore {
     }
   }
 
-  list() {
+  list(onError) {
     let files;
     try { files = fs.readdirSync(this.directory); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
     return files.filter(file => file.endsWith('.json')).map(file => {
-      const queue = JSON.parse(fs.readFileSync(path.join(this.directory, file), 'utf8'));
-      validate(queue);
-      if (queue.version !== 1 || path.basename(this.file(queue.key)) !== file) throw new Error('Invalid saved message queue.');
-      return { ...queue, paused: true };
-    });
+      try {
+        return this.parseEntry(file, fs.readFileSync(path.join(this.directory, file), 'utf8'), queue => {
+          try { this.save(queue); } catch (error) { onError?.(error); }
+        });
+      }
+      catch (error) {
+        if (!onError || error.code) throw error;
+        onError(error);
+        return null;
+      }
+    }).filter(Boolean);
+  }
+
+  parseEntry(file, text, migrate) {
+    const queue = JSON.parse(text);
+    validate(queue);
+    if (queue.version !== 1 || path.basename(this.file(queue.key)) !== file) throw new Error('Invalid saved message queue.');
+    const needsMigration = queue.messages.some(message => message.workflowShortcut?.workflow.maxIterations > 10);
+    for (const message of queue.messages) {
+      if (message.workflowShortcut) message.workflowShortcut = require('./preferences.cjs').restoredShortcut(message.workflowShortcut);
+    }
+    if (needsMigration) migrate?.(queue);
+    return { ...queue, paused: true };
   }
 
   save(queue) {
@@ -54,7 +72,9 @@ class QueueStore {
       return;
     }
     fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const data = { version: 1, key: queue.key, machine: queue.machine, thread: queue.thread, messages: queue.messages, paused: Boolean(queue.paused) };
+    const messages = queue.messages.map(message => message.workflowShortcut
+      ? { ...message, workflowShortcut: require('./preferences.cjs').storedShortcut(message.workflowShortcut) } : message);
+    const data = { version: 1, key: queue.key, machine: queue.machine, thread: queue.thread, messages, paused: Boolean(queue.paused) };
     fs.writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600 });
     fs.renameSync(file + '.tmp', file);
     this.messageCounts.delete(queue.key);

@@ -59,6 +59,217 @@ test('drafts stay separate across chats, machines, projects, folders and editor 
   assert.throws(() => store.save(scheduled, { runAt: 'not a date' }));
 });
 
+test('new chat lookup finds numbered drafts across gaps and isolates projects without reloading unrelated drafts', t => {
+  const store = fixture(t), base = { ...target, threadId: null };
+  const first = { ...base, itemId: 'prompt-1' }, latest = { ...base, itemId: 'prompt-10' };
+  store.save(base, { text: 'Original' });
+  store.save(first, { text: 'First' });
+  store.save(latest, { text: 'Latest' });
+  store.save({ ...base, projectId: 'another', itemId: 'prompt-12' }, { text: 'Other' });
+  store.clear(first);
+  store.save(target, { text: 'Unrelated chat' });
+  const reopened = new DraftStore(store.directory);
+  const coldReads = t.mock.method(fs, 'readFileSync');
+  const lookup = () => reopened.newChatDrafts(base);
+  assert.deepEqual(lookup().target, latest);
+  assert.equal(lookup().nextTarget.itemId, 'prompt-11');
+  assert.deepEqual(coldReads.mock.calls.map(call => call.arguments[0]), [store.promptFile(base.machine)]);
+  coldReads.mock.resetCalls();
+  assert.equal(lookup().target.itemId, 'prompt-10');
+  assert.equal(coldReads.mock.calls.length, 0);
+  reopened.clear(latest);
+  assert.equal(lookup().target.itemId, null);
+  reopened.save(first, { text: 'Restored' });
+  assert.deepEqual(lookup().target, first);
+});
+
+test('existing numbered drafts are indexed once, even with a missing earlier slot', async t => {
+  const store = fixture(t), base = { ...target, threadId: null };
+  const legacy = { ...base, itemId: 'prompt-3' };
+  store.save(legacy, { text: 'Before upgrade' });
+  fs.unlinkSync(store.promptFile(base.machine));
+  await store.migratePrompts();
+  const reopened = new DraftStore(store.directory);
+  const reads = t.mock.method(fs.promises, 'readFile');
+  await reopened.migratePrompts();
+  assert.equal(reads.mock.calls.length, 0);
+  assert.deepEqual(reopened.newChatDrafts(base).target, legacy);
+});
+
+test('missing or damaged prompt indexes rebuild from intact drafts after migration', async t => {
+  const store = fixture(t), base = { ...target, threadId: null };
+  const latest = { ...base, itemId: 'prompt-3' };
+  store.save(latest, { text: 'Still here', images: [image] });
+  await store.migratePrompts();
+  const file = store.promptFile(base.machine);
+  for (const damage of [null, '{', '{}', '{"bad":"value"}']) {
+    if (damage === null) fs.unlinkSync(file);
+    else fs.writeFileSync(file, damage);
+    const reopened = new DraftStore(store.directory);
+    await reopened.migratePrompts();
+    assert.equal(reopened.newChatDrafts({ ...base, projectId: 'other' }).target.itemId, null);
+    assert.deepEqual(reopened.newChatDrafts(base).target, latest);
+    assert.equal(reopened.read(latest).images[0].url, image.url);
+    assert.deepEqual(Object.values(JSON.parse(fs.readFileSync(file, 'utf8'))), [[3]]);
+  }
+});
+
+test('migration writes one sorted prompt index per machine regardless of draft count', async t => {
+  const store = fixture(t), base = { ...target, threadId: null };
+  const machines = [base.machine, 'access:second'];
+  for (const machine of machines) {
+    for (let i = 1; i <= 50; i++) {
+      const legacy = { ...base, machine, itemId: 'prompt-' + i };
+      store.write(path.join(store.folder(legacy), 'draft.json'), { version: 1, target: legacy, text: 'Legacy', images: [] });
+    }
+  }
+  const writes = t.mock.method(store, 'write');
+  await store.migratePrompts();
+  assert.equal(writes.mock.calls.length, machines.length + 1);
+  for (const machine of machines) {
+    assert.equal(writes.mock.calls.filter(call => call.arguments[0] === store.promptFile(machine)).length, 1);
+    assert.equal(store.newChatDrafts({ ...base, machine }).target.itemId, 'prompt-50');
+  }
+});
+
+test('the first edit after declining a draft preserves a prompt that synced meanwhile', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), base = { ...target, threadId: null }, changed = [];
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, value => changed.push(value));
+  store.save(base, { text: 'Original' });
+  const first = store.newChatDrafts(base).nextTarget;
+  new DraftStore(store.directory).save(first, { text: 'Synced', images: [image] });
+  const event = {};
+  ipc.emit('save-new-prompt', event, base, { text: 'Edited', images: [image] });
+  const created = event.returnValue.value;
+  assert.equal(created.target.itemId, 'prompt-2');
+  assert.deepEqual(changed, [created.target]);
+  assert.equal(store.read(created.target).revision, created.revision);
+  assert.equal(store.read(created.target).text, 'Edited');
+  assert.equal(store.read(first).text, 'Synced');
+  assert.equal(store.read(first).images[0].url, image.url);
+  assert.equal(store.read(base).text, 'Original');
+});
+
+test('failed sync capture retries the saved prompt once without allocating another slot or reviving deleted text', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), base = { ...target, threadId: null };
+  ipc.handle = ipc.on;
+  const captured = [], errors = [];
+  let offline = true, namespace = 'original';
+  const retry = registerDraftIpc(ipc, store, () => {}, error => errors.push(error), value => {
+    if (offline) throw new Error('Outbox unavailable');
+    captured.push(value);
+  }, () => namespace);
+  const save = text => {
+    const event = {};
+    ipc.emit('save-new-prompt', event, base, { text });
+    const created = event.returnValue.value;
+    assert.equal(store.read(created.target).revision, created.revision);
+    return created.target;
+  };
+  const saved = save('Edited'), removed = save('Temporary');
+  assert.equal(errors.length, 2);
+  store.clear(removed);
+  offline = false;
+  namespace = 'other'; retry();
+  assert.deepEqual(captured, []);
+  namespace = 'original'; retry(); retry();
+  assert.deepEqual(captured, [saved]);
+  assert.deepEqual(store.list().map(value => value.text), ['Edited']);
+});
+
+test('draft retries survive restart with the latest edit and its stale baseline', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), event = {};
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, () => { throw new Error('Outbox unavailable'); });
+  ipc.emit('save-new-prompt', event, { ...target, threadId: null }, { text: 'First' });
+  const saved = event.returnValue.value.target;
+  ipc.emit('save-draft', event, saved, { text: 'Second' }, { text: 'Older' });
+  assert.equal(event.returnValue.value, true);
+  ipc.emit('save-draft', event, saved, { text: 'Latest' }, { text: 'Second' });
+  assert.equal(event.returnValue.value, true);
+  const captured = [];
+  const retryAfterRestart = () => {
+    const fresh = new DraftStore(store.directory), next = new EventEmitter();
+    next.handle = next.on;
+    const retry = registerDraftIpc(next, fresh, () => {}, () => {}, (value, stale) => captured.push([fresh.read(value).text, stale]));
+    retry();
+  };
+  retryAfterRestart(); retryAfterRestart();
+  assert.deepEqual(captured, [['Latest', true]]);
+});
+
+test('an interrupted replacement preserves a pending draft from the previous app version', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const original = fixture(t), ipc = new EventEmitter(), event = {};
+  ipc.handle = ipc.on;
+  original.save(target, { text: 'Still pending' });
+  const { revision } = original.read(target);
+  original.write(path.join(original.directory, 'pending-captures.json'), [{ target, revision, namespace: null, stale: true }]);
+  const store = new DraftStore(original.directory);
+  registerDraftIpc(ipc, store, () => {});
+  fs.mkdirSync(path.join(store.folder(target), 'draft.json.tmp'));
+  ipc.emit('save-draft', event, target, { text: 'Failed replacement' });
+  assert.ok(event.returnValue.error);
+  const fresh = new DraftStore(store.directory), captured = [];
+  ipc.removeAllListeners();
+  const retry = registerDraftIpc(ipc, fresh, () => {}, assert.fail,
+    (value, stale) => captured.push([fresh.read(value).text, stale]));
+  retry(); retry();
+  assert.deepEqual(captured, [['Still pending', true]]);
+  assert.equal(new DraftStore(store.directory).pendingCaptures.size, 0);
+});
+
+test('a failed last-draft marker still returns the committed prompt slot', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), event = {}, captured = [];
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, value => captured.push(value));
+  const marker = store.lastFile(target.machine) + '.tmp';
+  fs.mkdirSync(marker, { recursive: true });
+  const log = t.mock.method(console, 'error', () => {});
+  ipc.emit('save-new-prompt', event, { ...target, threadId: null }, { text: 'First' });
+  assert.ifError(event.returnValue.error);
+  const saved = event.returnValue.value.target;
+  assert.equal(saved.itemId, 'prompt-1');
+  assert.deepEqual(captured, [saved]);
+  assert.equal(log.mock.calls.length, 1);
+  fs.rmdirSync(marker);
+  ipc.emit('save-draft', event, saved, { text: 'Edited' });
+  assert.equal(store.last(target.machine).draft.text, 'Edited');
+  assert.equal(store.list().length, 1);
+});
+
+test('new chat previews find the latest slot without changing the last active conversation', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), base = { ...target, threadId: null };
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {});
+  store.save({ ...base, itemId: 'prompt-2' }, { text: 'Latest', images: [image] });
+  store.save(target, { text: 'Active conversation' });
+  const read = mode => {
+    const event = {};
+    ipc.emit('read-draft', event, base, mode);
+    return event.returnValue.value;
+  };
+  const images = t.mock.method(store, 'readImages');
+  assert.equal(read('choose-provider').draft.text, 'Latest');
+  assert.equal(images.mock.calls.length, 0);
+  assert.equal(read('new-chat-preview').draft.images[0].url, image.url);
+  assert.equal(store.last(target.machine).target.threadId, target.threadId);
+  assert.equal(read('new-chat').draft.text, 'Latest');
+  assert.equal(store.last(target.machine).target.itemId, 'prompt-2');
+});
+
 test('moving a new-chat draft preserves its contents and images before removing its old copy', t => {
   const store = fixture(t); const fresh = { ...target, threadId: null };
   store.save(fresh, { text: 'Not accepted yet', images: [image], hours: 24, repeatHours: 6, model: '', effort: '', explicitDefault: true, mode: 'default', access: 'workspace-write' });
@@ -231,6 +442,10 @@ test('pending sends keep their own images and survive newer drafts, restarts and
   assert.equal(restarted.read(target).recovery, undefined);
   assert.equal(restarted.read(target).recoveredTurnId, undefined);
   assert.deepEqual(restarted.pendingTurns(target), []);
+  assert.equal(fs.existsSync(store.pendingFolder(target)), false);
+  store.hold(target, 'third');
+  store.settle(target, 'third', 'confirm');
+  assert.equal(fs.existsSync(store.pendingFolder(target)), false);
 });
 
 test('reopened ZCode sends retain their prompt and log version without reading attachments', t => {
@@ -244,6 +459,61 @@ test('reopened ZCode sends retain their prompt and log version without reading a
   assert.equal(held.historyEpoch, 'old');
   assert.equal(held.sourceCommandId, 'original');
   assert.equal(held.attachmentCount, 1);
+});
+
+test('a failed source recovery check leaves no duplicate draft to upload after a move', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), source = { ...target, threadId: null, itemId: 'prompt-1' };
+  store.save(source, { text: 'Original' });
+  const revision = store.read(source).revision;
+  store.prepareCapture(source, revision, null);
+  const file = store.capturePath(draftKey(source)), read = fs.readFileSync;
+  const failure = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (path === file) throw new Error('Temporary read failure');
+    return read(path, ...args);
+  });
+  t.mock.method(console, 'error', () => {});
+  const fresh = new DraftStore(store.directory);
+  failure.mock.restore();
+  const ipc = new EventEmitter(), event = {}, uploaded = [];
+  ipc.handle = ipc.on;
+  const retry = registerDraftIpc(ipc, fresh, () => {}, () => {}, value => uploaded.push(draftKey(value)));
+  ipc.emit('move-draft', event, source, target, revision);
+  assert.match(event.returnValue.error, /recover this pending draft/);
+  assert.equal(fresh.read(source).text, 'Original');
+  assert.equal(fresh.read(target), null);
+  retry();
+  assert.deepEqual(uploaded, [draftKey(source)]);
+});
+
+for (const stage of ['source removal', 'destination cleanup']) test(`a failed ${stage} rolls back the destination before draft retries`, t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), source = { ...target, threadId: null, itemId: 'prompt-1' };
+  store.save(source, { text: 'Original', images: [image] });
+  const revision = store.read(source).revision;
+  store.prepareCapture(source, revision, null);
+  const ipc = new EventEmitter(), event = {}, uploaded = [];
+  ipc.handle = ipc.on;
+  const retry = registerDraftIpc(ipc, store, () => {}, () => {}, value => uploaded.push(draftKey(value)));
+  const cleanup = stage === 'destination cleanup';
+  const method = cleanup ? 'readdirSync' : 'rmSync', original = fs[method];
+  const failure = t.mock.method(fs, method, (folder, ...args) => {
+    if (folder === store.folder(cleanup ? target : source)) {
+      if (!cleanup) fs.unlinkSync(path.join(folder, store.metadata(source).images[0].file));
+      throw new Error(stage);
+    }
+    return original(folder, ...args);
+  });
+  ipc.emit('move-draft', event, source, target, revision);
+  failure.mock.restore();
+  assert.equal(event.returnValue.error, stage);
+  assert.equal(store.pendingCaptures.has(draftKey(target)), false);
+  assert.equal(store.read(target), null);
+  assert.equal(store.last(source.machine).draft.images[0].url, image.url);
+  retry();
+  assert.deepEqual(uploaded, [draftKey(source)]);
 });
 
 test('moving a composer draft checks its revision and preserves existing destination drafts', t => {
