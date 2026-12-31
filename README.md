@@ -12,7 +12,7 @@
 2. **Choose where the code runs.** Start locally with an installed, signed-in CLI. For a server, click the machine card at the bottom left, choose **Remote machine · SSH**, and connect to an account with the CLI installed and signed in.
 3. **Open a project.** Codex is enabled by default. Enable Claude Code or ZCode under **Settings → Coding agents**, then choose **New conversation**, a folder, and a model. To [hand off an idle chat](docs/guide.md#coding-agents), pick a model under another agent and send your next message.
 
-[Android 10+ setup](android/README.md) uses the APK and a shared Codex server over SSH. The three-agent workspace runs on desktop.
+On mobile, [install the Android APK](android/README.md) or [build the iPhone app](ios/README.md). Both connect over SSH to a companion running Codex or Claude Code. The three-agent workspace runs on desktop.
 
 ## Give the agent its next task while it works
 

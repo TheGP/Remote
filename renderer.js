@@ -841,6 +841,7 @@ function connectionLabels() {
   const name = agentName();
   $('server-host').textContent = local ? 'This machine' : state.options.host;
   $('machine-badge').textContent = local ? 'LOCAL' : 'REMOTE';
+  if (api?.mobile) $('prompt').placeholder = `Message ${name}…`;
   $('welcome-eyebrow').textContent = local ? `${name.toUpperCase()} ON YOUR MACHINE` : 'A LOCAL WINDOW TO YOUR SERVER';
   $('welcome-description').textContent = `Talk to ${name} here. Your code and commands run on ${local ? 'this' : 'your remote'} machine.`;
   $('workspace-label').textContent = local ? 'Local workspace' : 'Server workspace';

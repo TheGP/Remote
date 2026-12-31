@@ -9,6 +9,8 @@ body[data-mobile] .mobile-drawer-toggle { flex:none; width:40px; height:40px; pa
 body[data-mobile].drawer-open .mobile-drawer-toggle { position:fixed; top:8px; left:calc(min(85vw,320px) + 6px); z-index:11; background:var(--surface); }
 body[data-mobile] main > header { gap:8px; padding:8px; align-items:center; }
 body[data-mobile] main > header h1 { font-size:14px; }
+body[data-mobile] main > header > div:not(.header-actions) { min-width:0; }
+body[data-mobile] .subtitle :is(.tiny-dot, .remote-badge) { flex-shrink:0; }
 body[data-mobile] .header-actions { margin-left:auto; gap:4px; }
 body[data-mobile] #mark-finished, body[data-mobile] #conversation-note { display:none; }
 body[data-mobile] #timeline, body[data-mobile] .compose-area { padding-left:10px; padding-right:10px; }
