@@ -1,10 +1,12 @@
 package com.thegp.remotecodex
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -37,12 +39,15 @@ private const val assetHost = "appassets.androidplatform.net"
 private const val assetOrigin = "https://" + assetHost
 private const val appPage = assetOrigin + "/assets/index.html"
 private const val selectKeyRequest = 1
+private const val microphoneRequest = 2
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private val worker = Executors.newSingleThreadExecutor()
     private val profileStore by lazy { getSharedPreferences("server-profile", MODE_PRIVATE) }
     private val pairingKey by lazy { PairingKey(this) }
+    private val dictation by lazy { Dictation.of(this) }
+    private var microphoneAllowed: ((Boolean) -> Unit)? = null
     private var transport: SshTransport? = null
     private var transportError: String? = null
     private var pairing = false
@@ -172,6 +177,15 @@ class MainActivity : Activity() {
                 try { startActivity(Intent(Intent.ACTION_VIEW, target)); answer(reply, id, JSONObject.NULL) }
                 catch (_: Exception) { answer(reply, id, error = "Could not open the link.") }
             }
+            "app/dictation" -> {
+                dictation.onChange = { status ->
+                    web.keepScreenOn = dictation.listening
+                    post(reply, JSONObject().put("notification", JSONObject().put("method", "dictation/changed").put("params", status)).toString())
+                }
+                dictation.act(data.optString("action"), ::askForMicrophone)
+                web.keepScreenOn = dictation.listening
+                answer(reply, id, dictation.status())
+            }
             "app/connect" -> {
                 val options = loadProfile()
                 if (options == null) { answer(reply, id, false); return }
@@ -216,6 +230,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun askForMicrophone(answer: (Boolean) -> Unit) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { answer(true); return }
+        microphoneAllowed = answer
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), microphoneRequest)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != microphoneRequest) return
+        // An empty answer means that the question was interrupted, not refused.
+        if (grantResults.isNotEmpty()) microphoneAllowed?.invoke(grantResults[0] == PackageManager.PERMISSION_GRANTED)
+        microphoneAllowed = null
+    }
+
     private fun answer(reply: JavaScriptReplyProxy, id: Long, result: Any = JSONObject.NULL, error: String? = null, deliveryUnknown: Boolean = false) {
         val message = JSONObject().put("id", id)
         if (error == null) message.put("result", result) else message.put("error", error)
@@ -251,6 +279,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         foreground = false
+        // Android gives the microphone to apps on screen only. What was said so far is still written down.
+        dictation.stop()
         if (::web.isInitialized) {
             web.evaluateJavascript("window.pauseRemoteAndroid?.()", null)
             web.onPause()
@@ -261,6 +291,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         trustDialog?.dismiss()
+        if (!isChangingConfigurations) dictation.onChange = null
         if (::web.isInitialized) web.destroy()
         worker.shutdown()
         super.onDestroy()
