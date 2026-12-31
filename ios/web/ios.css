@@ -19,10 +19,57 @@ body[data-mobile] .controls select { text-overflow:ellipsis; }
   body[data-mobile].drawer-open .header-actions { visibility:hidden; }
   body[data-mobile].drawer-open main::after { content:''; position:fixed; inset:0; z-index:9; background:#0006; }
 }
-body[data-mobile] dialog { max-height:calc(100dvh - var(--inset-top) - var(--inset-bottom) - 24px); }
+/* Windows are centred in the part of the screen that nothing else uses, so the clock never covers their buttons.
+   Naming the two that set their own size makes these limits count for them as well. */
+body[data-mobile] :is(dialog, #shortcut-dialog, #image-preview-dialog) {
+  top:var(--inset-top); right:var(--inset-right); bottom:var(--inset-bottom); left:var(--inset-left);
+  max-width:calc(100vw - var(--inset-left) - var(--inset-right) - 24px); max-height:calc(100dvh - var(--inset-top) - var(--inset-bottom) - 24px);
+}
+body[data-mobile] .dialog-heading .icon-button { flex:none; width:44px; height:44px; margin:-8px -8px -8px 8px; font-size:26px; }
 body[data-mobile] .new-chat kbd { display:none; }
 body[data-mobile] button, body[data-mobile] .thread { -webkit-tap-highlight-color:transparent; }
 body[data-mobile] .thread, body[data-mobile] #shortcut-buttons button { -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; }
+
+/* Opens the Mac's screen. The picture is a display. */
+body[data-mobile] #mac-screen { position:relative; flex:none; width:44px; padding:0; color:transparent; }
+body[data-mobile] #mac-screen::before {
+  content:''; position:absolute; inset:0; background:var(--muted);
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4.500' width='18' height='12' rx='2'/%3E%3Cpath d='M9 20h6M12 16.500v3.500'/%3E%3C/svg%3E") center/21px no-repeat;
+}
+
+/* The message box, and its one-line form while reading. See controls.js. */
+body[data-mobile] #composer { border-radius:22px; padding:12px 12px 8px 16px; box-shadow:0 4px 20px #0000000d; }
+body[data-mobile] #send { width:38px; height:38px; border-radius:50%; }
+body[data-mobile] #prompt { field-sizing:content; min-height:48px; max-height:38dvh; }
+/* The options stay on one line. More of them than fit can be reached by swiping. */
+body[data-mobile] .composer-bottom { align-items:center; }
+body[data-mobile] .composer-bottom .controls { flex-wrap:nowrap; min-width:0; overflow-x:auto; scrollbar-width:none; }
+body[data-mobile] .controls > * { flex:none; }
+body[data-mobile] .controls select { flex:0 1 auto; min-width:64px; max-width:124px; font-size:13px; field-sizing:content; }
+/* A shield leaves room for the other options. It turns red with full access. */
+body[data-mobile] .controls #permissions {
+  flex:none; order:1; width:34px; min-width:0; padding:0; appearance:none; color:transparent; background:var(--muted);
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3l7.5 2.6v5.6c0 4.6-3 8-7.5 9.8-4.5-1.8-7.5-5.2-7.5-9.8V5.6zM8.5 9.8l2.200 2.200-2.200 2.200M12.800 14.200h2.800'/%3E%3C/svg%3E") center/23px no-repeat;
+}
+body[data-mobile] .controls #permissions:has(option[value=danger-full-access]:checked) { background:var(--error); }
+body[data-mobile].composer-compact :is(#prompt-shortcuts, .composer-bottom .controls, #send-time, #activity:empty) { display:none; }
+body[data-mobile].composer-compact #composer { display:flex; align-items:center; gap:4px; padding:4px 5px 4px 18px; border-radius:26px; }
+body[data-mobile].composer-compact #prompt { flex:1; min-width:0; field-sizing:fixed; height:24px; min-height:0; padding:0; line-height:24px; white-space:nowrap; overflow:hidden; }
+
+/* A closed iPhone Duo: iOS shows the header's buttons in the strip beside the chat, below the clock. */
+[data-rail] body[data-mobile] main > header { z-index:1; position:relative; min-height:0; padding-left:calc(16px + var(--inset-left)); border-bottom:0; }
+[data-rail] body[data-mobile] main > header::after {
+  content:''; position:absolute; top:100%; left:0; right:0; height:20px; background:linear-gradient(var(--bg), transparent); pointer-events:none;
+}
+[data-rail] body[data-mobile] main > header h1 { font-size:17px; }
+[data-rail] body[data-mobile] :is(.mobile-drawer-toggle, #choose-project, #mac-screen) { display:none; }
+[data-rail] body[data-mobile] #conversation-info { position:absolute; opacity:0; pointer-events:none; }
+[data-rail] body[data-mobile] :is(#conversation-usage-tooltip, #conversation-sync-tooltip, #conversation-sync-panel) {
+  top:calc(var(--inset-top) + 12px) !important; left:auto !important; right:calc(var(--inset-right) + 12px); max-width:calc(100vw - var(--inset-left) - var(--inset-right) - 24px);
+}
+[data-rail] body[data-mobile] #usage-panel {
+  left:auto !important; right:calc(var(--inset-right) + 12px); max-width:calc(100vw - var(--inset-left) - var(--inset-right) - 24px);
+}
 
 /* Open iPhone Duo, iPad, and wide windows: the conversations stay beside the chat. Keep in step with remoteCodexWide. */
 @media (min-width:640px) {
@@ -35,9 +82,9 @@ body[data-mobile] .thread, body[data-mobile] #shortcut-buttons button { -webkit-
   /* A half-open Duo held like a book: one pane on each side of the fold. */
   [data-fold=vertical] body[data-mobile] .sidebar { width:var(--fold-start); }
   [data-fold=vertical] body[data-mobile] main { margin-left:calc(var(--fold-end) - var(--fold-start)); }
-  [data-fold=vertical] body[data-mobile] dialog { margin-left:calc(var(--fold-end) + 12px); max-width:calc(100vw - var(--fold-end) - var(--inset-right) - 24px); }
+  [data-fold=vertical] body[data-mobile] :is(dialog, #shortcut-dialog, #image-preview-dialog) { left:var(--fold-end); max-width:calc(100vw - var(--fold-end) - var(--inset-right) - 24px); }
 }
 
 /* A half-open Duo standing like a laptop: read above the fold, write below it. */
 [data-fold=horizontal] body[data-mobile] .compose-area { margin-top:calc(var(--fold-end) - var(--fold-start)); min-height:max(0px, calc(100dvh - var(--fold-end))); }
-[data-fold=horizontal] body[data-mobile] dialog { margin-top:calc(var(--inset-top) + 8px); max-height:calc(var(--fold-start) - var(--inset-top) - 16px); }
+[data-fold=horizontal] body[data-mobile] :is(dialog, #shortcut-dialog, #image-preview-dialog) { bottom:calc(100% - var(--fold-start)); max-height:calc(var(--fold-start) - var(--inset-top) - 16px); }

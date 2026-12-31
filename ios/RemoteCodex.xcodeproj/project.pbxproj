@@ -10,6 +10,7 @@
 		A10000000000000000000001 /* NIOCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000011 /* NIOCore */; };
 		A10000000000000000000002 /* NIOPosix in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000012 /* NIOPosix */; };
 		A10000000000000000000003 /* NIOSSH in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000013 /* NIOSSH */; };
+		A10000000000000000000004 /* CTranscribe in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000016 /* CTranscribe */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -64,6 +65,7 @@
 				A10000000000000000000001 /* NIOCore in Frameworks */,
 				A10000000000000000000002 /* NIOPosix in Frameworks */,
 				A10000000000000000000003 /* NIOSSH in Frameworks */,
+				A10000000000000000000004 /* CTranscribe in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -122,6 +124,7 @@
 				A10000000000000000000011 /* NIOCore */,
 				A10000000000000000000012 /* NIOPosix */,
 				A10000000000000000000013 /* NIOSSH */,
+				A10000000000000000000016 /* CTranscribe */,
 			);
 			productName = RemoteCodex;
 			productReference = A10000000000000000000021 /* RemoteCodex.app */;
@@ -175,6 +178,7 @@
 			packageReferences = (
 				A10000000000000000000014 /* XCRemoteSwiftPackageReference "swift-nio" */,
 				A10000000000000000000015 /* XCRemoteSwiftPackageReference "swift-nio-ssh" */,
+				A10000000000000000000017 /* XCLocalSwiftPackageReference "TranscribeCpp" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A10000000000000000000052 /* Products */;
@@ -215,6 +219,7 @@
 			);
 			name = "Copy the shared chat page";
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/web",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -381,6 +386,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		A10000000000000000000017 /* XCLocalSwiftPackageReference "TranscribeCpp" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = TranscribeCpp;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		A10000000000000000000014 /* XCRemoteSwiftPackageReference "swift-nio" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -415,6 +427,10 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000015 /* XCRemoteSwiftPackageReference "swift-nio-ssh" */;
 			productName = NIOSSH;
+		};
+		A10000000000000000000016 /* CTranscribe */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = CTranscribe;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

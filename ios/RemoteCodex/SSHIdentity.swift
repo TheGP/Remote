@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import NIOSSH
-import Security
 
 let maxPrivateKeyBytes = 64 * 1024
 
@@ -124,43 +123,12 @@ private struct WireReader {
     }
 }
 
-/// Private keys stay on this device and are never part of a backup.
+/// The keys that were pasted for single servers. They stay on this iPhone.
 enum IdentityStore {
-    private static let service = "com.thegp.remotecodex.ssh"
-    static let phoneAccount = "phone"
-
-    private static func query(_ account: String) -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
-    }
-
     static func load(_ account: String) throws -> SSHIdentity? {
-        var request = query(account)
-        request[kSecReturnData] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw IdentityError.keychain(status) }
-        return try JSONDecoder().decode(SSHIdentity.self, from: data)
+        try Keychain.phone.read(account).map { try JSONDecoder().decode(SSHIdentity.self, from: $0) }
     }
 
-    static func save(_ identity: SSHIdentity, account: String) throws {
-        let value: [CFString: Any] = [
-            kSecValueData: try JSONEncoder().encode(identity),
-            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        var status = SecItemUpdate(query(account) as CFDictionary, value as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(query(account).merging(value) { $1 } as CFDictionary, nil)
-        }
-        guard status == errSecSuccess else { throw IdentityError.keychain(status) }
-    }
-
-    static func delete(_ account: String) { SecItemDelete(query(account) as CFDictionary) }
-
-    static func phoneIdentity() throws -> SSHIdentity {
-        if let saved = try load(phoneAccount) { return saved }
-        let created = SSHIdentity.generate()
-        try save(created, account: phoneAccount)
-        return created
-    }
+    static func save(_ identity: SSHIdentity, account: String) throws { try Keychain.phone.write(JSONEncoder().encode(identity), account) }
+    static func delete(_ account: String) { Keychain.phone.delete(account) }
 }
