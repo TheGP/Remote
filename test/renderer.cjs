@@ -5172,6 +5172,21 @@ async function checks(makeAndroidBridge) {
   api.savePreferences = savePreferenceRpc; $('error').hidden = true;
   applyTheme('invalid-theme'); check(document.documentElement.dataset.theme === 'system', 'Invalid theme did not fall back safely');
   await savePreferences({ theme: 'system' });
+  {
+    const previousLogo = api.logo, asked = [];
+    let kept = 'clover';
+    api.logo = async name => { asked.push(name); if (name) kept = name; return kept; };
+    await showLogo();
+    check($('logo-select').value === 'clover' && $('logo-select').closest('#settings-dialog') && !$('logo-select').closest('form'), 'Settings do not show the logo of this device');
+    $('logo-select').value = 'classic'; await $('logo-select').onchange();
+    check(kept === 'classic' && $('logo-select').value === 'classic' && !$('logo-select').disabled, 'The chosen logo was not saved');
+    api.logo = async () => { throw new Error('No logo today'); };
+    $('logo-select').value = 'clover'; await $('logo-select').onchange();
+    check($('logo-select').value === 'classic' && !$('error').hidden && !$('logo-select').disabled, 'Settings show a logo that could not be set');
+    api.logo = previousLogo; $('error').hidden = true;
+    check(asked.length === 2 && asked[0] === undefined, 'Opening settings changed the logo');
+    results.push('settings show the logo that this device keeps, change it, and go back when that fails');
+  }
   results.push('all six explicit themes have distinct palettes, persist across reloads, override system colors, and handle failed saves');
 
   resetThread(); state.active.clear(); state.queues.clear(); state.owned.clear();

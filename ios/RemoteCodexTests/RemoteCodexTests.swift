@@ -134,7 +134,7 @@ struct MobileBridgeTests {
               typeof crypto.randomUUID === 'function' && !!crypto.subtle &&
               typeof openRouterClient === 'function' && typeof shortcutFiles === 'function' &&
               typeof window.remoteCodexConnect === 'function' &&
-              document.querySelector('.mobile-settings').open;
+              !!document.querySelector('.mobile-settings #logo-select') && document.querySelector('.mobile-settings').open;
         })()
         """)
         #expect(ready as? Bool == true)

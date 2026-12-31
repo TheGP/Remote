@@ -2,7 +2,7 @@
 
 Remote runs on iOS 18 or newer. Connect over SSH to a Mac or Linux server and choose a Codex, Claude Code or ZCode model in a new chat.
 
-- Tap the server card for theme, completion volume, notifications, shortcut import/export and workflow setup.
+- Tap the server card for theme, logo, completion volume, notifications, shortcut import/export and workflow setup.
 - Add an optional OpenRouter key in Settings. It stays in Keychain. Titles send up to 4,000 characters of the first prompt, and workflow checks send your rules and the agent’s reply. Charges may apply.
 - Add notes, mark chats finished, attach photos with **+**, and edit and resend messages in Codex or ZCode. Photos are resized to JPEG with a 300 KiB limit per photo and 600 KiB per message.
 - Long-press a Codex chat to clone or archive it. Open the archive in the sidebar to restore it.

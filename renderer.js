@@ -823,6 +823,17 @@ $('theme-select').onchange = async () => {
   try { await savePreferences({ theme }); }
   catch (error) { if (document.documentElement.dataset.theme === theme) applyTheme(previous); showError(error); }
 };
+// Each device keeps its own choice, so the app stores it and not the preferences.
+let logo = 'classic';
+async function showLogo(choice) {
+  if (!api.logo) return;
+  const control = $('logo-select');
+  control.disabled = true;
+  try { logo = await api.logo(choice); }
+  catch (error) { showError(error); }
+  finally { control.value = logo; control.disabled = false; }
+}
+$('logo-select').onchange = () => showLogo($('logo-select').value);
 $('file-opener').onchange = async () => {
   const control = $('file-opener'); const previous = preferences.fileOpener || 'vscode';
   control.disabled = true;
@@ -9172,6 +9183,7 @@ function openSettings() {
   machineView?.refresh();
   fillSettings(state.options); $('settings-error').textContent = '';
   fillScheduleSharing().catch(showError);
+  void showLogo();
   if (!api.mobile) refreshAndroidCompanionIssue().catch(showError);
   $('settings-dialog').showModal();
 }

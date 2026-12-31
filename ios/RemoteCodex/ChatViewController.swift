@@ -398,6 +398,8 @@ final class ChatViewController: UIViewController {
             UIApplication.shared.open(link) { [weak self] opened in
                 if opened { self?.answer(id, NSNull()) } else { self?.fail(id, "Could not open the link.") }
             }
+        case "app/logo":
+            chooseLogo(params["name"] as? String, for: id)
         case "app/dictation":
             dictation.act(params["action"] as? String ?? "")
             answer(id, dictation.status)
@@ -498,6 +500,20 @@ final class ChatViewController: UIViewController {
         closeTransport()
         AwayTrace.note("connection closed while open")
         send(["notification": ["method": "connection/closed", "params": ["message": message, "retry": hasAnswered] as [String: Any]]])
+    }
+
+    /// iOS keeps the choice itself, and tells the person about each change.
+    private func chooseLogo(_ name: String?, for id: Int) {
+        let app = UIApplication.shared
+        let shown = app.alternateIconName == nil ? "classic" : "clover"
+        guard let name, name != shown else { answer(id, shown); return }
+        let page = page
+        app.setAlternateIconName(name == "clover" ? "Clover" : nil) { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.page == page else { return }
+                if error == nil { self.answer(id, name) } else { self.fail(id, "iOS could not change the logo.") }
+            }
+        }
     }
 
     private func answer(_ id: Int, _ result: Any) { send(["id": id, "result": result]) }

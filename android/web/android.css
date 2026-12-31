@@ -60,7 +60,7 @@ body[data-mobile] .workflow-controls { flex-wrap:wrap; }
 body[data-mobile] #scheduled-messages > div { flex-wrap:wrap; }
 
 body[data-mobile] .mobile-settings { grid-template-columns:minmax(0,1fr); }
-body[data-mobile] .mobile-settings #theme-select { width:100%; min-height:44px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:7px; padding:8px; font-size:16px; }
+body[data-mobile] .mobile-settings select { width:100%; min-height:44px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:7px; padding:8px; font-size:16px; }
 body[data-mobile] .mobile-settings .sound-setting { margin:0; }
 body[data-mobile] .mobile-settings #completion-volume { min-width:0; }
 body[data-mobile] #thread-menu { z-index:12; max-height:90dvh; overflow:auto; }

@@ -62,6 +62,8 @@ Default access is **Workspace access** with approval prompts. **Read only** prev
 
 Choose a theme in **Settings → Theme**: System, Light, Dark, Purple, Claude Code, Nord, or Midnight. Themes change colors immediately, keep the same fonts, and persist after restarting. Click **Done** to close settings. **Save & connect** appears only when connection settings change or Codex is disconnected.
 
+Choose the app’s icon in **Settings → Logo**: R (the default) or Clover. Each device keeps its own choice. On a computer it changes the icon of the running app, while the icon of the closed app in the Finder or on the desktop stays the R.
+
 **Settings → Sound on completion** is enabled by default. A quiet half-second chime plays when a chat finishes, including background chats. Intermediate queued turns, failures, interruptions, and duplicate events stay silent; nearby completions share one chime. Use the **Volume** slider (0–100%, default 50%) and **Preview** to choose a comfortable level, or turn sound off. The volume updates live and survives restarting without reconnecting chats; Preview shows playback failures, and playback diagnostics use the existing bounded log.
 
 Questions and approval requests also play the chime and replace the working spinner with an amber dot. The open chat shows **Waiting for your answer** or **Waiting for your approval** until you respond. Queued messages keep waiting for the current turn to finish; answering resumes the working indicator.

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -205,6 +206,8 @@ class MainActivity : Activity() {
             "app/cancelRouter" -> tools.cancelRouter(data.optLong("id"))
             "app/router", "app/import", "app/export", "app/image" ->
                 tools.handle(id, request.getString("method"), data) { result, error -> answer(reply, id, result, error) }
+            "app/logo" -> runCatching { chooseLogo(data.optString("name")) }
+                .fold({ answer(reply, id, it) }, { answer(reply, id, error = "Android could not change the logo.") })
             "app/pair" -> { showPairing(); answer(reply, id, JSONObject.NULL) }
             "app/copy" -> {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Remote", data.optString("text")))
@@ -270,6 +273,19 @@ class MainActivity : Activity() {
                 } catch (failure: Exception) { answer(reply, id, error = failure.message ?: "Could not send the request.") }
             }
         }
+    }
+
+    /** Each logo is an entry of its own for the home screen, and only the chosen one is switched on. */
+    private fun chooseLogo(name: String): String {
+        val classic = ComponentName(this, "com.thegp.remotecodex.LogoClassic")
+        val clover = ComponentName(this, "com.thegp.remotecodex.LogoClover")
+        if (name.isNotEmpty()) {
+            require(name == "classic" || name == "clover")
+            val (shown, hidden) = if (name == "clover") clover to classic else classic to clover
+            packageManager.setComponentEnabledSetting(shown, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
+            packageManager.setComponentEnabledSetting(hidden, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+        }
+        return if (packageManager.getComponentEnabledSetting(clover) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) "clover" else "classic"
     }
 
     private fun askForMicrophone(answer: (Boolean) -> Unit) {

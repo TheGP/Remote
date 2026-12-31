@@ -374,6 +374,7 @@
       return text === null ? null : shortcutFiles(validResponseRules).parseShortcutFile(text, existing);
     },
     pickImage: () => request('app/image'),
+    logo: name => request('app/logo', name ? { name } : {}),
     validateResend: (params, editToken) => {
       // Reserve space for any request ID allocated while the history reloads.
       serialize(Number.MAX_SAFE_INTEGER, 'rpc', { method: 'turn/start', params, editToken });
@@ -671,6 +672,7 @@
     });
     option('Import or export shortcuts', () => shareShortcuts());
     settings.append(document.querySelector('label[for="theme-select"]'), document.getElementById('theme-select'),
+      document.querySelector('label[for="logo-select"]'), document.getElementById('logo-select'),
       document.querySelector('.sound-setting'), document.querySelector('.sound-volume'));
     option(window.remoteCodexIOS ? 'iPhone notifications' : 'Android notifications', () => request('app/notifications'));
     const hint = document.createElement('p');
@@ -685,6 +687,7 @@
       hint.hidden = !connected || !needsUpgrade && profile.recurringSchedules;
       hint.textContent = needsUpgrade ? 'Reconnect the updated desktop to upgrade the companion for archive, restore and cloning.'
         : 'Enable dispatchSchedules on the companion to schedule and repeat messages.';
+      void showLogo();
       settings.showModal();
     };
     document.querySelector('#connect').onclick = () => window.connectAndroid();
