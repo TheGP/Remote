@@ -1,6 +1,20 @@
 # Remote for Android
 
-The Android app reuses the desktop chat renderer and connects to a shared Codex server over SSH. It targets Android 10 and newer with an updated System WebView. It includes shared conversation pins, pinned messages, shortcuts, and schedules. Drafts and ordinary follow-ups are kept on the phone. File editing, image attachments, local Codex, and ZCode are outside this build.
+The Android app reuses the desktop chat renderer and connects to a shared Codex server over SSH. It targets Android 10 and newer with an updated System WebView. It shares pins, notes, finished conversations, shortcuts and schedules with the desktop through the companion. Drafts and ordinary follow-ups stay on the phone. Choose a Codex, Claude Code or ZCode model in a new chat. Each agent runs on the server.
+
+## Using the phone app
+
+- Tap the server card in the sidebar to open Settings. **Add OpenRouter key** stores the key encrypted with Android Keystore. The phone calls OpenRouter directly. Naming unnamed chats sends up to 4,000 characters of the first prompt. Workflow checks send the configured rules, condition and agent reply. Charges may apply.
+- Choose **Review & fix workflow** in Settings to preview and save a five-iteration template. You can change its steps and limits, or use **+ → Workflow** for a custom workflow. Running and queued workflows keep their SSH session open when you switch apps or lock the screen. They still need a network connection and stop if you force-close Remote or Android terminates it.
+- Long-press a conversation to **Clone** or **Archive** it. Open the archive icon next to Refresh in the sidebar to search and **Restore** conversations. Archive changes also apply on the shared Codex server.
+- In Settings, choose a theme, preview the completion sound or change its volume. These preferences stay on the phone. Open **Android notifications** to allow workflow status and completion notifications.
+- **Import or export shortcuts** in Settings uses the Android file picker. Select individual shortcuts or all of them. Review imported instructions before saving.
+- Tap **Add note** or **Mark finished** in the conversation header. **Edit & resend** replaces the selected prompt and removes later replies. Changes to files remain.
+- Tap **+** beside the model to attach a photo. Android resizes photos to JPEG, up to 300 KiB each and 600 KiB per message.
+- Tap the usage meter to see available Codex or ZCode reset credits. **Use reset** asks for confirmation and checks availability again before spending the credit.
+- With server schedule delivery enabled, choose a delayed send time and a repeat interval. The server continues the schedule when the phone is offline.
+
+Reconnect the updated desktop to upgrade an app-managed companion. The first upgrade restarts that service and retains the previous bundle. Manual installations need the updated companion files and a service restart.
 
 ## Build
 
@@ -16,6 +30,14 @@ The debug APK is under `android/app/build/outputs/apk/debug/`. The **Android APK
 ## Companion on the shared server
 
 Connect the desktop app to the SSH account with **Shared Codex server** enabled. On Linux with systemd, Node.js 24, and a signed-in Codex CLI, Remote installs and starts the Android companion automatically. It uses the desktop's sync database when it is on the same SSH profile. If the sync folder changes or setup fails, check the Android companion message in desktop Settings. The Android app can then connect to the same account.
+
+### Add ZCode or Claude Code to either phone app
+
+On a Mac, use the [Mac companion installer](../ios/README.md#zcode-on-a-mac). On a new Linux installation the companion picks up agents enabled in the desktop SSH profile. Sign in to each CLI as the server user first.
+
+For an existing installation, update the companion, then set `"zcode": true` or `"claude": true` in `~/.config/remote-codex-android/config.json`. Set `zcodePath` or `claudePath` to the absolute executable path if needed. Restart the Linux service with `systemctl --user restart remote-codex-android` when it is idle, then reconnect the phone. The existing config is preserved on upgrades.
+
+Codex supports archive, restore and cloning. ZCode supports editing and steering. A running Claude Code or ZCode reply stays on the server if the phone disconnects. Reopen the chat to see the reply or answer a pending question.
 
 ### Manual setup
 

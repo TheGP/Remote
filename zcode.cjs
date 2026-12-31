@@ -49,6 +49,9 @@ const titlePrompt = row => parseSkillLinks(row?.text || '').plain.slice(0, 4000)
 const activePhase = phase => ['prewarming', 'running'].includes(phase);
 const turnStatus = state => ({ running: 'inProgress', completedSuccess: 'completed', completedInterrupted: 'interrupted', failed: 'failed' })[state] || 'inProgress';
 const terminalTurn = state => ['completedSuccess', 'completedInterrupted', 'failed'].includes(state);
+const idleConversation = current => current && ['draft', 'completedSuccess', 'completedInterrupted', 'error'].includes(current.control.phase) && current.control.canStop === false
+  && ![current.queue?.items, current.pendingCommands, current.pendingInteractions, current.control.activeWorks].some(items => items?.length)
+  && !current.rows.window.some(row => row.kind === 'turnHeader' && !terminalTurn(row.state));
 const changed = (before, after) => before !== after && JSON.stringify(before) !== JSON.stringify(after);
 const skillToken = /(^|\s)\$([a-zA-Z_][\w:.-]*)(?=\s|$)/g;
 const editSkillToken = /(^|[\s(])\$([a-zA-Z_][\w:.-]*)(?=$|[\s,!?;…、。！？；，\p{Pd}\p{Pe}\p{Pf}])/gu;
@@ -191,9 +194,7 @@ class WorkspaceRuntime extends EventEmitter {
     const pending = [slot.state.queue?.items, slot.state.pendingCommands, slot.state.control.activeWorks].some(items => items?.some(item => item.sourceCommandId === review.commandId || item.commandId === review.commandId));
     const failed = ['failed', 'rejected', 'stale', 'noop'].includes(entry?.result?.status) && entry.result.reasonCode !== 'fault.command.queryUnavailable';
     const current = refreshed && slot.state;
-    const idle = current && ['draft', 'completedSuccess', 'completedInterrupted', 'error'].includes(current.control.phase) && current.control.canStop === false
-      && ![current.queue?.items, current.pendingCommands, current.pendingInteractions, current.control.activeWorks].some(items => items?.length)
-      && !current.rows.window.some(row => row.kind === 'turnHeader' && !terminalTurn(row.state));
+    const idle = idleConversation(current);
     if (terminalTurn(entry?.turn?.state) || !entry?.turn && (failed && !pending || entry?.result === 'unknown' && idle)) this.reviews.delete(sessionId);
   }
   async refreshConversation(topic, slot) {
@@ -533,7 +534,7 @@ class ZCodeConnection extends EventEmitter {
     const id = canonicalThreadId(runtime.cwd, state.sessionId), beforeRows = new Map((previous?.rows.window || []).map(row => [row.rowId, row]));
     const historySequence = state.seq, historyEpoch = state.logEpoch;
     if (previous && (snapshot || previous.logEpoch !== historyEpoch)) this.notify('thread/historyChanged', { threadId: id });
-    let prompts;
+    let prompts, workContinues;
     for (const row of state.rows.window) {
       const before = beforeRows.get(row.rowId);
       if (before === row) continue;
@@ -550,7 +551,10 @@ class ZCodeConnection extends EventEmitter {
           const sourceCommandId = row.sourceCommandId || prompts.byTurn.get(rowTurnKey(row));
           // The terminal header can arrive in the same frame as the first user row.
           const prompt = stopped && prompts.byCommand.get(sourceCommandId);
-          this.notify(row.state === 'running' ? 'turn/started' : 'turn/completed', { threadId: id, turn: { id: key, status, historyEpoch, ...(sourceCommandId && { sourceCommandId }),
+          if (status === 'completed') workContinues ??= Boolean(state.queue?.autoDrain && state.queue.items?.length) ||
+            state.rows.window.some(item => item.kind === 'turnHeader' && item.state === 'running');
+          this.notify(row.state === 'running' ? 'turn/started' : 'turn/completed', { threadId: id, ...(status === 'completed' && { workContinues }),
+            turn: { id: key, status, historyEpoch, ...(sourceCommandId && { sourceCommandId }),
             ...(prompt && { items: [mapItem(id, prompt)] }), ...(row.state === 'failed' && state.control.lastError ? { error: { message: state.control.lastError.message } } : {}) } });
         }
         continue;
@@ -605,7 +609,10 @@ class ZCodeConnection extends EventEmitter {
           this.notify('mcpServer/elicitation/request', { ...params, message: native.prompt, requestedSchema: native.schema }, requestId); continue;
         }
         request.questions = native.questions?.length ? native.questions : [{ question: native.prompt, header: 'Question', options: (native.options || []).map(option => ({ label: option.label, value: option.optionId })) }];
-        this.notify('item/tool/requestUserInput', { ...params, questions: request.questions.map((question, index) => ({ id: String(index), header: question.header, question: question.question, isSecret: native.sensitive === true, options: question.options.map(option => ({ label: option.label, description: option.description || '' })) })) }, requestId);
+        this.notify('item/tool/requestUserInput', { ...params, questions: request.questions.map((question, index) => ({
+          id: String(index), header: question.header, question: question.question, isSecret: native.sensitive === true,
+          multiSelect: question.multiSelect === true, options: (question.options || []).map(option => ({ label: option.label, description: option.description || '' }))
+        })) }, requestId);
       } else if (native.kind === 'permission') {
         if (runtime.reviews.has(state.sessionId)) {
           this.rejectRequest(requestId).catch(error => this.notify('error', { threadId: id, message: `Could not decline an approval during read-only review: ${error.message}` }));
@@ -949,7 +956,7 @@ class ZCodeConnection extends EventEmitter {
       const answers = {};
       for (const [index, question] of request.questions.entries()) {
         const values = result.answers?.[String(index)]?.answers || [];
-        const mapped = values.map(value => question.options.find(option => option.label === value)?.value ?? value);
+        const mapped = values.map(value => question.options?.find(option => option.label === value)?.value ?? value);
         answers[question.question] = question.multiSelect ? mapped : mapped.join('\n');
       }
       answer = { action: 'accept', content: { answers } };
@@ -967,6 +974,18 @@ class ZCodeConnection extends EventEmitter {
     if (!request) throw new Error('This ZCode request is no longer pending.');
     if (request.interaction.kind === 'permission') return this.respond(id, { decision: 'decline' });
     await request.runtime.command(request.state.sessionId, 'resolveInteraction', { interactionId: request.interaction.interactionId, answer: { action: 'decline' } });
+  }
+  releaseIdleWorkspaces() {
+    if (!this.ready || this.requests.size) return;
+    for (const [cwd, { runtime }] of this.runtimes) {
+      if (!runtime.started || runtime.pending.size || runtime.reviews.size) continue;
+      const busy = [...runtime.topics].some(([topic, { state, subscribing }]) =>
+        subscribing || topic.startsWith('conversation/') && (!idleConversation(state) || state.backgroundWorks?.length || state.goal) ||
+        topic.startsWith('sessions-index/') && state?.sessions?.some(session => activePhase(session.phase) || session.hasBackgroundWork));
+      if (busy) continue;
+      this.runtimes.delete(cwd);
+      runtime.close();
+    }
   }
   disconnect() {
     this.ready = false; this.session = null;

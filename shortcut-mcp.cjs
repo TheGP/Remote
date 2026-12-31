@@ -13,7 +13,7 @@ const fields = {
     properties: {
       condition: { ...text, maxLength: 2000, description: 'Goal for OpenRouter to check after each reply.' },
       steps: { type: 'array', minItems: 1, maxItems: 10, items: text },
-      maxIterations: { type: 'integer', minimum: 1, maximum: 10, default: 5 },
+      maxIterations: { type: 'integer', minimum: 1, maximum: 50, default: 5 },
       usePreviousReply: { type: 'boolean' },
       previousReplyPrompt: { ...text, maxLength: 4000, description: 'Required when usePreviousReply is true.' },
       evaluationPrompt: { ...text, maxLength: 4000 },

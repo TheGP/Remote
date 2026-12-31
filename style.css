@@ -209,3 +209,13 @@ header{height:auto;min-height:64px}header>div:first-child{min-width:0}#conversat
 ::highlight(conversation-match){background:#ffe193;color:#352300}
 ::highlight(conversation-current){background:#ff9d41;color:#1a1307}
 #helpers{margin:4px 0 6px;border:1px solid var(--border);border-radius:10px;font-size:13px}#helpers>summary{padding:7px 11px;cursor:pointer;color:var(--muted)}#helpers.busy>summary{color:var(--fg)}.helper-list{max-height:min(40vh,320px);overflow:auto;border-top:1px solid var(--border)}.helper>summary{display:flex;align-items:center;gap:9px;padding:7px 11px;cursor:pointer;list-style:none}.helper>summary::-webkit-details-marker{display:none}.helper-mark{flex:none;width:12px;text-align:center;color:var(--muted)}.helper[data-status=running] .helper-mark{height:12px;border:2px solid var(--border);border-top-color:var(--fg);border-radius:50%;animation:helper-turn 1s linear infinite}.helper[data-status=failed] .helper-mark{color:light-dark(#b3261e,#ff8a80)}.helper-text{flex:1;min-width:0;display:grid}.helper-title,.helper-activity{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.helper-activity,.helper-time{color:var(--muted);font-size:12px}.helper-time{flex:none;font-variant-numeric:tabular-nums}.helper pre{margin:0;padding:4px 11px 10px 32px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:var(--muted)}@keyframes helper-turn{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:reduce){.helper[data-status=running] .helper-mark{animation:none}}#unfinished{max-width:860px;margin:0 auto 20px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.async-question{display:none}
+#messages>.has-questions:not(:has(~.userMessage))>.message-body{display:none}
+#messages>.has-questions:not(:has(~.userMessage))>.async-question{display:block}
+.question-group{overflow-wrap:anywhere}
+.question-group+.question-group{margin-top:10px}
+.question-group p{margin:0 0 8px;color:var(--fg)}
+.question-group a{color:var(--accent)}
+.question-group label{display:flex;align-items:baseline;gap:8px;color:var(--fg);font-size:12px;margin:4px 0;padding:6px 9px;border:1px solid var(--border);border-radius:6px;cursor:pointer}
+.question-group label:hover,.question-group label:has(:checked){background:var(--accent-bg);border-color:var(--accent)}
+.question-group label input{width:auto;margin:0;padding:0;flex:none;accent-color:var(--accent)}

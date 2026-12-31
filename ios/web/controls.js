@@ -13,7 +13,7 @@
     screen.setAttribute('aria-label', 'Mac screen');
     screen.addEventListener('click', () => window.remoteCodexScreen());
     find('choose-project').before(screen);
-    const menu = [['choose-project', 'Choose project'], ['conversation-info', 'Token usage'], ['open-settings', 'Macs and servers']];
+    const menu = [['choose-project', 'Choose project'], ['conversation-info', 'Token usage'], ['open-settings', 'Settings']];
     let described = '';
     function describe() {
       const controls = {

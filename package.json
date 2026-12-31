@@ -12,7 +12,7 @@
     "package:mac": "electron-packager . \"Remote\" --icon=assets/icon.icns --platform=darwin --app-bundle-id=com.electron.remote-codex --out=dist --overwrite --asar --ignore=\"^/(dist|artifacts|test|scripts|ios|mac-screen|mac-computer)(/|$)|^/android/(?!companion(/|$))|^/assets/icon-concepts(/|$)|^/(README[.]md|AGENTS[.]md)$\"",
     "postpackage:mac": "node scripts/mac-output.cjs",
     "package:win": "electron-packager . \"Remote\" --icon=assets/icon.ico --platform=win32 --arch=x64 --out=dist --overwrite --asar --ignore=\"^/(dist|artifacts|test|scripts|ios|mac-screen|mac-computer)(/|$)|^/android/(?!companion(/|$))|^/assets/icon-concepts(/|$)|^/(README[.]md|AGENTS[.]md)$\"",
-    "test:renderer": "electron test/renderer-runner.cjs && electron test/drafts-desktop.cjs",
+    "test:renderer": "electron test/renderer-runner.cjs && electron test/drafts-desktop.cjs && electron test/machines-desktop.cjs",
     "install:mac": "node scripts/install-mac.cjs",
     "cleanup:mac": "node scripts/install-mac.cjs --cleanup",
     "companion:mac": "node scripts/companion-mac.cjs"

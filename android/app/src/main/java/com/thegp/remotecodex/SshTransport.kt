@@ -67,9 +67,8 @@ private class CompanionErrors : OutputStream() {
         .filter { it.isNotEmpty() }.toList()
 }
 
-internal class PairingKey(context: Context) {
+internal class PairingKey(context: Context, private val alias: String = "remote-codex-ssh") {
     private val prefs = context.getSharedPreferences("ssh-identity", Context.MODE_PRIVATE)
-    private val alias = "remote-codex-ssh"
     private val crypto by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
 
     private fun encryptionKey(): SecretKey {
@@ -97,13 +96,13 @@ internal class PairingKey(context: Context) {
         } finally { pair.dispose() }
     }
 
-    private fun seal(raw: ByteArray): String {
+    fun seal(raw: ByteArray): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, encryptionKey())
         return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(cipher.doFinal(raw), Base64.NO_WRAP)
     }
 
-    private fun unseal(value: String): ByteArray {
+    fun unseal(value: String): ByteArray {
         val (iv, sealed) = value.split(':', limit = 2)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))

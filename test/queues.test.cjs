@@ -31,14 +31,24 @@ test('queued messages persist through restart with their inputs and settings and
 
 test('a queued workflow keeps its original steps on restart and rejects invalid iteration limits', t => {
   const saved = store(t), draft = queue();
-  const workflowShortcut = { id: 'review', label: 'Review & fix', mode: 'fill', prompt: '$cr', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 5 } };
+  const workflowShortcut = { id: 'review', label: 'Review & fix', mode: 'fill', prompt: '$cr', workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50 } };
   draft.messages.push({ ...draft.messages[0], text: workflowShortcut.label, input: [], workflowShortcut });
   saved.save(draft);
+  assert.equal(JSON.parse(fs.readFileSync(saved.file(draft.key))).messages[1].workflowShortcut.workflow.maxIterations, 10);
   workflowShortcut.workflow.maxIterations = 100;
   assert.throws(() => saved.save(draft), /Invalid prompt shortcuts/);
   const [restored] = saved.list();
   assert.equal(restored.paused, true);
-  assert.deepEqual(restored.messages[1].workflowShortcut.workflow, { condition: 'Clean', steps: ['Fix'], maxIterations: 5 });
+  assert.deepEqual(restored.messages[1].workflowShortcut.workflow, { condition: 'Clean', steps: ['Fix'], maxIterations: 50 });
+  const file = saved.file(draft.key);
+  fs.writeFileSync(file, JSON.stringify({ ...restored, paused: false }));
+  assert.deepEqual(saved.list(), [restored]);
+  const migrated = JSON.parse(fs.readFileSync(file));
+  assert.equal(migrated.messages[1].workflowShortcut.workflow.maxIterations, 10);
+  assert.equal(migrated.paused, false);
+  const save = t.mock.method(saved, 'save');
+  assert.deepEqual(saved.list(), [restored]);
+  assert.equal(save.mock.callCount(), 0);
 });
 
 test('text edits, images larger than localStorage, removal, and machine isolation persist', t => {

@@ -51,12 +51,13 @@ val rendererRoot = rootProject.projectDir.parentFile
 val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
     into(layout.buildDirectory.dir("generated/renderer"))
     from(rendererRoot) {
-        include("index.html", "style.css", "renderer.js", "path-mapping.js", "title-icons.js", "workflow-rules.js", "handoff.js", "assets/completion.wav",
+        include("index.html", "style.css", "renderer.js", "path-mapping.js", "title-icons.js", "workflow-rules.js", "openrouter.js", "shortcut-files.js", "handoff.js", "assets/completion.wav",
             "node_modules/marked/lib/marked.umd.js", "node_modules/dompurify/dist/purify.min.js")
         filesMatching("index.html") {
             filter { line: String ->
-                if (line.contains("src=\"renderer.js\"")) {
-                    "  <link rel=\"stylesheet\" href=\"android.css\">\n  <script src=\"android.js\" defer></script>\n  <script src=\"dictation.js\" defer></script>\n" + line
+                if (line.contains("machine-settings.") || line.contains("src=\"machines.js\"")) ""
+                else if (line.contains("src=\"renderer.js\"")) {
+                    "  <link rel=\"stylesheet\" href=\"android.css\">\n  <script src=\"openrouter.js\" defer></script>\n  <script src=\"shortcut-files.js\" defer></script>\n  <script src=\"android.js\" defer></script>\n  <script src=\"dictation.js\" defer></script>\n" + line
                 } else line
             }
         }

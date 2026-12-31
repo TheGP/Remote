@@ -12,7 +12,7 @@
 2. **Choose where the code runs.** Start locally with an installed, signed-in CLI. For a server, click the machine card at the bottom left, choose **Remote machine · SSH**, and connect to an account with the CLI installed and signed in.
 3. **Open a project.** Codex is enabled by default. Enable Claude Code or ZCode under **Settings → Coding agents**, then choose **New conversation**, a folder, and a model. To [hand off an idle chat](docs/guide.md#coding-agents), pick a model under another agent and send your next message.
 
-On mobile, [install the Android APK](android/README.md) or [build the iPhone app](ios/README.md). Both connect over SSH to a companion running Codex or Claude Code. The three-agent workspace runs on desktop.
+On mobile, [install the Android APK](android/README.md) or [build the iPhone app](ios/README.md). Both connect over SSH to a companion running Codex, Claude Code or ZCode. Choose a model in a new chat to switch agents.
 
 ## Give the agent its next task while it works
 
@@ -50,7 +50,8 @@ Took the wrong approach? **Clone conversation** to explore another solution, or 
 
 | What you want | How to do it |
 | --- | --- |
-| Keep a task running when you close the laptop | Enable [Shared Codex server](docs/guide.md#connections). Codex keeps running on the SSH host. Reconnect from another desktop or Android. |
+| Work locally and on several SSH servers at once | Use [Settings → Add machine](docs/guide.md#connections). Search across machines and switch chats while other tasks keep running. |
+| Keep a task running when you close the laptop | Enable [Shared Codex server](docs/guide.md#connections). Codex keeps running on the SSH host. Reconnect from another desktop, Android or iPhone. |
 | Move a local conversation to another computer | Turn on [Sync](docs/guide.md#conversation-sync) and choose the local project folder on each machine. Full history sync covers Codex. Claude Code and ZCode share app metadata. Project files stay separate. |
 | Find a decision from an older chat | Ask a local Codex or Claude Code agent to “find the webhook chat in Atlas and summarize why we changed delivery.” The [conversation MCP tools](docs/guide.md#conversation-mcp) can search titles and read replies across projects. |
 | Track usage before a long run | Check context and quota beside the prompt. Open the [usage panel](docs/guide.md#usage-and-resets) for reset times and available credits. |

@@ -5,6 +5,15 @@
     try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
   };
   const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+  // Keep image data in input and rebuild matching previews when a queue is restored.
+  function compactImages(message) {
+    if (!message.images?.length) return message;
+    const parts = message.input.filter(part => part.type === 'image');
+    return { ...message, images: message.images.map(({ url, ...image }, i) =>
+      url === parts[i]?.url ? image : { ...image, url }) };
+  }
+  let routerEnabled = false;
+  const workflowChecks = new Map();
   const agent = { id: 'codex', name: 'Codex', enabled: true, available: true, connected: false };
   let profile = read('android-profile', { mode: 'ssh', sharedServer: true, host: 'Shared Codex server', port: 22, cwd: '/', machine: 'access:android-unpaired', agents: [agent] });
   let sequence = 0, connected = false, active = true, attempted = false, configured = false, metadataTask = null, connectTask = null;
@@ -43,22 +52,26 @@
     if (!sending) return new Error(message);
     return Object.assign(new Error('Send was not confirmed. Check the conversation before retrying.'), { sendUnconfirmed: true });
   };
+  const serialize = (id, method, params) => {
+    const line = JSON.stringify({ id, method, params });
+    const limit = method === 'app/export' ? 2 * maxRequestBytes : maxRequestBytes;
+    if (line.length > limit || encoder.encode(line).byteLength > limit) {
+      throw Object.assign(new Error(`The request exceeds the ${limit / maxRequestBytes} MiB limit. Shorten it and try again.`), { requestNotSent: true });
+    }
+    return line;
+  };
   const request = (method, params = {}, signal, onValidated) => {
     const id = ++sequence;
     if (method === 'setPin' || method === 'savePreferences') firstMetadata = null;
-    const sending = method === 'rpc' && ['turn/start', 'turn/steer'].includes(params.method);
+    const sending = method === 'rpc' && ['turn/start', 'turn/steer', 'thread/edit'].includes(params.method);
     let cancel;
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
-      const line = JSON.stringify({ id, method, params });
-      if (line.length > maxRequestBytes || encoder.encode(line).byteLength > maxRequestBytes) {
-        reject(Object.assign(new Error('The request exceeds the 1 MiB limit. Shorten it and try again.'), { requestNotSent: true }));
-        return;
-      }
+      const line = serialize(id, method, params);
       onValidated?.();
       const start = () => {
         let due = Date.now() + 95000;
-        const call = { resolve, reject, sending };
+        const call = { resolve, reject, sending, local: method.startsWith('app/') && method !== 'app/connect' };
         const expire = () => {
           if (Date.now() > due + 5000) {
             // The page was asleep. The answer may be waiting to be delivered right after this.
@@ -69,13 +82,23 @@
           callbacks.delete(id);
           reject(requestFailure('The shared server did not respond.', sending));
         };
-        call.timer = setTimeout(expire, 95000);
+        // A person may take their time with these.
+        if (!['app/image', 'app/import', 'app/export', 'app/routerKey'].includes(method)) call.timer = setTimeout(expire, 95000);
         callbacks.set(id, call);
+        if (method === 'app/router' && signal) {
+          cancel = () => {
+            if (!callbacks.delete(id)) return;
+            clearTimeout(call.timer);
+            reject(signal.reason);
+            bridge.postMessage(JSON.stringify({ id: ++sequence, method: 'app/cancelRouter', params: { id } }));
+          };
+          signal.addEventListener('abort', cancel, { once: true });
+        }
         try { bridge.postMessage(line); }
         catch (error) { callbacks.delete(id); clearTimeout(call.timer); reject(error); }
       };
       if (method.startsWith('app/') || callbacks.size < maxInFlight) { start(); return; }
-      if (method === 'rpc' && params.method === 'turn/start' && !signal) {
+      if (method === 'rpc' && params.method === 'turn/start' && !signal && !params.editToken) {
         reject(Object.assign(new Error('Waiting for a mobile send slot.'), { requestNotSent: true, queueRequired: true }));
         return;
       }
@@ -90,6 +113,26 @@
       drain();
     });
   };
+  let keepingAlive = false, workflowRequest;
+  const draining = new Set();
+  function workflowActivity(running, queues) {
+    let needed = connected && running > 0;
+    for (const queue of queues) {
+      if (!connected || queue.machine !== profile.machine || queue.paused || !queue.messages.length) {
+        draining.delete(queue);
+      } else if (draining.has(queue) || queue.messages.some(message => message.workflowShortcut)) {
+        needed = true;
+      }
+    }
+    if (needed === keepingAlive) return;
+    keepingAlive = needed;
+    const pending = workflowRequest = request('app/workflow', { active: needed });
+    pending.catch(error => {
+      if (workflowRequest !== pending) return;
+      keepingAlive = !needed;
+      showError(error);
+    });
+  }
   const disconnected = (message, paused = false) => {
     if (disconnectReason !== null) return;
     message ||= 'The Android companion connection closed.';
@@ -98,11 +141,14 @@
     waiting.clear();
     connected = false;
     early.clear(); opening = null; firstMetadata = null;
-    for (const call of callbacks.values()) {
+    draining.clear();
+    workflowActivity(0, []);
+    for (const [id, call] of callbacks) {
+      if (call.local) continue;
+      callbacks.delete(id);
       clearTimeout(call.timer);
       call.reject(requestFailure(message, call.sending));
     }
-    callbacks.clear();
     emit({ method: 'connection/closed', params: { message, ...(paused && { paused }) } });
   };
   // After connecting, the page asks for the models, the chat list and the last chat, one after the other. Over a phone's
@@ -181,16 +227,29 @@
   };
   const localPreferences = () => read('android-preferences', {});
   const cachedMetadata = () => read('android-metadata:' + profile.machine, { preferences: {}, pins: [] });
+  async function loadMetadata(target) {
+    const machine = target.machine, seeded = 'android-seeded:' + machine;
+    if (target.seedMarkers && !read(seeded, false)) {
+      const saved = localPreferences();
+      const markers = [
+        ...Object.entries(saved.conversationNotes?.[machine] || {}).filter(([, text]) => text.trim()).map(([id, text]) => ({ kind: 'note', id, value: text.trim() })),
+        ...(saved.finishedThreads?.[machine] || []).map(id => ({ kind: 'finished', id, value: true }))
+      ];
+      // Keep the original phone copy. Seeding never replaces shared edits or deletions.
+      for (let i = 0; i < markers.length; i += 32) {
+        await request('seedMarkers', { machine, markers: markers.slice(i, i + 32) });
+        if (!connected || target !== profile) throw new Error('Connection changed while sharing phone notes.');
+      }
+      write(seeded, true);
+    }
+    const value = await request('metadata');
+    if (profile === target) write('android-metadata:' + machine, value);
+    return value;
+  }
   const refreshMetadata = () => {
     if (!connected) return Promise.resolve(cachedMetadata());
     if (firstMetadata) return firstMetadata;
-    if (!metadataTask) {
-      const scope = profile.machine;
-      metadataTask = request('metadata').then(value => {
-        if (profile.machine === scope) write('android-metadata:' + scope, value);
-        return value;
-      }).finally(() => { metadataTask = null; });
-    }
+    metadataTask ??= loadMetadata(profile).finally(() => { metadataTask = null; });
     return metadataTask;
   };
   const preferences = async () => ({ theme: 'system', startupProjects: {}, ...localPreferences(), ...(await refreshMetadata()).preferences });
@@ -236,6 +295,7 @@
       connected = true;
       connectedAt = Date.now();
       askEarly();
+      document.body.classList.toggle('mobile-archive', server.agents?.some(entry => entry.methods?.includes('thread/unarchive')) === true);
       document.body.classList.toggle('server-scheduling', server.serverScheduling === true);
       setTimeout(() => {
         if (!connected) return;
@@ -251,19 +311,78 @@
     return connectTask;
   };
 
+  const router = () => openRouterClient({ defaultResponseRules, checkActions, previousActions, validResponseRules, workflowSystemPrompt }, routerRequest);
+  const routerRequest = async (_, { body, signal }) => {
+    signal.throwIfAborted();
+    const { status, data } = await request('app/router', { body }, signal);
+    signal.throwIfAborted();
+    return { status, ok: status >= 200 && status < 300, json: async () => data };
+  };
+  async function title(threadId, prompt, alternate) {
+    const target = profile;
+    const current = () => connected && profile === target && routerEnabled;
+    const readName = async () => (await request('rpc', { method: 'thread/read', params: { threadId, includeTurns: false } })).thread.name;
+    const existing = await readName();
+    if (existing || !current()) return existing;
+    const name = await router().generateTitle(prompt, null, routerRequest, alternate);
+    if (!current()) return null;
+    if (!name) return { rejected: true };
+    const latest = await readName();
+    if (latest || !current()) return latest;
+    await request('rpc', { method: 'thread/name/set', params: { threadId, name } });
+    return name;
+  }
   window.agent = {
     mobile: true,
+    workflowActivity,
+    workflowFinished(completed, queue) {
+      // Keep SSH open until any follow-ups behind the workflow have been sent.
+      if (connected && queue?.messages.length) draining.add(queue);
+      request('app/workflowFinished', { completed }).catch(error => showError(error));
+    },
     settings: async () => {
       void compactScheduleJournal().catch(() => {});
       const settings = await request('app/settings');
       configured = settings.configured;
+      routerEnabled = settings.router === true;
       return profile;
     },
     providers: async () => profile.agents ?? [agent],
+    get title() { return routerEnabled ? title : undefined; },
+    get workflowReady() { return routerEnabled; },
+    workflowVerdict: async (condition, reply, options, id) => {
+      if (!routerEnabled) throw new Error('Add an OpenRouter key in Settings to run workflows.');
+      const controller = new AbortController();
+      workflowChecks.set(id, controller);
+      try { return await router().workflowVerdict(condition, reply, null, options, routerRequest, undefined, controller.signal); }
+      finally { workflowChecks.delete(id); }
+    },
+    cancelWorkflowCheck: id => workflowChecks.get(id)?.abort(),
+    get useUsageReset() {
+      if (!profile.usageReset) return undefined;
+      return async ({ machine, provider, model, creditId }) => {
+        const target = profile;
+        if (!connected || !['codex', 'zcode'].includes(provider) || machine !== target.machine) return 'notSubmitted';
+        if (!window.confirm('Use one ' + (provider === 'zcode' ? 'ZCode' : 'Codex') + ' reset on ' + target.host + '? This cannot be undone.')) return 'cancelled';
+        if (!connected || profile !== target) return 'notSubmitted';
+        return request('usageReset', { machine, provider, model, creditId, confirmed: true });
+      };
+    },
+    exportShortcuts: shortcuts => request('app/export', { text: shortcutFiles(validResponseRules).shortcutFile(shortcuts) }),
+    importShortcuts: async existing => {
+      const text = await request('app/import');
+      return text === null ? null : shortcutFiles(validResponseRules).parseShortcutFile(text, existing);
+    },
+    pickImage: () => request('app/image'),
+    validateResend: (params, editToken) => {
+      // Reserve space for any request ID allocated while the history reloads.
+      serialize(Number.MAX_SAFE_INTEGER, 'rpc', { method: 'turn/start', params, editToken });
+    },
     connect,
     rpc: (method, params, context) => {
-      const call = { method, params, provider: context?.provider }, key = earlyKey(call), waiting = early.get(key);
+      const call = { method, params, provider: context?.provider, editToken: context?.editToken }, key = earlyKey(call), waiting = early.get(key);
       const ask = () => request('rpc', { ...call, searchPreview: context?.searchPreview }, context?.signal);
+      if (call.editToken) return ask();
       noteOpening(call);
       early.delete(key);
       return waiting ? waiting.answer.catch(ask) : ask();
@@ -277,12 +396,13 @@
     readImage: async () => { throw new Error('Open remote image attachments on the desktop.'); },
     preferences,
     savePreferences: async (patch, base) => {
-      if (patch.messagePin || Object.hasOwn(patch, 'shortcuts') || patch.shortcutMove) {
-        const saved = await request('savePreferences', { patch, base });
+      if (patch.messagePin || Object.hasOwn(patch, 'shortcuts') || patch.shortcutMove || profile.sharedMarkers && (patch.conversationNote || patch.finishedThread)) {
+        const saved = await request('savePreferences', { patch: patch.shortcuts ? { shortcuts: patch.shortcuts } : patch, base });
         write('android-metadata:' + profile.machine, { ...cachedMetadata(), preferences: saved });
         return { ...localPreferences(), ...saved };
       }
       const saved = localPreferences(), before = localPreferences();
+      if (patch.conversationNote || patch.finishedThread) localStorage.removeItem('android-seeded:' + profile.machine);
       if (patch.conversationNote) {
         const { machine, threadId, text } = patch.conversationNote;
         saved.conversationNotes ||= {};
@@ -356,12 +476,23 @@
       const target = read('android-last-draft:' + machine, null);
       return target ? { target, draft: draft(target) || { text: '', images: [] } } : null;
     },
-    draftIndicators: async (machine, ids) => ids.filter(threadId => draft({ machine, kind: 'composer', threadId })?.text?.trim()),
-    queues: async () => Object.values(read('android-queues', {})),
+    draftIndicators: async (machine, ids) => ids.filter(threadId => {
+      const saved = draft({ machine, kind: 'composer', threadId });
+      return saved?.text?.trim() || saved?.images?.length;
+    }),
+    queues: async () => {
+      const queues = Object.values(read('android-queues', {}));
+      for (const queue of queues) for (const message of queue.messages) {
+        if (!message.images?.length) continue;
+        const parts = message.input.filter(part => part.type === 'image');
+        message.images.forEach((image, i) => { image.url ??= parts[i]?.url; });
+      }
+      return queues;
+    },
     saveQueue: async queue => {
       const before = read('android-queues', {});
       const next = { ...before };
-      if (queue.messages.length) next[queue.key] = queue; else delete next[queue.key];
+      if (queue.messages.length) next[queue.key] = { ...queue, messages: queue.messages.map(compactImages) }; else delete next[queue.key];
       write('android-queues', next);
       const removed = before[queue.key]?.messages.filter(message => !queue.messages.some(saved => saved.draftId === message.draftId));
       if (removed?.length) {
@@ -397,7 +528,9 @@
     scheduleMessage: async (message, hours) => {
       const target = profile;
       const draftId = typeof message.draftId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(message.draftId) ? message.draftId : null;
-      const identity = JSON.stringify([target.machine, message.thread.id, hours, message.input, message.turnSettings]);
+      if (message.repeatHours && !target.recurringSchedules) throw new Error('Update the Android companion before scheduling repeats.');
+      const fields = value => [value.input, value.turnSettings, ...(value.repeatHours ? [value.repeatHours] : [])];
+      const identity = JSON.stringify([target.machine, message.thread.id, hours, ...fields(message)]);
       const key = await scheduleKey(identity);
       if (!connected || profile !== target) throw new Error('Reconnect before scheduling this message.');
       const inFlight = draftId ? `${draftId}:${key}` : key;
@@ -425,7 +558,8 @@
           const entries = read(scheduleJournal, []);
           if (entries.some(entry => entry.id === id)) write(scheduleJournal, entries.filter(entry => entry.id !== id));
         };
-        const result = await request('scheduleCreate', { message, hours, id }, undefined, () => {
+        const wire = compactImages(message);
+        const result = await request('scheduleCreate', { message: wire, hours, id }, undefined, () => {
           const entries = read(scheduleJournal, []);
           if (!known && !draftId) write(scheduleJournal, [...entries, { key, id }]);
           if (known && draftId && !known.draftId) {
@@ -436,11 +570,11 @@
           throw error;
         });
         if (draftId && result.status) {
-          const payload = JSON.stringify([message.input, message.turnSettings]);
+          const payload = JSON.stringify(fields(message));
           const text = message.input.length === 1 && message.input[0]?.type === 'text' && message.input[0].text;
-          const matches = result.message && JSON.stringify([result.message.input, result.message.turnSettings]) === payload ||
+          const matches = result.message && JSON.stringify(fields(result.message)) === payload ||
             result.requestHash && result.requestHash === await scheduleKey(payload) ||
-            !result.message && !result.requestHash && typeof text === 'string' && result.prompt === text.trim();
+            !message.repeatHours && !result.message && !result.requestHash && typeof text === 'string' && result.prompt === text.trim();
           if (!matches) throw new Error('A schedule already exists for this draft. Check Scheduled messages or conversation history. Your current changes were kept.');
         }
         const queue = draftId && read('android-queues', {})[`${target.machine}:${message.thread.id}`];
@@ -453,7 +587,7 @@
     scheduledTask: (id, token) => request('scheduleGet', { id, token }),
     editScheduledTask: (id, patch, token) => request('scheduleEdit', { id, patch, token }),
     cancelScheduledTask: id => request('scheduleCancel', { id }),
-    sendScheduledTaskNow: id => request('scheduleRunNow', { id }),
+    sendScheduledTaskNow: (id, expectedRun) => request('scheduleRunNow', { id, expectedRun }),
     dismissScheduledTask: id => {
       if (!window.confirm('Have you checked the history for this delivery?')) return;
       return request('scheduleDismiss', { id });
@@ -469,6 +603,7 @@
   };
   window.resumeRemoteAndroid = () => {
     active = true;
+    if (connected && typeof updateWorkflowActivity === 'function') updateWorkflowActivity();
     if (!configured || !attempted || connected || connectTask || typeof state === 'undefined') return;
     // An attempt that the pause interrupted needs a moment to end.
     if (state.connecting) setTimeout(() => { if (active) window.resumeRemoteAndroid(); }, 100);
@@ -505,7 +640,53 @@
     sidebar.addEventListener('click', event => {
       if (event.target.closest('.thread,#new-chat,.project-new')) drawer(false);
     });
-    document.querySelector('#open-settings').onclick = () => request('app/pair');
+    for (const id of ['clone-conversation', 'archive-conversation']) {
+      document.getElementById(id).addEventListener('click', () => drawer(false));
+    }
+    const settings = document.createElement('dialog');
+    settings.className = 'mobile-settings';
+    settings.setAttribute('aria-label', 'Settings');
+    const option = (label, action) => {
+      const button = document.createElement('button');
+      button.className = 'subtle';
+      button.textContent = label;
+      button.onclick = async () => { settings.close(); try { await action(); } catch (error) { showError(error); } };
+      settings.append(button);
+      return button;
+    };
+    option(window.remoteCodexIOS ? 'Macs and servers' : 'Shared server', () => request('app/pair'));
+    const key = option('OpenRouter', async () => {
+      routerEnabled = await request('app/routerKey');
+      if (routerEnabled && connected) renderThreads();
+    });
+    option('Review & fix workflow', () => {
+      const existing = promptShortcuts().find(entry => entry.workflow && entry.label === 'Review & fix');
+      if (existing) return editShortcut(existing.id);
+      editShortcut();
+      selectShortcutTab($('workflow-tab'));
+      $('shortcut-label').value = 'Review & fix';
+      $('workflow-prompt').value = 'Review the current changes for bugs, warnings and actionable suggestions. Report findings only. Do not edit files.';
+      $('workflow-condition').value = 'The review found no unresolved bugs, warnings or actionable suggestions.';
+      renderWorkflowSteps(['Fix the review findings and actionable suggestions. Keep the changes minimal and run the relevant tests.']);
+    });
+    option('Import or export shortcuts', () => shareShortcuts());
+    settings.append(document.querySelector('label[for="theme-select"]'), document.getElementById('theme-select'),
+      document.querySelector('.sound-setting'), document.querySelector('.sound-volume'));
+    option(window.remoteCodexIOS ? 'iPhone notifications' : 'Android notifications', () => request('app/notifications'));
+    const hint = document.createElement('p');
+    hint.className = 'muted';
+    settings.append(hint);
+    option('Close', () => {});
+    document.body.append(settings);
+    document.querySelector('#open-settings').onclick = () => {
+      key.textContent = routerEnabled ? 'OpenRouter · Key saved' : 'Add OpenRouter key';
+      const archive = document.body.classList.contains('mobile-archive');
+      const needsUpgrade = !archive && profile.agents?.some(entry => entry.id === 'codex' && entry.enabled);
+      hint.hidden = !connected || !needsUpgrade && profile.recurringSchedules;
+      hint.textContent = needsUpgrade ? 'Reconnect the updated desktop to upgrade the companion for archive, restore and cloning.'
+        : 'Enable dispatchSchedules on the companion to schedule and repeat messages.';
+      settings.showModal();
+    };
     document.querySelector('#connect').onclick = () => window.connectAndroid();
     addEventListener('keydown', event => { if (event.key === 'Escape') drawer(false); });
     document.querySelector('main').addEventListener('click', event => {

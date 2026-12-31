@@ -45,6 +45,23 @@ async function history(f) {
   return thread;
 }
 const commands = f => f.requests.filter(request => request.method === 'v4/command');
+test('mobile idle cleanup keeps active ZCode work, unanswered questions and native queues', async t => {
+  const f = await fixture(t);
+  await history(f);
+  const runtime = await f.connection.runtime(f.directory);
+  const { state } = runtime.topics.get('conversation/history-session');
+  for (const list of [state.control.activeWorks, state.pendingInteractions, state.pendingCommands, state.backgroundWorks, state.queue.items]) {
+    list.push({});
+    f.connection.releaseIdleWorkspaces();
+    assert.equal(runtime.closed, false);
+    list.pop();
+  }
+  f.connection.releaseIdleWorkspaces();
+  assert.equal(runtime.closed, true);
+  assert.equal(f.connection.runtimes.size, 0);
+  assert.ok((await f.connection.call('model/list', {})).data.length);
+});
+
 test('slow shortcut setup cannot stall ZCode history and retries on resume', { timeout: 8000 }, async t => {
   const f = await fixture(t);
   const runtime = await f.connection.runtime(f.directory);
@@ -739,7 +756,16 @@ test('ZCode questions preserve answers and permission acceptance grants only the
   const id = question.params.questions[0].id;
   await f.connection.respond(question.id, { answers: { [id]: { answers: ['Alpha'] } } });
   const answer = await until(() => commands(f).find(request => request.params.type === 'resolveInteraction' && request.params.payload.interactionId === 'question-1'));
-  assert.ok(answer.params.payload.answer.content || answer.params.payload.answer.freeText || answer.params.payload.answer.optionId);
+  assert.deepEqual(answer.params.payload.answer.content.answers, { 'Which fixture option?': 'alpha' });
+  f.send({ action: 'interaction', kind: 'userInput', id: 'question-2', questions: [
+    { question: 'Which files?', multiSelect: true, options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] },
+    { question: 'Notes?' }
+  ] });
+  const multi = await until(() => f.notifications.find(n => n.method === 'item/tool/requestUserInput' && n.id !== question.id));
+  assert.equal(multi.params.questions[0].multiSelect, true);
+  await f.connection.respond(multi.id, { answers: { 0: { answers: ['A', 'B'] }, 1: { answers: ['Keep both'] } } });
+  const answered = await until(() => commands(f).find(r => r.params.type === 'resolveInteraction' && r.params.payload.interactionId === 'question-2'));
+  assert.deepEqual(answered.params.payload.answer.content.answers, { 'Which files?': ['a', 'b'], 'Notes?': 'Keep both' });
   f.send({ action: 'interaction', kind: 'permission', id: 'permission-1' });
   const approval = await until(() => f.notifications.find(notification => notification.method === 'item/commandExecution/requestApproval'));
   assert.equal(approval.params.command, 'echo fixture');
@@ -920,6 +946,23 @@ test('ZCode invalidates transcript fragments when the log epoch changes without 
   connection.project({ cwd: '/tmp' }, { ...previous, seq: 3, logEpoch: 'two' }, previous);
   assert.equal(events.length, 1);
   assert.match(events[0], /:fixture$/);
+});
+
+test('ZCode completion uses the same snapshot for queued, promoted and finished work', () => {
+  const connection = new ZCodeConnection(), results = [];
+  connection.on('notification', ({ method, params }) => {
+    if (method === 'turn/completed') results.push(params.workContinues);
+  });
+  const row = { rowId: 1, turnId: 1, kind: 'turnHeader', state: 'running', sourceCommandId: 'first' };
+  const previous = { sessionId: 'fixture', seq: 1, rows: { window: [row] }, control: { phase: 'running' } };
+  const completed = { ...row, state: 'completedSuccess' };
+  const running = { ...row, rowId: 2, turnId: 2, sourceCommandId: 'next' };
+  for (const [items, window] of [[[{ queueItemId: 'next' }], [completed]], [[], [completed, running]], [[], [completed]]]) {
+    connection.project({ cwd: '/tmp', reviews: new Map() }, { ...previous, seq: 2,
+      queue: { items, autoDrain: true }, rows: { window }
+    }, previous);
+  }
+  assert.deepEqual(results, [true, true, false]);
 });
 
 test('ZCode announces a corrected owner even if the turn ends in the same update', () => {

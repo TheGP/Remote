@@ -126,9 +126,11 @@ private struct WireReader {
 /// The keys that were pasted for single servers. They stay on this iPhone.
 enum IdentityStore {
     static func load(_ account: String) throws -> SSHIdentity? {
-        try Keychain.phone.read(account).map { try JSONDecoder().decode(SSHIdentity.self, from: $0) }
+        try data(account).map { try JSONDecoder().decode(SSHIdentity.self, from: $0) }
     }
 
-    static func save(_ identity: SSHIdentity, account: String) throws { try Keychain.phone.write(JSONEncoder().encode(identity), account) }
+    static func data(_ account: String) throws -> Data? { try Keychain.phone.read(account) }
+    static func save(_ identity: SSHIdentity, account: String) throws { try saveData(JSONEncoder().encode(identity), account: account) }
+    static func saveData(_ data: Data, account: String) throws { try Keychain.phone.write(data, account) }
     static func delete(_ account: String) { Keychain.phone.delete(account) }
 }

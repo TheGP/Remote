@@ -3,9 +3,9 @@ const path = require('node:path');
 const { defaultFolder, spawnSsh } = require('./shared-schedules.cjs');
 
 const companionFiles = [
-  'android/companion/server.cjs', 'android/companion/claude.cjs', 'android/companion/relay.cjs', 'android/companion/remote-codex-android.service',
-  'agent-launch.cjs', 'agent-pool.cjs', 'claude-code.cjs', 'diagnostics.cjs', 'mac-tools.cjs', 'model-relay.cjs', 'package.json', 'preferences.cjs', 'providers.cjs', 'queues.cjs',
-  'remote-agent.cjs', 'scheduler.cjs', 'shared-schedules-host.cjs', 'shared-schedules.cjs', 'sync-state.cjs', 'thread-list.cjs', 'title-icons.js', 'token-usage.cjs', 'transport.cjs', 'workflow-rules.js', 'zcode.cjs'
+  'android/companion/server.cjs', 'android/companion/shared-agent.cjs', 'android/companion/relay.cjs', 'android/companion/remote-codex-android.service',
+  'agent-launch.cjs', 'agent-pool.cjs', 'claude-code.cjs', 'diagnostics.cjs', 'mac-tools.cjs', 'model-relay.cjs', 'package.json', 'preferences.cjs', 'shortcut-files.js', 'providers.cjs', 'queues.cjs',
+  'remote-agent.cjs', 'scheduler.cjs', 'shared-schedules-host.cjs', 'shared-schedules.cjs', 'sync-state.cjs', 'thread-list.cjs', 'title-icons.js', 'token-usage.cjs', 'transport.cjs', 'workflow-rules.js', 'zcode.cjs', 'zcode-host.mjs', 'zcode-usage.mjs'
 ];
 const command = `/bin/sh -c 'set -eu; umask 077;
   if [ "$(uname -s)" != Linux ] || ! command -v systemctl >/dev/null 2>&1; then
@@ -53,7 +53,14 @@ function invoke(spawn, options, installer, payload) {
 async function ensureAndroidCompanion(options, sharing, spawn = spawnSsh) {
   const installer = fs.readFileSync(path.join(__dirname, 'android/companion/install.cjs'), 'utf8');
   const checkDatabase = Boolean(sharing?.enabled && sharing.host === options.host && sharing.port === options.port);
-  const profile = { host: options.host, port: options.port, cwd: options.cwd, checkDatabase,
+  const agents = {};
+  for (const id of ['claude', 'zcode']) {
+    const choice = options.providerOptions?.[id];
+    if (!choice?.enabled) continue;
+    agents[id] = true;
+    if (choice.executablePath && path.posix.isAbsolute(choice.executablePath)) agents[id + 'Path'] = choice.executablePath;
+  }
+  const profile = { host: options.host, port: options.port, cwd: options.cwd, checkDatabase, agents,
     folder: checkDatabase ? sharing.folder : defaultFolder };
   const status = await invoke(spawn, options, installer, profile);
   return status.status === 'missing' ? invoke(spawn, options, installer, { ...profile, files: bundledFiles() }) : status;

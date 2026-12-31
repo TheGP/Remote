@@ -1,6 +1,12 @@
 # Remote for iPhone
 
-The iPhone app uses the same chat page as the desktop and Android apps and connects over SSH to the Mac or Linux server where Codex or Claude Code runs. It needs iOS 18 or newer. The scope matches the [Android app](../android/README.md): shared pins, shortcuts and schedules work, while file editing, image attachments and ZCode are outside this build.
+Remote runs on iOS 18 or newer. Connect over SSH to a Mac or Linux server and choose a Codex, Claude Code or ZCode model in a new chat.
+
+- Tap the server card for theme, completion volume, notifications, shortcut import/export and workflow setup.
+- Add an optional OpenRouter key in Settings. It stays in Keychain. Titles send up to 4,000 characters of the first prompt, and workflow checks send your rules and the agent’s reply. Charges may apply.
+- Add notes, mark chats finished, attach photos with **+**, and edit and resend messages in Codex or ZCode. Photos are resized to JPEG with a 300 KiB limit per photo and 600 KiB per message.
+- Long-press a Codex chat to clone or archive it. Open the archive in the sidebar to restore it.
+- Tap the usage meter to check and confirm a Codex or ZCode reset. Enable [server schedule delivery](../android/README.md#server-schedule-delivery) for recurring messages.
 
 On iPhone Duo the layout follows the screen:
 
@@ -32,7 +38,7 @@ Run the unit tests with `xcodebuild test -project ios/RemoteCodex.xcodeproj -sch
 
 On each Mac where the code runs:
 
-1. Install Node.js 24 or newer and sign in to the Codex CLI. For Claude Code, see [below](#claude-code-on-a-mac).
+1. Install Node.js 24 or newer and sign in to the Codex CLI. For other agents, see [Claude Code](#claude-code-on-a-mac) and [ZCode](#zcode-on-a-mac).
 2. Turn on **System Settings > General > Sharing > Remote Login**.
 3. In a checkout of this repository, run `ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci`, then `npm run companion:mac -- --workspace ~/Projects`.
 
@@ -51,6 +57,10 @@ npm run companion:mac -- --on me@other-mac --claude
 Install Node.js 24 or newer and sign in to Claude Code on the target Mac first. The companion uses the same login or existing `~/.config/remote-codex/claude-code.json` settings as Remote on that Mac. Omit `--on` for a local install. The `--workspace` folder is on the target Mac.
 
 A reply keeps running when the phone locks or loses its connection, and an open question is shown again when you return. Archiving and Codex projects are not available for Claude Code chats on the phone: choose a folder with **Browse** instead.
+
+### ZCode on a Mac
+
+Install the ZCode CLI and sign in on the Mac. Run `npm run companion:mac -- --zcode` there, or use `npm run companion:mac -- --on me@other-mac --zcode`. Add `--claude` to enable both. Codex is optional. Existing companion settings are kept.
 
 A sleeping Mac cannot be reached. Away from its network, the phone needs a route to it, such as a VPN. Do not expose SSH to the internet for this.
 
@@ -108,7 +118,7 @@ Linux servers use the [Android companion setup](../android/README.md#companion-o
 
 Add as many servers as you like and switch by tapping the server card under the conversations. To limit the phone’s key to the companion, prefix its line in `authorized_keys` with `restrict,command="/Users/me/.local/share/remote-codex-android/relay"`.
 
-The phone creates its own Ed25519 key. You can paste an Ed25519 or ECDSA key without a passphrase instead. Keys stay in the Keychain of that iPhone. RSA keys and RSA-only servers are not supported.
+The phone creates its own Ed25519 key. Choose **Existing Key** to paste or import an Ed25519 or ECDSA key without a passphrase. Keys stay in the Keychain of that iPhone. RSA keys and RSA-only servers are not supported.
 
 ## Leave the app and get notified
 
@@ -119,6 +129,8 @@ Nothing goes through a push service: the phone listens over its own SSH connecti
 - On iOS 26 and newer, the app may go on for as long as the answer takes. The system shows this as an activity that you can stop.
 - On older versions it is about half a minute. The same applies when iOS ends the activity early. The app then tells you that the AI is still working, and looks again whenever iOS lets it, which can take a while.
 - If you swipe the app away in the app switcher, it cannot notify you.
+
+Workflows send their next step from the phone. The app asks iOS for extra time while one is running, but iOS can end it, so keep the app open for long workflows. Server schedules work while the phone is offline.
 
 If you return within about 20 seconds, or while the AI is still working, the chat is simply still there. After that the app connects again. Meanwhile it shows the chat as you left it, and then adds what is new. Work on the server continues in any case.
 

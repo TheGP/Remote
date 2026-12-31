@@ -7,20 +7,24 @@ body[data-mobile] .sidebar {
 body[data-mobile].drawer-open .sidebar { display:flex; }
 body[data-mobile] .mobile-drawer-toggle { flex:none; width:40px; height:40px; padding:0; }
 body[data-mobile].drawer-open .mobile-drawer-toggle { position:fixed; top:8px; left:calc(min(85vw,320px) + 6px); z-index:11; background:var(--surface); }
-body[data-mobile] main > header { gap:8px; padding:8px; align-items:center; }
+body[data-mobile] main > header { display:grid; grid-template-columns:40px minmax(0,1fr); gap:6px 10px; height:auto; padding:8px 10px; align-items:center; }
+body[data-mobile] main > header > div { min-width:0; }
 body[data-mobile] main > header h1 { font-size:14px; }
-body[data-mobile] main > header > div:not(.header-actions) { min-width:0; }
 body[data-mobile] .subtitle :is(.tiny-dot, .remote-badge) { flex-shrink:0; }
-body[data-mobile] .header-actions { margin-left:auto; gap:4px; }
-body[data-mobile] #mark-finished, body[data-mobile] #conversation-note { display:none; }
+body[data-mobile] .header-actions { grid-column:1/-1; justify-content:flex-end; flex-wrap:wrap; margin:0; gap:6px; }
+body[data-mobile] .header-actions .subtle { font-size:12px; padding:6px 8px; min-height:32px; }
+body[data-mobile] .mobile-settings[open] { display:grid; gap:12px; width:min(90vw,350px); }
+body[data-mobile] .mobile-settings button { min-height:44px; text-align:left; font-size:14px; }
+body[data-mobile] .edit-message { opacity:1; }
+body[data-mobile] .question-group label { font-size:15px; }
 body[data-mobile] #timeline, body[data-mobile] .compose-area { padding-left:10px; padding-right:10px; }
 body[data-mobile] #pinned-messages, body[data-mobile] #requests, body[data-mobile] #error { margin-left:8px; margin-right:8px; }
 body[data-mobile] .message.userMessage { max-width:96%; }
-body[data-mobile] .composer-bottom { align-items:flex-end; gap:4px; }
-body[data-mobile] .composer-bottom .controls { flex:1; }
-body[data-mobile] .controls select { max-width:108px; min-height:34px; }
-body[data-mobile] #send-time { min-height:36px; }
-body[data-mobile] #send { width:40px; height:40px; }
+body[data-mobile] .composer-bottom { align-items:center; flex-wrap:wrap; justify-content:flex-start; gap:4px; }
+body[data-mobile] .composer-bottom .controls { display:contents; }
+body[data-mobile] .controls select { max-width:116px; min-height:34px; font-size:12px; text-overflow:ellipsis; }
+body[data-mobile] #send-time, body[data-mobile] #send-repeat { min-height:36px; font-size:12px; }
+body[data-mobile] #send { width:40px; height:40px; margin-left:auto; }
 /* One width in every state, so the menus beside it never move. */
 #dictate { flex:none; display:grid; place-items:center; align-content:center; gap:3px; width:46px; height:40px; padding:0; border:0; border-radius:10px; background:none; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; line-height:1; }
 #dictate:disabled { opacity:1; }
@@ -30,9 +34,9 @@ body[data-mobile] #send { width:40px; height:40px; }
 #dictate b { width:18px; height:18px; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:dictate-turn .8s linear infinite; }
 @keyframes dictate-turn { to { transform:rotate(1turn); } }
 body[data-mobile] #prompt, body[data-mobile] input, body[data-mobile] textarea { font-size:16px; }
-body[data-mobile] #attach-images, body[data-mobile] .composer-caption,
-body[data-mobile] #open-archive, body[data-mobile] #clone-conversation, body[data-mobile] #archive-conversation,
-body[data-mobile] #recover-edit-drafts, body[data-mobile] .edit-message,
+body[data-mobile] .composer-caption,
+body[data-mobile]:not(.mobile-archive) :is(#open-archive,#clone-conversation,#archive-conversation),
+body[data-mobile] #recover-edit-drafts,
 body[data-mobile] .open-changed-file,
 body[data-mobile]:not(.server-scheduling) #send-time { display:none; }
 body[data-mobile] .edit-message + .message-pin, body[data-mobile] .message-pin { opacity:1; }
@@ -48,3 +52,18 @@ body[data-mobile] #timeline.fetching #messages:empty { visibility:visible; displ
   background:linear-gradient(var(--sidebar) 0 0) 100% 0/72% 46px no-repeat, linear-gradient(var(--sidebar) 0 0) 0 78px/94% 14px no-repeat, linear-gradient(var(--sidebar) 0 0) 0 104px/88% 14px no-repeat,
     linear-gradient(var(--sidebar) 0 0) 0 130px/91% 14px no-repeat, linear-gradient(var(--sidebar) 0 0) 0 156px/56% 14px no-repeat; }
 @keyframes waiting-lines { 50% { opacity:1; } }
+body[data-mobile] .attachment { width:68px; height:68px; }
+body[data-mobile] .attachment img { width:100%; height:100%; object-fit:cover; }
+body[data-mobile] #composer { padding:6px 9px; }
+body[data-mobile] .compose-area { max-height:55dvh; overflow-y:auto; }
+body[data-mobile] .workflow-controls { flex-wrap:wrap; }
+body[data-mobile] #scheduled-messages > div { flex-wrap:wrap; }
+
+body[data-mobile] .mobile-settings { grid-template-columns:minmax(0,1fr); }
+body[data-mobile] .mobile-settings #theme-select { width:100%; min-height:44px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:7px; padding:8px; font-size:16px; }
+body[data-mobile] .mobile-settings .sound-setting { margin:0; }
+body[data-mobile] .mobile-settings #completion-volume { min-width:0; }
+body[data-mobile] #thread-menu { z-index:12; max-height:90dvh; overflow:auto; }
+body[data-mobile] #thread-menu button, body[data-mobile] #archive-list button { min-height:44px; font-size:14px; }
+body[data-mobile] #archive-dialog { width:min(94vw,570px); padding:16px; }
+body[data-mobile] #archive-toast { max-width:calc(100vw - 32px); z-index:12; }

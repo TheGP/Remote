@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { SharedScheduleDatabase } = require('../shared-schedules-host.cjs');
 const { ConversationSync } = require('../conversation-sync.cjs');
-const { StateDatabase, stateKey, hash, blobGraceMs } = require('../sync-state.cjs');
+const { StateDatabase, stateKey, hash, blobGraceMs, storedShortcut } = require('../sync-state.cjs');
 
 const machine = 'access:conversation-host:22';
 const draft = text => ({ text, images: [], model: 'saved-model', effort: 'high', mode: 'default', access: 'read-only' });
@@ -101,6 +101,173 @@ test('legacy shortcut writes preserve workflows and current editors can convert 
   await a.sync.tick();
   await b.sync.tick();
   assert.deepEqual(b.local.get(key), [legacy, updated]);
+});
+
+test('older desktops see at most ten iterations and reordering preserves the full limit', async t => {
+  const { a, b } = fixture(t);
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const simple = { id: 'simple', label: 'Reply', prompt: 'Answer' };
+  const flow = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill', workflow: {
+    condition: 'Clean', steps: ['Fix'], maxIterations: 50, usePreviousReply: false,
+    previousReplyPrompt: 'Start on warnings.', evaluationPrompt: 'Check for warnings.'
+  } };
+  a.edit('shortcuts', 'shortcuts', [flow, simple]);
+  a.restart();
+  await a.sync.tick(); await b.sync.tick();
+  assert.deepEqual(b.local.get(key), [flow, simple]);
+  const legacy = { ...flow, workflow: { ...flow.workflow, maxIterations: 10 } };
+  const saved = b.database.state.get(key);
+  assert.equal(saved.value[0].workflow.maxIterations, 10);
+  b.database.request('state-push', { operations: [operation('shortcuts', 'shortcuts', [simple, legacy], 'legacy', saved.revision)] }, 'old-device');
+  await a.sync.tick();
+  assert.deepEqual(a.local.get(key), [simple, flow]);
+  a.edit('shortcuts', 'shortcuts', [simple, legacy]);
+  await a.sync.tick(); await b.sync.tick();
+  assert.deepEqual(b.local.get(key), [simple, legacy]);
+});
+
+test('existing extended workflows get one new revision and legacy edits use the visible limit', async t => {
+  const { a, b } = fixture(t);
+  const { db } = a.database;
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const flow = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50, evaluationPrompt: 'Check the result.' } };
+  db.exec('PRAGMA recursive_triggers=ON');
+  db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'shortcuts', machine, 'shortcuts', 1, JSON.stringify([flow]), 'previous');
+  db.exec(`DROP TRIGGER preserve_workflow_prompts_v2;
+    CREATE TRIGGER preserve_workflow_prompts_v2 BEFORE INSERT ON sync_entries BEGIN SELECT RAISE(ABORT,'Outdated merge'); END`);
+  new StateDatabase(db);
+  new StateDatabase(db);
+  for (const version of [2, 3]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS preserve_workflow_prompts_v${version} BEFORE INSERT ON sync_entries
+      BEGIN SELECT RAISE(ABORT,'Reinstalled old merge'); END`);
+  }
+  const [entry] = a.database.request('state-pull', { cursor: 1 }, 'previous').result.entries;
+  assert.equal(entry.revision, 2);
+  assert.equal(entry.value[0].workflow.maxIterations, 10);
+  await b.sync.tick();
+  assert.deepEqual(b.local.get(key), [flow]);
+  const edited = { ...flow, workflow: { condition: 'Clean', steps: ['Different task'], maxIterations: 10 } };
+  a.database.request('state-push', { operations: [operation('shortcuts', 'shortcuts', [edited], 'legacy-edit', entry.revision)] }, 'previous');
+  await b.sync.tick();
+  assert.deepEqual(b.local.get(key)[0].workflow, { ...edited.workflow, evaluationPrompt: flow.workflow.evaluationPrompt });
+});
+
+test('a rollback followed by a v2 reconnect cannot copy a hidden limit into edited steps', t => {
+  const { a } = fixture(t);
+  const { db, state } = a.database;
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const flow = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50, evaluationPrompt: 'Verify' } };
+  state.request('state-push', { operations: [operation('shortcuts', 'shortcuts', [flow])] }, 'current');
+  // v3 drops the reservation, then v2 restores missing prompts with a whole-object merge.
+  db.exec(`DROP TRIGGER preserve_workflow_prompts_v2;
+    CREATE TRIGGER preserve_workflow_prompts_v2 BEFORE INSERT ON sync_entries
+    WHEN NEW.kind='shortcuts' AND json_type(NEW.value,'$[0].workflow.evaluationPrompt') IS NULL
+    BEGIN
+      INSERT OR REPLACE INTO sync_entries SELECT key,kind,machine,id,NEW.revision,
+        json_set(NEW.value,'$[0]',json_patch(value->0,NEW.value->0)),NEW.writer FROM sync_entries WHERE key=NEW.key;
+      SELECT RAISE(IGNORE) WHERE changes()>0;
+    END;`);
+  const legacy = { ...flow, workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 10 } };
+  const replace = db.prepare('INSERT OR REPLACE INTO sync_entries VALUES(?,?,?,?,?,?,?)');
+  replace.run(key, 'shortcuts', machine, 'shortcuts', 2, JSON.stringify([legacy]), 'legacy');
+  assert.equal(state.get(key).value[0].workflow.maxIterationsV2, 50);
+  const explicit = { ...legacy, workflow: { ...legacy.workflow, steps: ['Review again'], maxIterationsV2: 50 } };
+  replace.run(key, 'shortcuts', machine, 'shortcuts', 3, JSON.stringify([explicit]), 'previous');
+  assert.equal(state.get(key).value[0].workflow.maxIterationsV2, 50);
+  explicit.workflow.evaluationPrompt = 'Verify';
+  explicit.workflow.steps = ['Check again'];
+  replace.run(key, 'shortcuts', machine, 'shortcuts', 4, JSON.stringify([explicit]), 'previous');
+  assert.deepEqual(state.get(key).value, [explicit]);
+  legacy.workflow.steps = ['Different task'];
+  replace.run(key, 'shortcuts', machine, 'shortcuts', 5, JSON.stringify([legacy]), 'legacy');
+  assert.deepEqual(state.get(key).value[0].workflow, { ...legacy.workflow, evaluationPrompt: 'Verify', maxIterationsV2: 10 });
+  // v2 merges the first workflow's prompt while the second only needs its hidden limit restored.
+  const other = { ...legacy, id: 'other' };
+  const extended = { ...other, workflow: { ...other.workflow, maxIterationsV2: 50 } };
+  const editPair = revision => {
+    replace.run(key, 'shortcuts', machine, 'shortcuts', revision, JSON.stringify([explicit, extended]), 'previous');
+    replace.run(key, 'shortcuts', machine, 'shortcuts', revision + 1, JSON.stringify([legacy, other]), 'legacy');
+    assert.deepEqual(state.get(key).value, [{ ...legacy, workflow: { ...legacy.workflow, evaluationPrompt: 'Verify', maxIterationsV2: 10 } }, extended]);
+  };
+  editPair(6);
+  db.exec('DROP TRIGGER mark_workflow_limits');
+  editPair(8);
+});
+
+test('offline shortcut edits rebase only across an equivalent migration revision', async t => {
+  const { a, b } = fixture(t);
+  const { db } = a.database;
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const flow = { id: 'loop', label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: ['Fix'], maxIterations: 50 } };
+  db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'shortcuts', machine, 'shortcuts', 1, JSON.stringify([flow]), 'old');
+  await a.sync.tick(); await b.sync.tick();
+  const edited = { ...flow, label: 'Offline edit' };
+  a.edit('shortcuts', 'shortcuts', [edited]);
+  b.edit('shortcuts', 'shortcuts', [{ ...flow, label: 'Other edit' }]);
+  new StateDatabase(db);
+  await a.sync.tick();
+  assert.deepEqual(a.sync.conflicts(), []);
+  a.restart();
+  await a.sync.tick(); await b.sync.tick();
+  assert.deepEqual(b.sync.conflicts()[0].remote.value, [edited]);
+  assert.equal(a.sync.state.pending.length, 0);
+});
+
+test('a valid 1 MiB shortcut list stays readable when compatibility fields would exceed the limit', async t => {
+  const { a, b } = fixture(t);
+  const { db } = a.database;
+  const key = stateKey('shortcuts', machine, 'shortcuts');
+  const flows = Array.from({ length: 5 }, (_, i) => ({ id: String(i), label: 'Review', prompt: 'Check', mode: 'fill',
+    workflow: { condition: 'Clean', steps: Array(10).fill('a'.repeat(20000)), maxIterations: 50 } }));
+  for (const flow of flows) flow.prompt += 'x'.repeat(Math.min(19000, 1048576 - Buffer.byteLength(JSON.stringify(flows))));
+  const raw = JSON.stringify(flows);
+  assert.equal(Buffer.byteLength(raw), 1048576);
+  db.prepare('INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'shortcuts', machine, 'shortcuts', 1, raw, 'old');
+  new StateDatabase(db);
+  assert.equal(a.database.state.get(key).revision, 1);
+  await a.sync.tick();
+  const { normalizeShortcuts } = require('../preferences.cjs');
+  flows[0].label = 'Edited';
+  a.edit('shortcuts', 'shortcuts', normalizeShortcuts(flows));
+  await a.sync.tick(); await b.sync.tick();
+  assert.deepEqual(a.sync.queueErrors(), []);
+  assert.deepEqual(b.local.get(key), flows);
+  // Make room for the compatibility fields, then lower the limit as the list fills up.
+  const smaller = structuredClone(flows);
+  smaller[1].prompt = 'Short';
+  a.edit('shortcuts', 'shortcuts', smaller);
+  await a.sync.tick();
+  assert.equal(a.database.state.get(key).value[0].workflow.maxIterationsV2, 50);
+  flows[0].workflow.maxIterations = 10;
+  const almostFull = structuredClone(flows);
+  almostFull[1].prompt = almostFull[1].prompt.slice(76);
+  a.edit('shortcuts', 'shortcuts', normalizeShortcuts(almostFull));
+  // Previous versions saved raw overflow lists without an explicit limit flag.
+  delete a.sync.state.pending[0].explicitWorkflowLimits;
+  a.sync.savePending();
+  a.restart();
+  await a.sync.tick(); await b.sync.tick();
+  assert.deepEqual(b.local.get(key), almostFull);
+  a.edit('shortcuts', 'shortcuts', smaller);
+  await a.sync.tick();
+  a.edit('shortcuts', 'shortcuts', normalizeShortcuts(flows));
+  a.restart();
+  await a.sync.tick(); await b.sync.tick();
+  assert.deepEqual(a.sync.queueErrors(), []);
+  assert.deepEqual(b.local.get(key), flows);
+  // Existing encoded rows at the size limit have no room for real-number markers.
+  const unmarked = flows.map(storedShortcut);
+  unmarked[1].prompt = unmarked[1].prompt.slice(Buffer.byteLength(JSON.stringify(unmarked)) - 1048576);
+  db.prepare('INSERT OR REPLACE INTO sync_entries VALUES(?,?,?,?,?,?,?)').run(key, 'shortcuts', machine, 'shortcuts', 100, JSON.stringify(unmarked), 'previous');
+  const row = () => db.prepare('SELECT rowid FROM sync_entries WHERE key=?').get(key).rowid;
+  const before = row();
+  new StateDatabase(db);
+  assert.equal(row(), before);
+  flows[0].label += '!';
+  assert.throws(() => normalizeShortcuts(flows), /1 MiB/);
 });
 
 test('keeping a local shortcut edit preserves a workflow added on another computer', async t => {
@@ -1051,6 +1218,20 @@ test('a lost acknowledgement for an unchanged legacy preview cannot roll back a 
   assert.deepEqual(retry.current, latest.current);
 });
 
+test('a full database can install workflow triggers and restores the page limit', t => {
+  const db = new (require('node:sqlite').DatabaseSync)(':memory:');
+  t.after(() => db.close());
+  db.exec('PRAGMA page_size=1024');
+  new StateDatabase(db);
+  db.exec('DROP TRIGGER guard_inherited_workflow_limit; DROP TRIGGER mark_workflow_limits; VACUUM');
+  const pages = () => db.prepare('PRAGMA page_count').get().page_count;
+  const before = pages();
+  db.exec(`PRAGMA max_page_count=${before}`);
+  new StateDatabase(db);
+  assert.ok(pages() > before);
+  assert.equal(db.prepare('PRAGMA max_page_count').get().max_page_count, pages());
+});
+
 test('a full database migrates a large manual title catalog and restores the page limit', t => {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
@@ -1633,8 +1814,10 @@ test('corrected drafts escape missing attachment ancestors only after atomic rec
       const result = await call(method, args);
       if (method === 'blob-prepare' && !corrected) {
         corrected = true; a.edit('draft', 'corrected', { ...draft('Keep corrected text'), images: replacement });
+        a.sync.state.pending.at(-1).localDraftTarget = { cwd: '/private/folder' };
         if (scenario === 'concurrent') { b.edit('draft', 'corrected', draft('Genuine remote edit')); await b.sync.tick(); }
       }
+      if (method === 'state-recover') assert.equal(args.operation.localDraftTarget, undefined);
       if (method === 'state-recover' && scenario === 'lost-ack' && !lost) { lost = true; throw new Error('Recovery ACK lost'); }
       return result;
     };

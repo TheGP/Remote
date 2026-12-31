@@ -159,6 +159,11 @@ test('shortcut files share prompts and workflows without local IDs, extra fields
   assert.notEqual(imported[0].id, workflow.id);
   assert.deepEqual(imported[0], { ...workflow, id: imported[0].id });
   assert.deepEqual(parseShortcutFile(data, [simple, ...imported]), []);
+  const extended = { ...workflow, workflow: { ...workflow.workflow, maxIterations: 50 } };
+  const compatible = shortcutFile([extended]);
+  assert.equal(JSON.parse(compatible).shortcuts[0].workflow.maxIterations, 10);
+  assert.deepEqual(parseShortcutFile(compatible, [workflow])[0].workflow, extended.workflow);
+  assert.deepEqual(parseShortcutFile(compatible, [extended]), []);
   assert.equal(parseShortcutFile(shortcutFile([simple, { ...simple, id: 'copy' }]), []).length, 1);
   for (const invalid of ['bad JSON', '{}', data.replace('"version": 1', '"version": 2'), data.replace('"maxIterations": 5', '"maxIterations": 99')]) {
     assert.throws(() => parseShortcutFile(invalid, []));
@@ -462,13 +467,18 @@ test('conversation notes persist per machine and chat, validate text and remove 
 
 test('workflow shortcuts retain ordered steps and reject invalid iteration limits', t => {
   const file = fixture(t), store = new PreferencesStore(file);
-  const workflow = { condition: 'No issues remain', steps: ['Fix it', 'Run tests'], maxIterations: 5, usePreviousReply: true, previousReplyPrompt: 'Start on a failure.', evaluationPrompt: 'Require all tests to pass.' };
+  const workflow = { condition: 'No issues remain', steps: ['Fix it', 'Run tests'], maxIterations: 50, usePreviousReply: true, previousReplyPrompt: 'Start on a failure.', evaluationPrompt: 'Require all tests to pass.' };
   const shortcut = { id: 'loop', label: 'Review & fix', prompt: '$cr ur changes', mode: 'fill', workflow };
   const rules = structuredClone(require('../workflow-rules.js').defaultResponseRules);
   rules.CONTINUE.word = 'FIX';
   const custom = { ...shortcut, workflow: { ...workflow, responseRules: rules } };
   store.update({ shortcuts: [custom] });
+  assert.equal(JSON.parse(fs.readFileSync(file)).shortcuts[0].workflow.maxIterations, 10);
   assert.deepEqual(new PreferencesStore(file).read().shortcuts, [custom]);
+  fs.writeFileSync(file, JSON.stringify(store.read()));
+  store.recoverInterruptedRuns();
+  assert.equal(store.readDisk().shortcuts[0].workflow.maxIterations, 10);
+  assert.deepEqual(store.read().shortcuts, [custom]);
   for (const patch of [{ retries: 4 }, { retries: -1 }, { DONE: { word: 'fix', when: 'Done' } }, { DONE: { word: 'OK', when: ' ' } }]) {
     assert.throws(() => store.update({ shortcuts: [{ ...shortcut, workflow: { ...workflow, responseRules: { ...rules, ...patch } } }] }), /Invalid prompt/);
   }
@@ -476,7 +486,7 @@ test('workflow shortcuts retain ordered steps and reject invalid iteration limit
   assert.deepEqual(new PreferencesStore(file).read().shortcuts, [shortcut]);
   for (const patch of [{ usePreviousReply: 'true' }, { previousReplyPrompt: undefined }, { previousReplyPrompt: ' ' },
     { evaluationPrompt: '' }, { evaluationPrompt: 'x'.repeat(4001) }, { condition: ' ' }, { steps: [] }, { steps: Array(11).fill('step') }, { steps: [' '] },
-    { maxIterations: 0 }, { maxIterations: 1.5 }, { maxIterations: 11 }, { maxIterations: '5' }]) {
+    { maxIterations: 0 }, { maxIterations: 1.5 }, { maxIterations: 51 }, { maxIterations: '5' }]) {
     assert.throws(() => store.update({ shortcuts: [{ ...shortcut, workflow: { ...workflow, ...patch } }] }), /Invalid prompt/);
   }
   assert.throws(() => store.update({ shortcuts: [{ ...shortcut, mode: 'send' }] }), /Invalid prompt/);

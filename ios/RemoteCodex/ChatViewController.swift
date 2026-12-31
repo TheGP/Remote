@@ -2,9 +2,15 @@ import AVFoundation
 import SwiftUI
 import UIKit
 import WebKit
+import UserNotifications
 
 /// Hosts the shared chat page and connects it to the companion over SSH.
 final class ChatViewController: UIViewController {
+    private let tools = MobileTools()
+    private var workflowActive = false
+    private var background: UIBackgroundTaskIdentifier = .invalid
+    /// The connection was due to close, but a workflow still needs it.
+    private var closesLater = false
     private let store: ServerStore
     private let sharing: Sharing
     private let away: AwayWatch
@@ -71,6 +77,7 @@ final class ChatViewController: UIViewController {
     (() => {
       const page = crypto.randomUUID();
       window.remoteCodexMobile = true;
+      window.remoteCodexIOS = true;
       window.remoteCodexWide = matchMedia('(min-width: 640px)');
       window.remoteAndroid = {
         onmessage: null,
@@ -157,6 +164,10 @@ final class ChatViewController: UIViewController {
     }
 
     private func loadPage() {
+        tools.cancelRequests()
+        workflowActive = false
+        endBackground()
+        page = ""
         let scripts = web.configuration.userContentController
         scripts.removeAllUserScripts()
         var source = Self.bridge
@@ -190,6 +201,7 @@ final class ChatViewController: UIViewController {
     func resume() {
         let wasAway = !foreground
         foreground = true
+        endBackground()
         catchUp()
         lookForChanges()
         if let id = waitingToConnect {
@@ -211,6 +223,7 @@ final class ChatViewController: UIViewController {
         screen?.pause()
         dictation.pause()
         if let profile = store.current {
+            keepWorkflow()
             away.left(profile.id, connect: try? Self.opener(to: profile), release: { [weak self] in self?.letGo() })
         }
         guard isConnected, store.current != nil else {
@@ -237,13 +250,34 @@ final class ChatViewController: UIViewController {
     /// iOS closed the window, but the answer may still be on its way.
     func leave() {
         pause()
+        endBackground()
         letGo()
         away.lost()
+    }
+
+    /// A workflow sends its next step from this page, so the connection stays open for as long as iOS allows.
+    private func keepWorkflow() {
+        guard workflowActive, background == .invalid else { return }
+        background = UIApplication.shared.beginBackgroundTask(withName: "Remote workflow") { [weak self] in self?.workflowEnded() }
+    }
+
+    private func workflowEnded() {
+        let closes = closesLater
+        endBackground()
+        if closes, !foreground { letGo() }
+    }
+
+    private func endBackground() {
+        closesLater = false
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
     }
 
     /// What arrived until now is kept, so the finished answer is there at once when the person returns.
     private func letGo() {
         guard transport != nil else { return }
+        guard background == .invalid else { closesLater = true; return }
         let arrived = held
         closeTransport()
         held = arrived
@@ -328,14 +362,27 @@ final class ChatViewController: UIViewController {
             away.working(running.compactMap(RunningChat.init))
             return
         }
-        guard let line = body["line"] as? String, line.utf8.count <= maxRequestBytes,
+        guard let line = body["line"] as? String, line.utf8.count <= 2 * maxRequestBytes,
               let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
               let id = request["id"] as? Int, id > 0 else { return }
         self.page = page
         let params = request["params"] as? [String: Any] ?? [:]
-        switch request["method"] as? String {
+        let method = request["method"] as? String ?? ""
+        switch method {
         case "app/settings":
-            answer(id, ["configured": store.current != nil])
+            answer(id, ["configured": store.current != nil, "router": tools.configured])
+        case "app/workflow":
+            workflowActive = params["active"] as? Bool == true
+            answer(id, NSNull())
+            if !foreground && !workflowActive { workflowEnded() }
+        case "app/workflowFinished":
+            if !foreground {
+                let content = UNMutableNotificationContent()
+                content.title = params["completed"] as? Bool == true ? "Workflow complete" : "Workflow stopped"
+                content.body = "Open Remote to check the conversation."
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            }
+            answer(id, NSNull())
         case "app/pair":
             showServers()
             answer(id, NSNull())
@@ -356,6 +403,11 @@ final class ChatViewController: UIViewController {
             answer(id, dictation.status)
         case "app/connect":
             connect(id)
+        case let action where action.hasPrefix("app/"):
+            tools.handle(action, id: id, params: params, host: self) { [weak self] value, error in
+                guard let self, self.page == page else { return }
+                if let error { self.fail(id, error) } else { self.answer(id, value ?? NSNull()) }
+            }
         default:
             guard let transport else { fail(id, transportError ?? "Connect to a Mac or server first."); return }
             do {

@@ -20,6 +20,37 @@ const entrySelect = `SELECT e.*, a.value AS archived, t.name AS savedName, t.man
     END AS choices
   FROM sync_entries e LEFT JOIN sync_thread_titles t ON t.key=e.key
   LEFT JOIN sync_archived_threads a ON e.value='null' AND a.key=e.key`;
+// Older desktops reject the entire shortcut list above 10. An explicit 10
+// distinguishes lowering the limit from an older client omitting the new field.
+function storedShortcut(item) {
+  const flow = item?.workflow;
+  if (!Number.isInteger(flow?.maxIterations) || flow.maxIterations < 10) return item;
+  if (flow.maxIterations === 10 && flow.maxIterationsV2 !== undefined) return item;
+  return { ...item, workflow: { ...flow, maxIterations: 10, maxIterationsV2: flow.maxIterations } };
+}
+const extendedLimit = item => Number.isInteger(item?.workflow?.maxIterations) && item.workflow.maxIterations > 10 && item.workflow.maxIterations <= 50;
+function storedShortcuts(items, migrate = false) {
+  if (!Array.isArray(items)) return items;
+  if (migrate && !items.some(extendedLimit)) return items;
+  const encoded = items.map(item => !migrate || extendedLimit(item) ? storedShortcut(item) : item);
+  // A previously valid list may have no room for the compatibility fields.
+  const markerBytes = encoded.reduce((n, item) => n + (item?.workflow?.maxIterationsV2 > 10 ? 2 : 0), 0);
+  return Buffer.byteLength(JSON.stringify(encoded)) + markerBytes > 1024 * 1024 ? items : encoded;
+}
+function encodeShortcutLimits(op, migrate = false) {
+  // A raw limit above ten proves the writer understood extended limits.
+  if (migrate && (op.explicitWorkflowLimits || !Array.isArray(op.value) || !op.value.some(extendedLimit))) return false;
+  const encoded = storedShortcuts(op.value);
+  if (encoded === op.value) op.explicitWorkflowLimits = true;
+  op.value = encoded;
+  return true;
+}
+function reserveWorkflowTrigger(db, name) {
+  const prior = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(name);
+  if (prior?.sql.includes('WHEN 0')) return;
+  db.exec(`DROP TRIGGER IF EXISTS ${name};
+    CREATE TRIGGER IF NOT EXISTS ${name} BEFORE INSERT ON sync_entries WHEN 0 BEGIN SELECT 1; END;`);
+}
 function preserveWorkflows(saved, shortcuts, removedIds) {
   if (!saved.some(item => item?.workflow)) return shortcuts;
   if (!Array.isArray(shortcuts)) throw new Error('Invalid prompt shortcuts.');
@@ -50,10 +81,9 @@ class StateDatabase {
     const maximum = db.prepare('PRAGMA max_page_count').get().max_page_count;
     const migrateTitles = db.prepare(`SELECT COUNT(*) < 5 OR EXISTS(SELECT 1 FROM sqlite_master WHERE name='preserve_thread_name') AS needed
       FROM sqlite_master WHERE name IN ('sync_blob_usage','sync_project_merges','sync_legacy_rename','sync_title_choices','sync_title_cleanup')`).get().needed;
-    const migrating = migrateTitles || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='sync_archived_threads'").get();
     // Let SQLite allocate only the pages needed to migrate existing data, then restore the app limit.
     const sqliteMaxPages = 2 ** 32 - 2;
-    if (migrating) db.exec(`PRAGMA max_page_count=${sqliteMaxPages}`);
+    db.exec(`PRAGMA max_page_count=${sqliteMaxPages}`);
     try {
       db.exec(`CREATE TABLE IF NOT EXISTS sync_entries(key TEXT PRIMARY KEY,kind TEXT NOT NULL,machine TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,value TEXT NOT NULL,writer TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_archived_threads(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
@@ -77,32 +107,82 @@ class StateDatabase {
       END;`);
       // Workflow-aware older helpers use REPLACE, bypassing the UPDATE trigger.
       // Older helpers replace the unversioned trigger whenever they reconnect.
-      db.exec(`CREATE TRIGGER IF NOT EXISTS preserve_workflow_prompts_v2 BEFORE INSERT ON sync_entries
+      reserveWorkflowTrigger(db, 'preserve_workflow_prompts_v2');
+      reserveWorkflowTrigger(db, 'preserve_workflow_prompts_v3');
+      reserveWorkflowTrigger(db, 'preserve_workflow_prompts_v4');
+      reserveWorkflowTrigger(db, 'guard_legacy_workflow_limit');
+      reserveWorkflowTrigger(db, 'guard_inherited_workflow_limit');
+      // Merge prompts and inherited limits together. A nested RAISE(IGNORE) can
+      // otherwise let a legacy trigger replay the uncorrected list.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS preserve_workflow_prompts_v5 BEFORE INSERT ON sync_entries
       WHEN NEW.kind='shortcuts'
         AND EXISTS (SELECT 1 FROM json_each(NEW.value) WHERE type='object' AND json_type(value,'$.workflow')='object'
           AND (json_type(value,'$.workflow.usePreviousReply') IS NULL OR json_type(value,'$.workflow.previousReplyPrompt') IS NULL
             OR json_type(value,'$.workflow.evaluationPrompt') IS NULL
+            OR value->'workflow'->>'maxIterations'=10
             OR (json_type(value,'$.workflow.responseRules') IS NULL AND EXISTS (
               SELECT 1 FROM sync_entries WHERE key=NEW.key AND instr(value,'"responseRules"')>0))))
       BEGIN
         INSERT OR REPLACE INTO sync_entries
           WITH saved AS MATERIALIZED (
-            SELECT value, value->>'id' AS id FROM json_each((SELECT value FROM sync_entries WHERE key=NEW.key))
+            SELECT value, value->>'id' AS id,
+              CASE WHEN value->'workflow'->>'maxIterationsV2'>10 AND EXISTS (
+                SELECT 1 FROM sqlite_master WHERE name='preserve_workflow_prompts_v2' AND instr(sql,'json_patch')>0)
+                THEN value->'workflow'->'maxIterationsV2' END AS legacyLimit
+            FROM json_each((SELECT value FROM sync_entries WHERE key=NEW.key))
             WHERE json_type(value,'$.workflow')='object'
           )
           SELECT NEW.key,NEW.kind,NEW.machine,NEW.id,NEW.revision,
-            json_group_array(json(CASE WHEN saved.value IS NULL THEN item.value ELSE json_patch(saved.value,item.value) END)),NEW.writer
+            json_group_array(json(CASE WHEN saved.value IS NULL THEN item.value
+              WHEN json_patch(saved.value,item.value)=json(saved.value) THEN saved.value
+              WHEN saved.legacyLimit=item.value->'workflow'->'maxIterationsV2'
+                THEN json_set(json_patch(saved.value,item.value),'$.workflow.maxIterationsV2',10)
+              ELSE json_patch(json_remove(saved.value,'$.workflow.maxIterationsV2'),item.value) END)),NEW.writer
           FROM json_each(NEW.value) AS item
           LEFT JOIN saved ON saved.id=item.value->>'id' AND json_type(item.value,'$.workflow')='object'
             AND EXISTS (SELECT 1 FROM json_each(saved.value,'$.workflow') AS field
-              WHERE field.key IN ('usePreviousReply','previousReplyPrompt','evaluationPrompt','responseRules')
+              WHERE ((field.key IN ('usePreviousReply','previousReplyPrompt','evaluationPrompt','responseRules')
+                  OR (field.key='maxIterationsV2' AND json_patch(saved.value,item.value)=json(saved.value)))
                 AND json_type(item.value,'$.workflow.'||field.key) IS NULL)
+                OR (field.key='maxIterationsV2' AND saved.legacyLimit=item.value->'workflow'->'maxIterationsV2'
+                  AND json_patch(saved.value,item.value)<>json(saved.value)))
           HAVING count(saved.value)>0;
         SELECT RAISE(ABORT, 'Keep saved shortcuts within 1 MiB for sync.')
           FROM sync_entries WHERE key=NEW.key AND length(CAST(value AS BLOB))>1048576;
         SELECT RAISE(IGNORE) WHERE changes()>0;
       END;
       DROP TRIGGER IF EXISTS preserve_workflow_prompts;`);
+      // JS always sends integer limits. Mark stored limits as JSON reals (50.0)
+      // so a v2 json_patch copying an omitted field is distinct from an explicit 50.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS mark_workflow_limits AFTER INSERT ON sync_entries
+      WHEN NEW.kind='shortcuts' AND instr(NEW.value,'"maxIterationsV2"')>0
+      BEGIN
+        INSERT OR REPLACE INTO sync_entries
+          SELECT NEW.key,NEW.kind,NEW.machine,NEW.id,NEW.revision,
+            json_group_array(json(CASE WHEN extended THEN json_set(value,'$.workflow.maxIterationsV2',
+              CAST(value->'workflow'->>'maxIterationsV2' AS REAL)) ELSE value END)),NEW.writer
+          FROM (SELECT value, json_type(value,'$.workflow.maxIterationsV2')='integer'
+            AND value->'workflow'->>'maxIterationsV2'>10 AS extended FROM json_each(NEW.value))
+          HAVING sum(extended)>0 AND length(CAST(NEW.value AS BLOB))+2*sum(extended)<=1048576;
+      END;`);
+      // Republish pre-encoding rows so desktops that already rejected them pull a new revision.
+      const rows = db.prepare(`SELECT key,revision,value,
+        (SELECT count(*) FROM json_each(sync_entries.value)
+          WHERE type='object' AND json_type(value,'$.workflow.maxIterationsV2')='integer' AND value->'workflow'->>'maxIterationsV2'>10)
+          AS unmarked FROM sync_entries
+        WHERE key BETWEEN '["shortcuts",' AND '["shortcuts"]' AND kind='shortcuts'`).all();
+      for (const row of rows) {
+        const saved = JSON.parse(row.value), upgraded = storedShortcuts(saved, true);
+        if (upgraded === saved) {
+          if (row.unmarked && Buffer.byteLength(row.value) + 2 * row.unmarked <= 1024 * 1024) {
+            db.prepare('INSERT OR REPLACE INTO sync_entries SELECT * FROM sync_entries WHERE key=? AND revision=?').run(row.key, row.revision);
+          }
+          continue;
+        }
+        db.prepare(`INSERT OR REPLACE INTO sync_entries
+          SELECT key,kind,machine,id,(SELECT MAX(revision)+1 FROM sync_entries),?,writer
+          FROM sync_entries WHERE key=? AND revision=?`).run(JSON.stringify(upgraded), row.key, row.revision);
+      }
       db.exec(`CREATE TABLE IF NOT EXISTS sync_project_merges(machine TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,PRIMARY KEY(machine,source)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS sync_ops(id TEXT PRIMARY KEY,key TEXT NOT NULL,revision INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_blobs(hash TEXT PRIMARY KEY,data BLOB NOT NULL);
@@ -112,7 +192,7 @@ class StateDatabase {
       if (!db.prepare('PRAGMA table_info(sync_owners)').all().some(column => column.name === 'run_token')) db.exec('ALTER TABLE sync_owners ADD COLUMN run_token TEXT');
       db.prepare("INSERT OR IGNORE INTO sync_blob_usage VALUES('',?)").run(Date.now());
     } finally {
-      if (migrating) db.exec(`PRAGMA max_page_count=${Math.max(maximum, db.prepare('PRAGMA page_count').get().page_count)}`);
+      db.exec(`PRAGMA max_page_count=${Math.max(maximum, db.prepare('PRAGMA page_count').get().page_count)}`);
     }
     this.mergeTarget = db.prepare('SELECT target FROM sync_project_merges WHERE machine=? AND source=?');
     this.blobExists = db.prepare('SELECT 1 FROM sync_blobs WHERE hash=?');
@@ -288,6 +368,10 @@ class StateDatabase {
       });
       const operations = args.operations.map(op => {
         const key = stateKey(op.kind, op.machine, op.id);
+        if (op.kind === 'shortcuts') {
+          op = { ...op };
+          encodeShortcutLimits(op, true);
+        }
         if (!validId(op.opId) || !Number.isSafeInteger(op.base) || op.base < 0 || op.value === undefined || Buffer.byteLength(JSON.stringify(op.value)) > 1024 * 1024) throw new Error('Invalid synced conversation change.');
         const receipt = this.db.prepare('SELECT * FROM sync_ops WHERE id=?').get(op.opId);
         if (receipt) {
@@ -406,7 +490,15 @@ class StateDatabase {
             }
           } else if (restoring) this.db.prepare('DELETE FROM sync_archived_threads WHERE key=?').run(op.key);
           // Older helpers use UPDATE and rely on the SQLite trigger instead.
-          if (kind === 'shortcuts' && Array.isArray(current?.value)) value = preserveWorkflows(current.value, value, op.removedWorkflowIds);
+          if (kind === 'shortcuts') {
+            reserveWorkflowTrigger(this.db, 'preserve_workflow_prompts_v2');
+            if (Array.isArray(current?.value)) value = preserveWorkflows(current.value, value, op.removedWorkflowIds);
+            // A full list has no room for legacy fields. Replace inside the savepoint
+            // without letting older triggers restore a deliberately lowered limit.
+            if (current && op.explicitWorkflowLimits === true && Array.isArray(value) && storedShortcuts(value) === value) {
+              this.db.prepare('DELETE FROM sync_entries WHERE key=?').run(op.key);
+            }
+          }
           const write = kind === 'shortcuts'
             ? 'INSERT OR REPLACE INTO sync_entries VALUES(?,?,?,?,?,?,?)'
             : 'INSERT INTO sync_entries VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET revision=excluded.revision,value=excluded.value,writer=excluded.writer';
@@ -439,4 +531,4 @@ class StateDatabase {
     throw new Error('Unsupported conversation sync operation.');
   }
 }
-module.exports = { StateDatabase, stateKey, hash, blobGraceMs, validMessagePinOrder };
+module.exports = { StateDatabase, stateKey, hash, blobGraceMs, validMessagePinOrder, storedShortcut, storedShortcuts, encodeShortcutLimits };

@@ -9,7 +9,7 @@ const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { createInterface } = require('node:readline');
 const { ClaudeCodeConnection } = require('../claude-code.cjs');
-const { SharedClaude } = require('../android/companion/claude.cjs');
+const { SharedAgent } = require('../android/companion/shared-agent.cjs');
 const { createCompanion, readConfig, connectionFactory } = require('../android/companion/server.cjs');
 
 const until = async (check, message) => {
@@ -17,12 +17,12 @@ const until = async (check, message) => {
   assert.fail(message);
 };
 
-async function fixture(t) {
+async function fixture(t, extra = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-claude-')));
   const file = path.join(dir, 'config.json'), settings = path.join(dir, 'claude-code.json');
   const configure = model => fs.writeFileSync(settings, JSON.stringify({ ANTHROPIC_BASE_URL: 'https://example.invalid/api', ANTHROPIC_AUTH_TOKEN: 'test-private-token', ANTHROPIC_MODEL: model }), { mode: 0o600 });
   configure('first-model');
-  fs.writeFileSync(file, JSON.stringify({ desktopHost: 'me@mac', workspace: dir, database: path.join(dir, 'sync.sqlite'), codex: false, claude: true, claudePath: process.execPath }));
+  fs.writeFileSync(file, JSON.stringify({ desktopHost: 'me@mac', workspace: dir, database: path.join(dir, 'sync.sqlite'), codex: false, claude: true, claudePath: process.execPath, ...extra }));
   const previous = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = path.join(dir, 'native');
   const children = [];
@@ -36,8 +36,9 @@ async function fixture(t) {
     return child;
   };
   const config = readConfig(file, path.join(dir, 'm.sock'));
-  const claude = new SharedClaude({ workspace: dir, executablePath: config.claudePath }, () => new ClaudeCodeConnection(spawn, { directory: dir }));
-  const companion = createCompanion(config, connectionFactory(config, claude), message => assert.fail(message));
+  const adapter = new ClaudeCodeConnection(spawn, { directory: dir });
+  const claude = new SharedAgent(config, 'claude', adapter);
+  const companion = createCompanion(config, connectionFactory(config, { claude }), message => assert.fail(message));
   await companion.start();
   const sockets = [];
   t.after(async () => {
@@ -169,8 +170,45 @@ test('stopping the companion ends its Claude Code process', async t => {
 
 test('the companion configuration must name at least one valid agent', async t => {
   const f = await fixture(t), saved = JSON.parse(fs.readFileSync(f.file, 'utf8'));
-  for (const [patch, message] of [[{ claude: false }, /Turn on Codex or Claude Code/], [{ claude: 'yes' }, /Invalid companion/], [{ claudePath: 'claude' }, /Invalid companion/]]) {
+  for (const [patch, message] of [[{ claude: false }, /Turn on Codex, Claude Code or ZCode/], [{ claude: 'yes' }, /Invalid companion/], [{ claudePath: 'claude' }, /Invalid companion/]]) {
     fs.writeFileSync(f.file, JSON.stringify({ ...saved, ...patch }));
     assert.throws(() => readConfig(f.file, '/tmp/x.sock'), message);
   }
+});
+
+test('ZCode and Claude share the phone connection, and ZCode keeps working after the phone leaves', async t => {
+  const { providers } = require('../providers.cjs');
+  const { ZCodeConnection } = require('../zcode.cjs');
+  const { spawn } = require('node:child_process');
+  const children = [];
+  t.mock.method(providers.zcode, 'create', options => {
+    assert.equal(options.mode, 'local');
+    return new ZCodeConnection((_command, _args, launch) => {
+      const child = spawn(process.execPath, [path.join(__dirname, 'fixtures/zcode-server.cjs')],
+        { cwd: launch.cwd, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
+      children.push(child);
+      return child;
+    });
+  });
+  const f = await fixture(t, { zcode: true, zcodePath: process.execPath });
+  const first = await f.phone();
+  assert.deepEqual(first.hello.agents.map(agent => agent.id), ['claude', 'zcode']);
+  const zcode = first.hello.agents[1];
+  assert.equal(zcode.connected, true, zcode.error);
+  assert.ok(zcode.methods.includes('thread/edit') && zcode.methods.includes('queue/sendNow'));
+  const models = (await first.rpc('model/list')).data;
+  const model = models.find(entry => entry.provider === 'zcode').model;
+  assert.match(model, /^agent:zcode:model:/);
+  const { thread } = await first.rpc('thread/start', { cwd: f.dir, model }, 'zcode');
+  assert.match(thread.id, /^agent:zcode:thread:/);
+  const { turn } = await send(first, thread, 'hold this input');
+  await first.leave();
+  const second = await f.phone();
+  const { thread: restored } = await second.rpc('thread/read', { threadId: thread.id });
+  assert.equal(restored.status.type, 'active');
+  assert.equal(children.length, 1);
+  await second.rpc('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+  await assert.rejects(second.rpc('thread/edit', { threadId: thread.id }), /Reopen the message editor/);
+  await assert.rejects(second.rpc('account/rateLimitResetCredit/consume', {}, 'zcode'), /Unsupported/);
+  assert.equal((await second.rpc('account/rateLimits/read', { model }, 'zcode')).rateLimits.primary.usedPercent, 35);
 });

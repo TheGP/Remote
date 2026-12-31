@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum TrustPrompt {
     static func title(_ profile: ServerProfile) -> String {
@@ -141,6 +142,7 @@ private struct EditServerView: View {
     let onSaved: (ServerProfile) -> Void
     @State private var server: ServerProfile
     @State private var port: String
+    @State private var importingKey = false
     @State private var pastedKey = ""
     @State private var publicKey = ""
     @State private var copied = false
@@ -174,11 +176,26 @@ private struct EditServerView: View {
             Section {
                 Picker("Key", selection: $server.usesImportedKey) {
                     Text(isShared ? "My iPhones’ Key" : "This iPhone’s Key").tag(false)
-                    Text("Pasted Key").tag(true)
+                    Text("Existing Key").tag(true)
                 }
                 if server.usesImportedKey {
                     SecureField(original.usesImportedKey ? "Saved. Paste to replace" : "Paste a private key", text: $pastedKey)
                         .textInputAutocapitalization(.never)
+                    Button("Import SSH private key", systemImage: "folder") { importingKey = true }
+                        .fileImporter(isPresented: $importingKey, allowedContentTypes: [.data]) { result in
+                            do {
+                                let url = try result.get()
+                                let scoped = url.startAccessingSecurityScopedResource()
+                                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                let handle = try FileHandle(forReadingFrom: url)
+                                defer { try? handle.close() }
+                                guard let data = try handle.read(upToCount: maxPrivateKeyBytes), data.count < maxPrivateKeyBytes,
+                                      let key = String(data: data, encoding: .utf8) else { throw IdentityError.invalid }
+                                _ = try SSHIdentity.parse(key)
+                                pastedKey = key
+                                problem = nil
+                            } catch { problem = error.localizedDescription }
+                        }
                 } else {
                     Button(copied ? "Copied" : "Copy Public Key", systemImage: copied ? "checkmark" : "doc.on.doc") {
                         UIPasteboard.general.string = publicKey

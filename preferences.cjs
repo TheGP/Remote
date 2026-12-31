@@ -2,8 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { hash, stateKey, validMessagePinOrder } = require('./sync-state.cjs');
-const { validResponseRules } = require('./workflow-rules.js');
+const { hash, stateKey, validMessagePinOrder, storedShortcut } = require('./sync-state.cjs');
+const { validShortcuts, normalizeShortcuts, restoredShortcut, shortcutFile, parseShortcutFile } = require('./shortcut-files.js');
 
 const themes = new Set(['system', 'light', 'dark', 'purple', 'claude-code', 'nord', 'midnight']);
 const fileOpeners = new Set(['vscode', 'antigravity', 'gitferry', 'reveal']);
@@ -18,21 +18,6 @@ const validNote = text => typeof text === 'string' && text.length <= 4000 && !te
 const validNotes = notes => notes && typeof notes === 'object' && !Array.isArray(notes) && Object.entries(notes).every(([id, text]) => validPinId(id) && validNote(text) && text.trim());
 const validMessagePin = pin => pin && validPinId(pin.itemId) && validId(pin.turnId) && typeof pin.preview === 'string' && pin.preview.length > 0 && pin.preview.length <= 200 && (pin.pinId === undefined || validId(pin.pinId));
 const validCutoffs = values => values && typeof values === 'object' && !Array.isArray(values) && Object.entries(values).every(([projectId, cutoff]) => validId(projectId) && validCutoff(cutoff));
-const validPrompt = text => typeof text === 'string' && text.trim() && text.length <= 20000;
-function validShortcut(value) {
-  if (!validId(value?.id) || typeof value.label !== 'string' || !value.label.trim() || value.label.length > 32 || !validPrompt(value.prompt)) return false;
-  if (value.workflow === undefined) return value.mode === undefined || ['send', 'fill'].includes(value.mode);
-  // Older clients can safely fill the check prompt without starting automation.
-  const flow = value.workflow;
-  return value.mode === 'fill' && typeof flow?.condition === 'string' && flow.condition.trim() && flow.condition.length <= 2000 &&
-    (flow.usePreviousReply === undefined || typeof flow.usePreviousReply === 'boolean') &&
-    (!flow.usePreviousReply || validPrompt(flow.previousReplyPrompt)) &&
-    (flow.responseRules === undefined || validResponseRules(flow.responseRules)) &&
-    [flow.previousReplyPrompt, flow.evaluationPrompt].every(text => text === undefined || validPrompt(text) && text.length <= 4000) &&
-    Number.isInteger(flow.maxIterations) && flow.maxIterations >= 1 && flow.maxIterations <= 10 &&
-    Array.isArray(flow.steps) && flow.steps.length >= 1 && flow.steps.length <= 10 && flow.steps.every(validPrompt);
-}
-const validShortcuts = values => Array.isArray(values) && values.length <= 50 && new Set(values.map(value => value?.id)).size === values.length && values.every(validShortcut);
 const messagePinLimit = 50;
 const messagePinSource = (pin, namespace) => ({ namespace, pinId: pin.pinId ?? null, pinOrder: pin.pinOrder ?? null });
 function messagePinValue(value, pinId, pinOrder) {
@@ -43,43 +28,6 @@ function syncedMessagePin(value, previous) {
   const order = validMessagePinOrder(value.pinOrder) ? value.pinOrder : undefined;
   const pinOrder = order ?? (previous?.pinId === pinId ? previous?.pinOrder : undefined);
   return messagePinValue(value, pinId, pinOrder);
-}
-function normalizeShortcuts(values) {
-  if (!validShortcuts(values)) throw new Error('Invalid prompt shortcuts.');
-  const shortcuts = values.map(({ id, label, prompt, mode, workflow }) => ({
-    id, label: label.trim(), prompt, ...(mode === undefined ? {} : { mode }),
-    ...(workflow && { workflow: {
-      condition: workflow.condition.trim(), steps: [...workflow.steps], maxIterations: workflow.maxIterations,
-      ...(workflow.usePreviousReply !== undefined && { usePreviousReply: workflow.usePreviousReply }),
-      ...(workflow.previousReplyPrompt && { previousReplyPrompt: workflow.previousReplyPrompt.trim() }),
-      ...(workflow.evaluationPrompt && { evaluationPrompt: workflow.evaluationPrompt.trim() }),
-      ...(workflow.responseRules && { responseRules: structuredClone(workflow.responseRules) })
-    } })
-  }));
-  if (Buffer.byteLength(JSON.stringify(shortcuts)) > 1024 * 1024) throw new Error('Keep saved shortcuts within 1 MiB for sync.');
-  return shortcuts;
-}
-function shortcutFile(values) {
-  const shortcuts = normalizeShortcuts(values).map(({ id, ...shortcut }) => shortcut);
-  if (!shortcuts.length) throw new Error('Select at least one shortcut.');
-  return JSON.stringify({ version: 1, shortcuts }, null, 2) + '\n';
-}
-function parseShortcutFile(text, existing) {
-  let file;
-  try { file = JSON.parse(text); } catch { throw new Error('Choose a valid JSON shortcut file.'); }
-  if (file?.version !== 1 || !Array.isArray(file.shortcuts) || !file.shortcuts.length || file.shortcuts.length > 50) {
-    throw new Error('Choose a Remote shortcut file with 1–50 shortcuts.');
-  }
-  const incoming = normalizeShortcuts(file.shortcuts.map(item => ({
-    id: randomUUID(), label: item?.label, prompt: item?.prompt, mode: item?.mode, workflow: item?.workflow
-  })));
-  const known = normalizeShortcuts(existing).map(({ id, mode = 'send', ...rest }) => ({ mode, ...rest }));
-  return incoming.filter(({ id, mode = 'send', ...rest }) => {
-    const value = { mode, ...rest };
-    if (known.some(item => isDeepStrictEqual(item, value))) return false;
-    known.push(value);
-    return true;
-  });
 }
 function reorderShortcuts(shortcuts, move) {
   if (!move || !validId(move.id) || !validId(move.targetId) || move.id === move.targetId || typeof move.after !== 'boolean') throw new Error('Invalid shortcut move.');
@@ -114,7 +62,8 @@ function insertMessagePin(pins, pin, preceding = []) {
   pins.splice(before === -1 ? pins.length : before, 0, ...preceding, pin);
 }
 
-function mergeMessagePins(data) {
+function restorePreferences(data) {
+  if (data.shortcuts) data = { ...data, shortcuts: data.shortcuts.map(restoredShortcut) };
   if (!data.messagePinOverflow) return data;
   const { messagePinOverflow, ...next } = data;
   const messagePins = { ...next.messagePins };
@@ -153,7 +102,7 @@ function splitMessagePins(data) {
 class PreferencesStore {
   constructor(file) { this.file = file; this.finishedRuns = new Set(); }
 
-  read() { return mergeMessagePins(this.readDisk()); }
+  read() { return restorePreferences(this.readDisk()); }
 
   readForList() {
     const stat = fs.statSync(this.file, { throwIfNoEntry: false });
@@ -224,7 +173,7 @@ class PreferencesStore {
   }
 
   recoverInterruptedRuns() {
-    const stored = this.readDisk(), next = mergeMessagePins(stored), recovered = [];
+    const stored = this.readDisk(), next = restorePreferences(stored), recovered = [];
     const compatible = splitMessagePins(next);
     const migratePins = !isDeepStrictEqual(stored.messagePins, compatible.messagePins) || !isDeepStrictEqual(stored.messagePinOverflow, compatible.messagePinOverflow);
     for (const [machine, runs] of Object.entries(next.activeRuns || {})) for (const [threadId, run] of Object.entries(runs)) {
@@ -234,7 +183,7 @@ class PreferencesStore {
       recovered.push({ machine, threadId, ...run });
     }
     if (recovered.length) delete next.activeRuns;
-    if (recovered.length || migratePins) this.write(next);
+    if (recovered.length || migratePins || stored.shortcuts?.some(item => item.workflow?.maxIterations > 10)) this.write(next);
     return recovered;
   }
 
@@ -242,7 +191,8 @@ class PreferencesStore {
     const temporary = this.file + '.tmp';
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     try {
-      fs.writeFileSync(temporary, JSON.stringify(splitMessagePins(next), null, 2), { mode: 0o600 });
+      const stored = next.shortcuts ? { ...next, shortcuts: next.shortcuts.map(storedShortcut) } : next;
+      fs.writeFileSync(temporary, JSON.stringify(splitMessagePins(stored), null, 2), { mode: 0o600 });
       beforeCommit?.(next);
       fs.renameSync(temporary, this.file);
     } catch (error) {
@@ -402,4 +352,4 @@ class PreferencesStore {
   }
 }
 
-module.exports = { PreferencesStore, normalizeShortcuts, shortcutFile, parseShortcutFile, reorderShortcuts, validateMessagePin, messagePinSource, syncedMessagePin };
+module.exports = { PreferencesStore, normalizeShortcuts, storedShortcut, restoredShortcut, shortcutFile, parseShortcutFile, reorderShortcuts, validateMessagePin, messagePinSource, syncedMessagePin };

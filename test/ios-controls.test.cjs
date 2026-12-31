@@ -59,7 +59,7 @@ test('tells the app which buttons there are, once per change', () => {
   assert.deepEqual(sent, [{ conversations: true, start: true, menu: [
     { id: 'choose-project', title: 'Choose project', enabled: true },
     { id: 'conversation-info', title: 'Token usage', enabled: true },
-    { id: 'open-settings', title: 'Macs and servers', enabled: true }
+    { id: 'open-settings', title: 'Settings', enabled: true }
   ] }]);
   changed();
   assert.equal(sent.length, 1);
